@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -26,6 +27,15 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 MAX_INGEST_BYTES = 16 * 1024 * 1024  # 16 MB decompressed cap
 
 
+def _asset_version_hash() -> str:
+    """Compute a short content fingerprint of web assets so Cloudflare & browsers never serve stale JS/CSS."""
+    h = hashlib.sha256()
+    for name in ("styles.css", "app.js", "index.html", "login.html"):
+        p = WEB_DIR / name
+        if p.is_file():
+            h.update(name.encode("ascii"))
+            h.update(p.read_bytes())
+    return h.hexdigest()[:10]
 def _safe_int(value: str | None, default: int | None = None) -> int | None:
     if value is None or value == "":
         return default
@@ -73,6 +83,7 @@ class OpenBillServer(ThreadingHTTPServer):
         self.quotas = quotas
         self.hub = hub
         self.auth = SessionAuth(cfg.dashboard_password)
+        self.asset_version = _asset_version_hash()
 
 
 class OpenBillHandler(BaseHTTPRequestHandler):
@@ -110,11 +121,19 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             self.end_headers()
         return False
 
+    def _accepts_gzip(self) -> bool:
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
     def _send_json(self, data: Any, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
-        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        use_gzip = len(raw) >= 1024 and self._accepts_gzip()
+        body = gzip.compress(raw, compresslevel=5) if use_gzip else raw
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -125,10 +144,23 @@ class OpenBillHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_bytes(self, body: bytes, content_type: str, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
+    def _send_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = 200,
+        extra_headers: dict[str, str] | None = None,
+        *,
+        compressible: bool = True,
+    ) -> None:
+        use_gzip = compressible and len(body) >= 1024 and self._accepts_gzip()
+        payload = gzip.compress(body, compresslevel=5) if use_gzip else body
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(payload)))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Robots-Tag", "noindex, nofollow")
@@ -136,7 +168,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
 
     def _read_json_body(self, *, max_bytes: int = 262_144) -> dict[str, Any] | None:
         length = _safe_int(self.headers.get("Content-Length"), 0) or 0
@@ -232,7 +264,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/styles.css":
-            self._serve_static("/styles.css")
+            self._serve_static("/styles.css", version_param=q1("v"))
             return
 
         # 4. Protected Hub Dashboard APIs
@@ -294,7 +326,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
         # 5. Protected Static Web UI files
         if not self._require_browser_auth(is_api=False):
             return
-        self._serve_static(path)
+        self._serve_static(path, version_param=q1("v"))
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
@@ -424,7 +456,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
 
         self._send_json({"error": "not_found"}, status=404)
 
-    def _serve_static(self, req_path: str) -> None:
+    def _serve_static(self, req_path: str, *, version_param: str = "") -> None:
         rel = "index.html" if req_path in ("/", "") else req_path.lstrip("/")
         if ".." in rel or rel.startswith("/"):
             self._send_json({"error": "forbidden"}, status=403)
@@ -441,13 +473,24 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "web_ui_missing"}, status=404)
             return
         ctype, _ = mimetypes.guess_type(str(file_path))
-        if file_path.suffix == ".js":
-            ctype = "text/javascript; charset=utf-8"
-        elif file_path.suffix == ".css":
-            ctype = "text/css; charset=utf-8"
-        elif file_path.suffix == ".html":
+        ver = self.server.asset_version
+        raw = file_path.read_bytes()
+        extra_headers: dict[str, str] = {}
+        if file_path.suffix == ".html":
             ctype = "text/html; charset=utf-8"
-        self._send_bytes(file_path.read_bytes(), ctype or "application/octet-stream")
+            # Automatically inject content-hash ?v=<hash> so Cloudflare & browsers NEVER serve stale CSS/JS after deploy
+            html_text = raw.decode("utf-8")
+            html_text = html_text.replace('href="/styles.css"', f'href="/styles.css?v={ver}"')
+            html_text = html_text.replace('src="/app.js"', f'src="/app.js?v={ver}"')
+            raw = html_text.encode("utf-8")
+            extra_headers["Cache-Control"] = "no-store"
+        elif file_path.suffix in (".js", ".css"):
+            ctype = "text/javascript; charset=utf-8" if file_path.suffix == ".js" else "text/css; charset=utf-8"
+            if version_param == ver:
+                extra_headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            else:
+                extra_headers["Cache-Control"] = "no-cache, must-revalidate"
+        self._send_bytes(raw, ctype or "application/octet-stream", extra_headers=extra_headers)
 
 
 def _parse_pos_float(val: Any) -> float | None:

@@ -163,15 +163,36 @@ class HubAggregator:
         self._remote_cache: dict[str, dict[str, Any]] = {}
         self._last_local_sync_ms: int = 0
         self._last_sync_stats: dict[str, Any] = {}
-        self._sync_ttl_ms = 15_000
+        self._sync_ttl_ms = 20_000
+        self._sync_in_flight = False
+        self._sync_flag_lock = threading.Lock()
         self._remote_ttl_sec = 30.0
+        self._dash_cache_lock = threading.Lock()
+        self._dash_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 
-    def ensure_local_synced(self, force: bool = False) -> dict[str, Any]:
+    def ensure_local_synced(self, force: bool = False, *, blocking: bool = True) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
-        if force or (now_ms - self._last_local_sync_ms) >= self._sync_ttl_ms:
+        stale = force or (now_ms - self._last_local_sync_ms) >= self._sync_ttl_ms
+        if not stale:
+            return self._last_sync_stats
+        if not blocking and self._last_local_sync_ms > 0:
+            # Stale-while-revalidate: serve SQLite cache immediately (<50ms) and refresh disk logs in background
+            with self._sync_flag_lock:
+                if not self._sync_in_flight:
+                    self._sync_in_flight = True
+                    threading.Thread(target=self._bg_sync, daemon=True).start()
+            return self._last_sync_stats
+        self._last_sync_stats = sync_all_agents(self.store, self.cfg)
+        self._last_local_sync_ms = int(time.time() * 1000)
+        return self._last_sync_stats
+
+    def _bg_sync(self) -> None:
+        try:
             self._last_sync_stats = sync_all_agents(self.store, self.cfg)
             self._last_local_sync_ms = int(time.time() * 1000)
-        return self._last_sync_stats
+        finally:
+            with self._sync_flag_lock:
+                self._sync_in_flight = False
 
     def _fetch_remote_node(
         self,
@@ -290,7 +311,7 @@ class HubAggregator:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         """Return (node_statuses, merged_events, quota_reports)."""
         if include_events:
-            self.ensure_local_synced(force=force)
+            self.ensure_local_synced(force=force, blocking=force)
             local_events = self.store.query_events(since_ms=since_ms, until_ms=until_ms)
             for e in local_events:
                 e["node_id"] = self.cfg.node_id
@@ -443,6 +464,31 @@ class HubAggregator:
             group_by = "project"
 
         since_ms, until_ms = range_bounds_ms(rng, now_ms)
+        # Fast revision-keyed response cache (instant repeat switches between PC/VPS/All/GroupBy/Model)
+        cache_key = (
+            self.store.revision,
+            node_filter,
+            rng,
+            resolved_interval,
+            group_by,
+            agent_filter,
+            model_filter,
+            search.strip().lower(),
+            tz_offset_min,
+            include_quotas,
+            self.cfg.budget.monthly_usd,
+            self.cfg.budget.daily_usd,
+            self.cfg.budget.warn_at_percent,
+            self.cfg.live_probes_enabled,
+            len(self.cfg.remote_nodes),
+        )
+        if not force and not include_quotas:
+            self.ensure_local_synced(force=False, blocking=False)
+            with self._dash_cache_lock:
+                hit = self._dash_cache.get(cache_key)
+                if hit and (time.monotonic() - hit[0]) < 20.0:
+                    return hit[1]
+
         # Always pull at least month-to-date if budget is configured so budget bar is exact
         dt_now = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone(timedelta(minutes=tz_offset_min)))
         month_start_ms = int(datetime(dt_now.year, dt_now.month, 1, tzinfo=dt_now.tzinfo).timestamp() * 1000)
@@ -514,7 +560,7 @@ class HubAggregator:
                 if nf == "all" or str(p.get("nodeId", "")).lower() == nf or str(p.get("nodeRole", "")).lower() == nf:
                     filtered_quotas.append(p)
 
-        return {
+        result = {
             "generatedAt": datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
             "filters": {
                 "node": node_filter,
@@ -538,6 +584,13 @@ class HubAggregator:
             "syncStats": self._last_sync_stats,
             "settings": self.cfg.to_public_dict(),
         }
+        if not include_quotas:
+            with self._dash_cache_lock:
+                if len(self._dash_cache) >= 24:
+                    oldest_key = min(self._dash_cache, key=lambda k: self._dash_cache[k][0])
+                    self._dash_cache.pop(oldest_key, None)
+                self._dash_cache[cache_key] = (time.monotonic(), result)
+        return result
 
     def build_quotas_payload(
         self,
@@ -835,8 +888,14 @@ def _aggregate_periods(
         for k in period_keys
     }
 
+    tz_offset_ms = tz_offset_min * 60_000
+    hour_cache: dict[int, str] = {}
     for e in events:
-        bk = _bucket_key(e["ts_ms"], interval, tz_offset_min)
+        h_idx = (e["ts_ms"] + tz_offset_ms) // HOUR_MS
+        bk = hour_cache.get(h_idx)
+        if bk is None:
+            bk = _bucket_key(e["ts_ms"], interval, tz_offset_min)
+            hour_cache[h_idx] = bk
         b = buckets.get(bk)
         if b is None:
             b = {"start": bk, "tokens": {gk: 0 for gk in top_keys}, "otherTokens": 0, "costUsd": {gk: 0.0 for gk in top_keys}, "otherCostUsd": 0.0, "totalTokens": 0, "totalCostUsd": 0.0, "turns": 0}

@@ -207,6 +207,27 @@ class TestHubAndVpsCollector(unittest.TestCase):
                 )
                 self.assertEqual(st_t, 200)
                 self.assertTrue(json.loads(raw_t)["ok"])
+
+                # Hub: HTML injects content-hash ?v= on CSS/JS & sets proper Cache-Control + gzip
+                import gzip, re
+                st_html, html_body = _req(f"http://127.0.0.1:{pc_port}/")
+                self.assertEqual(st_html, 200)
+                m_css = re.search(r'href="/styles\.css\?v=([0-9a-f]{10})"', html_body)
+                m_js = re.search(r'src="/app\.js\?v=([0-9a-f]{10})"', html_body)
+                self.assertIsNotNone(m_css)
+                self.assertIsNotNone(m_js)
+                ver = m_css.group(1)
+
+                req_v = urllib.request.Request(f"http://127.0.0.1:{pc_port}/styles.css?v={ver}", headers={"Accept-Encoding": "gzip"})
+                with urllib.request.urlopen(req_v, timeout=5) as resp_v:
+                    self.assertIn("immutable", resp_v.headers.get("Cache-Control", ""))
+                    self.assertEqual(resp_v.headers.get("Content-Encoding"), "gzip")
+                    css_text = gzip.decompress(resp_v.read()).decode("utf-8")
+                    self.assertIn(".model-viz-grid", css_text)
+
+                req_unv = urllib.request.Request(f"http://127.0.0.1:{pc_port}/styles.css")
+                with urllib.request.urlopen(req_unv, timeout=5) as resp_unv:
+                    self.assertIn("no-cache", resp_unv.headers.get("Cache-Control", ""))
             finally:
                 pc_srv.shutdown()
                 pc_srv.server_close()

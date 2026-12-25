@@ -113,11 +113,17 @@ class UsageStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._in_batch = False
+        self._revision = 0
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
             self._conn.commit()
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
 
     def begin_batch(self) -> None:
         with self._lock:
@@ -193,6 +199,7 @@ class UsageStore:
                 """,
                 (source_file, agent, mtime_ns, size_bytes, indexed_at_ms),
             )
+            self._revision += 1
             if not self._in_batch:
                 self._conn.commit()
             return len(rows)
@@ -212,6 +219,7 @@ class UsageStore:
             for sf in stale:
                 cur.execute("DELETE FROM usage_events WHERE source_file = ?", (sf,))
                 cur.execute("DELETE FROM indexed_files WHERE source_file = ?", (sf,))
+            self._revision += 1
             self._conn.commit()
             return len(stale)
 
@@ -378,6 +386,7 @@ class UsageStore:
                 """,
                 (node_id, node_name, node_role, pushed_ms, final_quotas),
             )
+            self._revision += 1
             self._conn.commit()
             return len(rows)
 
