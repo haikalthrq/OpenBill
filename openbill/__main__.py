@@ -5,16 +5,34 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from openbill import __version__
 from openbill.aggregator import HubAggregator
-from openbill.config import load_config
+from openbill.config import default_data_dir, load_config
 from openbill.quotas import QuotaManager
 from openbill.server import create_server
 from openbill.storage import UsageStore
 
 
+def _ensure_std_streams() -> None:
+    """Under Windows pythonw.exe, sys.stdout/sys.stderr are None; redirect safely to ~/.openbill/openbill.log."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log_dir = default_data_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = (log_dir / "openbill.log").open("a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = fh
+        if sys.stderr is None:
+            sys.stderr = fh
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_std_streams()
     parser = argparse.ArgumentParser(
         prog="openbill",
         description="OpenBill — lightweight PC & VPS AI agent token, quota, and spend monitor.",

@@ -7,8 +7,11 @@ OpenMausBot's billing split (API billed vs Plan-equivalent) and multi-node PC/VP
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 import json
+import os
+import ssl
 import threading
 import time
 import urllib.error
@@ -99,14 +102,32 @@ def _generate_empty_buckets(since_ms: int | None, until_ms: int, interval: str, 
     return keys
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """Build a strict TLS context, preferring certifi's up-to-date Mozilla CA bundle on Windows."""
+    env_ca = os.environ.get("SSL_CERT_FILE")
+    if env_ca and os.path.isfile(env_ca):
+        return ssl.create_default_context(cafile=env_ca)
+    try:
+        import certifi  # type: ignore[import-not-found]
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+_SSL_CTX = _build_ssl_context()
+
+
 def _http_get_json(url: str, token: str = "", timeout: float = 8.0) -> tuple[dict[str, Any], float]:
-    headers = {"Accept": "application/json", "User-Agent": "OpenBill/0.1"}
+    headers = {"Accept": "application/json", "Accept-Encoding": "gzip", "User-Agent": "OpenBill/0.1"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+    with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+        raw_bytes = resp.read()
+        if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+            raw_bytes = gzip.decompress(raw_bytes)
+        raw = raw_bytes.decode("utf-8", errors="replace")
         latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         return json.loads(raw), latency_ms
 
@@ -152,38 +173,76 @@ class HubAggregator:
             self._last_local_sync_ms = int(time.time() * 1000)
         return self._last_sync_stats
 
-    def _fetch_remote_node(self, node: RemoteNodeConfig, since_ms: int | None, force: bool, include_quotas: bool, live_quotas: bool) -> dict[str, Any]:
+    def _fetch_remote_node(
+        self,
+        node: RemoteNodeConfig,
+        since_ms: int | None,
+        force: bool,
+        include_quotas: bool,
+        live_quotas: bool,
+        *,
+        include_events: bool = True,
+        async_quotas: bool = True,
+    ) -> dict[str, Any]:
         now = time.time()
         with self._remote_lock:
             cached = self._remote_cache.get(node.id)
-            if (
-                not force
-                and cached
-                and (now - cached["fetched_at"]) < self._remote_ttl_sec
-                and cached.get("since_ms") == since_ms
-                and (not include_quotas or cached.get("quotas") is not None)
-            ):
-                return cached
 
-        qs = f"?since_ms={since_ms}" if since_ms is not None else ""
-        events: list[dict[str, Any]] = []
-        quota_payload: dict[str, Any] | None = None
-        online = False
+        events_fresh = bool(
+            not force
+            and cached
+            and (now - cached.get("events_at", 0.0)) < self._remote_ttl_sec
+            and (
+                cached.get("since_ms") is None
+                or (since_ms is not None and cached.get("since_ms") <= since_ms)
+            )
+        )
+        quotas_fresh = bool(
+            not force
+            and cached
+            and cached.get("quotas") is not None
+            and (now - cached.get("quotas_at", 0.0)) < 10.0
+            and not (cached.get("quotas") or {}).get("refreshing")
+        )
+
+        if (not include_events or events_fresh) and (not include_quotas or quotas_fresh) and cached is not None:
+            return cached
+
+        events: list[dict[str, Any]] = list(cached.get("events", [])) if cached else []
+        events_at = cached.get("events_at", 0.0) if cached else 0.0
+        cached_since = cached.get("since_ms") if cached else since_ms
+        quota_payload: dict[str, Any] | None = cached.get("quotas") if cached else None
+        quotas_at = cached.get("quotas_at", 0.0) if cached else 0.0
+        online = bool(cached.get("online", False)) if cached else False
         error: str | None = None
-        latency_ms: float | None = None
+        latency_ms: float | None = cached.get("latencyMs") if cached else None
 
         try:
-            ev_resp, latency_ms = _http_get_json(f"{node.url}/api/v1/collector/events{qs}", token=node.token, timeout=node.timeout_sec)
-            raw_events = ev_resp.get("events", [])
-            for e in raw_events:
-                e["node_id"] = node.id
-                e["node_name"] = node.name
-                e["node_role"] = node.role
-            events = raw_events
-            online = True
-            if include_quotas:
-                q_qs = f"?refresh={1 if force else 0}&live={1 if live_quotas else 0}"
-                quota_payload, _ = _http_get_json(f"{node.url}/api/v1/collector/quotas{q_qs}", token=node.token, timeout=max(node.timeout_sec, 18.0))
+            if include_events and not events_fresh:
+                qs = f"?since_ms={since_ms}" if since_ms is not None else ""
+                ev_resp, latency_ms = _http_get_json(
+                    f"{node.url}/api/v1/collector/events{qs}", token=node.token, timeout=max(node.timeout_sec, 12.0)
+                )
+                raw_events = ev_resp.get("events", [])
+                for e in raw_events:
+                    e["node_id"] = node.id
+                    e["node_name"] = node.name
+                    e["node_role"] = node.role
+                events = raw_events
+                events_at = time.time()
+                cached_since = since_ms
+                online = True
+
+            if include_quotas and not quotas_fresh:
+                q_qs = f"?refresh={1 if force else 0}&live={1 if live_quotas else 0}&async={1 if async_quotas else 0}"
+                quota_payload, q_lat = _http_get_json(
+                    f"{node.url}/api/v1/collector/quotas{q_qs}",
+                    token=node.token,
+                    timeout=max(node.timeout_sec, 18.0),
+                )
+                if latency_ms is None:
+                    latency_ms = q_lat
+                online = True
                 if isinstance(quota_payload, dict):
                     quota_payload["nodeId"] = node.id
                     quota_payload["nodeName"] = node.name
@@ -193,14 +252,10 @@ class HubAggregator:
                         p["nodeName"] = node.name
                         p["nodeRole"] = node.role
                         p["id"] = f"{node.id}:{p.get('agent', p.get('id'))}"
+                quotas_at = time.time()
         except Exception as exc:
             error = str(exc)[:180]
-            # Keep stale cached events if node temporarily drops offline
-            with self._remote_lock:
-                prev = self._remote_cache.get(node.id)
-                if prev:
-                    events = prev.get("events", [])
-                    quota_payload = prev.get("quotas")
+            online = False
 
         entry = {
             "id": node.id,
@@ -211,8 +266,10 @@ class HubAggregator:
             "latencyMs": latency_ms,
             "error": error,
             "fetched_at": now,
+            "events_at": events_at,
+            "quotas_at": quotas_at,
             "lastSyncAt": datetime.fromtimestamp(now, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-            "since_ms": since_ms,
+            "since_ms": cached_since,
             "events": events,
             "quotas": quota_payload,
         }
@@ -228,14 +285,19 @@ class HubAggregator:
         include_quotas: bool = False,
         live_quotas: bool | None = None,
         async_quotas: bool = False,
+        *,
+        include_events: bool = True,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         """Return (node_statuses, merged_events, quota_reports)."""
-        self.ensure_local_synced(force=force)
-        local_events = self.store.query_events(since_ms=since_ms, until_ms=until_ms)
-        for e in local_events:
-            e["node_id"] = self.cfg.node_id
-            e["node_name"] = self.cfg.node_name
-            e["node_role"] = self.cfg.node_role
+        if include_events:
+            self.ensure_local_synced(force=force)
+            local_events = self.store.query_events(since_ms=since_ms, until_ms=until_ms)
+            for e in local_events:
+                e["node_id"] = self.cfg.node_id
+                e["node_name"] = self.cfg.node_name
+                e["node_role"] = self.cfg.node_role
+        else:
+            local_events = []
 
         now_iso = datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
         nodes: list[dict[str, Any]] = [
@@ -264,7 +326,16 @@ class HubAggregator:
         if enabled_remotes:
             with ThreadPoolExecutor(max_workers=min(4, len(enabled_remotes))) as pool:
                 futs = [
-                    pool.submit(self._fetch_remote_node, rn, since_ms, force, include_quotas, live_flag)
+                    pool.submit(
+                        self._fetch_remote_node,
+                        rn,
+                        since_ms,
+                        force,
+                        include_quotas,
+                        live_flag,
+                        include_events=include_events,
+                        async_quotas=async_quotas,
+                    )
                     for rn in enabled_remotes
                 ]
                 for fut in futs:
@@ -282,7 +353,8 @@ class HubAggregator:
                             "error": res["error"],
                         }
                     )
-                    all_events.extend(res["events"])
+                    if include_events:
+                        all_events.extend(res["events"])
                     if include_quotas and res.get("quotas"):
                         quota_reports.append(res["quotas"])
 
@@ -408,12 +480,13 @@ class HubAggregator:
     ) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
         nodes, _, quota_reports = self.collect_all_nodes(
-            since_ms=now_ms - DAY_MS,
+            since_ms=None,
             until_ms=now_ms,
             force=force,
             include_quotas=True,
             live_quotas=live_override,
             async_quotas=async_mode,
+            include_events=False,
         )
         nf = (node_filter or "all").strip().lower()
         providers: list[dict[str, Any]] = []
