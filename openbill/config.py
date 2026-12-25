@@ -114,7 +114,7 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
     raw: dict[str, Any] = {}
     if path.exists():
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
             raw = {}
 
@@ -217,7 +217,7 @@ def save_runtime_settings(cfg: OpenBillConfig) -> None:
     raw: dict[str, Any] = {}
     if path.exists():
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
             raw = {}
     raw["node_id"] = cfg.node_id

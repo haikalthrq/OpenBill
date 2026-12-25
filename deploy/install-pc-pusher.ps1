@@ -30,7 +30,7 @@ $cfg["push_target_url"] = $CleanUrl
 $cfg["push_token"] = $Token.Trim()
 $cfg["push_interval_sec"] = $IntervalSec
 $cfg["live_probes_enabled"] = (-not $NoLive)
-($cfg | ConvertTo-Json -Depth 6) | Set-Content -Path $CfgPath -Encoding UTF8
+[System.IO.File]::WriteAllText($CfgPath, (($cfg | ConvertTo-Json -Depth 6) + "`n"), [System.Text.UTF8Encoding]::new($false))
 
 # Stop local PC Hub task if switching cleanly to VPS Hub mode
 if (-not $KeepLocalHub) {
