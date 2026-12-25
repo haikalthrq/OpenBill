@@ -942,6 +942,7 @@ class QuotaManager:
                 "last30dCostUsd": round(float(w_all.get("cost_usd") or 0.0), 4),
                 "activeProviders": w_all.get("providers") or [],
                 "topModel": w_all.get("topModel"),
+                "topModels": w_all.get("topModels") or [],
                 "est5hResetAt": _iso_from_ms(int(w5["first_ts_ms"]) + FIVE_HOUR_MS) if w5.get("first_ts_ms") else None,
             }
 

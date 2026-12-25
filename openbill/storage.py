@@ -292,20 +292,27 @@ class UsageStore:
                 ).fetchall()
                 if r["provider"]
             ]
-            top_m = self._conn.execute(
-                """
-                SELECT model, COUNT(*) AS c
-                FROM usage_events
-                WHERE agent = ? AND ts_ms >= ?
-                GROUP BY model
-                ORDER BY c DESC
-                LIMIT 1
-                """,
-                (agent, since_ms),
-            ).fetchone()
+            top_models = [
+                {"model": r["model"], "turns": int(r["c"]), "tokens": int(r["tok"])}
+                for r in self._conn.execute(
+                    """
+                    SELECT model,
+                           COUNT(*) AS c,
+                           COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0) AS tok
+                    FROM usage_events
+                    WHERE agent = ? AND ts_ms >= ? AND model != '' AND model != 'unknown'
+                    GROUP BY model
+                    ORDER BY tok DESC, c DESC
+                    LIMIT 3
+                    """,
+                    (agent, since_ms),
+                ).fetchall()
+                if r["model"]
+            ]
             base = dict(row) if row else {"turns": 0, "tokens": 0, "cost_usd": 0.0, "last_ts_ms": None}
             base["providers"] = provs
-            base["topModel"] = top_m["model"] if top_m else None
+            base["topModel"] = top_models[0]["model"] if top_models else None
+            base["topModels"] = top_models
             return base
 
     # ------------------------------------------------------------------

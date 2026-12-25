@@ -7,6 +7,14 @@ const SERIES_COLORS = [
   "var(--chart-4)",
   "var(--chart-5)",
 ];
+const MODEL_COLORS = [
+  "var(--chart-1)",
+  "var(--chart-2)",
+  "var(--chart-3)",
+  "var(--chart-4)",
+  "var(--chart-5)",
+  "var(--chart-6)",
+];
 const OTHER_COLOR = "var(--chart-other)";
 
 const state = {
@@ -15,7 +23,9 @@ const state = {
   interval: "auto",
   groupBy: "project",
   agent: "all",
+  model: "all",
   metric: "tokens", // "tokens" | "cost"
+  showAllModels: false,
   search: "",
   sortBy: "costUsd",
   sortDir: "desc",
@@ -46,6 +56,26 @@ function fmtUsd(n) {
   const v = Number(n) || 0;
   if (v > 0 && v < 0.05) return usdSmallFmt.format(v);
   return usdFmt.format(v);
+}
+
+const PROVIDER_LABELS = {
+  openai: "OpenAI",
+  "openai-codex": "OpenAI Codex",
+  anthropic: "Anthropic",
+  google: "Google",
+  "google-antigravity": "Google Antigravity",
+  deepseek: "DeepSeek",
+  xai: "xAI",
+  opencode: "OpenCode",
+  nvidia: "NVIDIA",
+  moonshot: "Moonshot",
+  qwen: "Qwen",
+  meta: "Meta",
+};
+
+function fmtProvider(p) {
+  const k = String(p || "other").trim().toLowerCase();
+  return PROVIDER_LABELS[k] || (k ? k[0].toUpperCase() + k.slice(1) : "Other");
 }
 
 function escapeHtml(s) {
@@ -180,6 +210,7 @@ function updateExportLink() {
     node: state.node,
     range: state.range,
     agent: state.agent,
+    model: state.model,
   });
   document.getElementById("btn-export-csv").href = `/api/export.csv?${params}`;
 }
@@ -192,6 +223,7 @@ async function loadDashboard({ refresh = false } = {}) {
     interval: state.interval,
     groupBy: state.groupBy,
     agent: state.agent,
+    model: state.model,
     q: state.search,
     tz: String(tzOffset),
     refresh: refresh ? "1" : "0",
@@ -205,6 +237,7 @@ async function loadDashboard({ refresh = false } = {}) {
     renderNodeTabs(data.nodes || []);
     renderNodeStrip(data.nodes || []);
     renderKpis(data.totals, data.budget, data.byNode);
+    renderModelInsights(data.byModel || [], data.byProvider || [], data.availableModels || []);
     renderChart(data.periods);
     renderTable(data.groups, data.totals);
     if (data.settings) {
@@ -536,6 +569,12 @@ function renderQuotas(payload) {
       : "";
 
     const ws = p.windowStats || {};
+    const topModels = Array.isArray(ws.topModels) ? ws.topModels.slice(0, 3) : [];
+    const activeModelsHtml = topModels.length > 0
+      ? `<div class="quota-models" aria-label="Active models">
+          ${topModels.map((m) => `<button type="button" class="quota-model-chip" data-filter-model="${escapeHtml(String(m.model).toLowerCase())}" title="Filter dashboard by ${escapeHtml(m.model)} (${fmtCompact(m.tokens)} tokens · ${fmtExact(m.turns)} turns)">${escapeHtml(m.model)}</button>`).join("")}
+        </div>`
+      : "";
     const staleHtml = p.staleError ? `<div class="quota-stale-warn">${escapeHtml(p.staleError)}</div>` : "";
     const noteHtml = p.note ? `<div class="quota-note">${escapeHtml(p.note)}</div>` : "";
     const creditsHtml = p.codexCredits ? `<div class="badge badge-live">Extra credits available</div>` : "";
@@ -561,6 +600,7 @@ function renderQuotas(payload) {
         ${extraHtml}
         ${staleHtml}
         ${noteHtml}
+        ${activeModelsHtml}
 
         <div class="quota-foot tabular">
           <span>5h burn: <strong>${fmtCompact(ws.last5hTokens)}</strong> (${fmtUsd(ws.last5hCostUsd)})</span>
@@ -684,6 +724,283 @@ function renderKpis(totals, budget, byNode) {
     splitEl.hidden = true;
     splitEl.innerHTML = "";
   }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering: Models Used & Distribution (Donut + Provider Mix + Composition)
+// ---------------------------------------------------------------------------
+function setModelFilter(modelKey) {
+  const next = (modelKey || "all").toLowerCase();
+  state.model = state.model === next && next !== "all" ? "all" : next;
+  const sel = document.getElementById("select-model");
+  if (sel) sel.value = state.model;
+  void loadDashboard();
+}
+
+function renderModelInsights(byModel, byProvider, availableModels) {
+  // 1. Sync Model Filter dropdown & active clear chip
+  const sel = document.getElementById("select-model");
+  if (sel) {
+    const opts = [
+      `<option value="all">All Models (${availableModels.length})</option>`,
+      ...availableModels.map((m) => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.name)}</option>`),
+    ];
+    sel.innerHTML = opts.join("");
+    if (state.model !== "all" && !availableModels.some((m) => m.key === state.model)) {
+      state.model = "all";
+    }
+    sel.value = state.model;
+  }
+
+  const clearBtn = document.getElementById("btn-clear-model-filter");
+  const clearLbl = document.getElementById("active-model-filter-label");
+  if (state.model !== "all") {
+    const matched = availableModels.find((m) => m.key === state.model);
+    clearLbl.textContent = `Model: ${matched ? matched.name : state.model}`;
+    clearBtn.hidden = false;
+  } else {
+    clearBtn.hidden = true;
+  }
+
+  const donutStage = document.getElementById("model-donut-stage");
+  const donutMeta = document.getElementById("model-donut-meta");
+  const providerStage = document.getElementById("provider-mix-stage");
+  const barsList = document.getElementById("model-bars-list");
+
+  const isCost = state.metric === "cost";
+  const valOf = (m) => (isCost ? Number(m.costUsd || 0) : Number(m.totalTokens || 0));
+  const fmtMetric = (v) => (isCost ? fmtUsd(v) : fmtCompact(v));
+
+  const ranked = [...byModel].sort((a, b) => valOf(b) - valOf(a) || b.totalTokens - a.totalTokens);
+  const totalVal = ranked.reduce((acc, m) => acc + valOf(m), 0);
+
+  donutMeta.textContent = `${ranked.length} active model${ranked.length === 1 ? "" : "s"}`;
+
+  if (!ranked.length || totalVal <= 0) {
+    donutStage.innerHTML = `<div class="empty-state" style="grid-column:1/-1;padding:28px 12px">No model activity in this window.</div>`;
+    providerStage.innerHTML = "";
+    barsList.innerHTML = `<div class="empty-state" style="padding:28px 12px">No model usage recorded for this filter.</div>`;
+    return;
+  }
+
+  // 2. Build Donut Slices (Top 6 + Other)
+  const topSix = ranked.slice(0, MODEL_COLORS.length);
+  const restModels = ranked.slice(MODEL_COLORS.length);
+  const otherVal = restModels.reduce((acc, m) => acc + valOf(m), 0);
+
+  const slices = topSix
+    .map((m, idx) => ({
+      key: m.key,
+      label: m.name,
+      val: valOf(m),
+      pct: totalVal > 0 ? (valOf(m) / totalVal) * 100 : 0,
+      color: MODEL_COLORS[idx],
+      isOther: false,
+    }))
+    .filter((s) => s.val > 0);
+
+  if (otherVal > 0) {
+    slices.push({
+      key: "__other__",
+      label: `Other (${restModels.length})`,
+      val: otherVal,
+      pct: (otherVal / totalVal) * 100,
+      color: OTHER_COLOR,
+      isOther: true,
+    });
+  }
+
+  let offsetAcc = 0;
+  const radius = 68;
+  const circlesSvg = slices.map((s, idx) => {
+    const dash = Math.max(0.4, s.pct);
+    const segOffset = -offsetAcc;
+    offsetAcc += s.pct;
+    const isSelected = state.model !== "all" && state.model === s.key;
+    const isDimmed = state.model !== "all" && state.model !== s.key;
+    return `
+      <circle
+        class="donut-slice${isSelected ? " is-active" : ""}${isDimmed ? " is-dimmed" : ""}"
+        data-slice-idx="${idx}"
+        data-model-key="${escapeHtml(s.key)}"
+        cx="92" cy="92" r="${radius}"
+        fill="none"
+        stroke="${s.color}"
+        stroke-width="19"
+        pathLength="100"
+        stroke-dasharray="${dash.toFixed(2)} 100"
+        stroke-dashoffset="${segOffset.toFixed(2)}"
+        transform="rotate(-90 92 92)"
+      ><title>${escapeHtml(s.label)}: ${fmtMetric(s.val)} (${s.pct.toFixed(1)}%)</title></circle>
+    `;
+  }).join("");
+
+  const activeSlice = state.model !== "all" ? slices.find((s) => s.key === state.model) : null;
+  const defaultCenterVal = activeSlice ? fmtMetric(activeSlice.val) : fmtMetric(totalVal);
+  const defaultCenterLbl = activeSlice
+    ? activeSlice.label
+    : `${ranked.length} model${ranked.length === 1 ? "" : "s"}`;
+  const defaultCenterSub = activeSlice ? `${activeSlice.pct.toFixed(1)}%` : "";
+
+  donutStage.innerHTML = `
+    <div class="donut-wrap">
+      <svg class="donut-svg" viewBox="0 0 184 184" role="img" aria-label="Model share donut chart">
+        <circle cx="92" cy="92" r="${radius}" fill="none" stroke="var(--surface-subtle)" stroke-width="19"/>
+        ${circlesSvg}
+      </svg>
+      <div class="donut-center">
+        <span class="donut-center-val" id="donut-center-val">${escapeHtml(defaultCenterVal)}</span>
+        <span class="donut-center-lbl" id="donut-center-lbl" title="${escapeHtml(defaultCenterLbl)}">${escapeHtml(defaultCenterLbl)}</span>
+        <span class="donut-center-sub" id="donut-center-sub">${escapeHtml(defaultCenterSub)}</span>
+      </div>
+    </div>
+    <div class="donut-legend">
+      ${slices.map((s, idx) => `
+        <button
+          type="button"
+          class="donut-legend-row${s.isOther ? " is-other" : ""}"
+          data-slice-idx="${idx}"
+          data-model-key="${escapeHtml(s.key)}"
+          aria-pressed="${state.model === s.key}"
+          ${s.isOther ? "disabled" : ""}
+        >
+          <span class="swatch" style="background:${s.color}"></span>
+          <span class="donut-legend-name" title="${escapeHtml(s.label)}">${escapeHtml(s.label)}</span>
+          <span class="donut-legend-val">${escapeHtml(fmtMetric(s.val))}</span>
+          <span class="donut-legend-pct">${s.pct.toFixed(1)}%</span>
+        </button>
+      `).join("")}
+    </div>
+  `;
+
+  // Dynamic hover preview inside donut center + click-to-filter
+  const cVal = document.getElementById("donut-center-val");
+  const cLbl = document.getElementById("donut-center-lbl");
+  const cSub = document.getElementById("donut-center-sub");
+  donutStage.querySelectorAll("[data-slice-idx]").forEach((el) => {
+    const s = slices[Number(el.dataset.sliceIdx)];
+    if (!s) return;
+    el.addEventListener("pointerenter", () => {
+      cVal.textContent = fmtMetric(s.val);
+      cLbl.textContent = s.label;
+      cSub.textContent = `${s.pct.toFixed(1)}%`;
+    });
+    el.addEventListener("pointerleave", () => {
+      cVal.textContent = defaultCenterVal;
+      cLbl.textContent = defaultCenterLbl;
+      cSub.textContent = defaultCenterSub;
+    });
+    if (!s.isOther) {
+      el.addEventListener("click", () => setModelFilter(s.key));
+    }
+  });
+
+  // 3. Provider Concentration Strip
+  const provVal = (p) => (isCost ? Number(p.costUsd || 0) : Number(p.totalTokens || 0));
+  const provSorted = [...byProvider].sort((a, b) => provVal(b) - provVal(a));
+  const provTotal = provSorted.reduce((acc, p) => acc + provVal(p), 0);
+  if (provSorted.length > 0 && provTotal > 0) {
+    providerStage.innerHTML = `
+      <div class="provider-mix-head">
+        <span><strong>Provider Mix</strong> (${isCost ? "by spend" : "by tokens"})</span>
+        <span>${provSorted.length} provider${provSorted.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="provider-bar" role="img" aria-label="Provider usage distribution">
+        ${provSorted.map((p, idx) => {
+          const pct = (provVal(p) / provTotal) * 100;
+          if (pct <= 0) return "";
+          const col = MODEL_COLORS[idx % MODEL_COLORS.length];
+          return `<div class="provider-bar-seg" style="width:${pct.toFixed(2)}%;background:${col}" title="${escapeHtml(fmtProvider(p.provider))}: ${fmtMetric(provVal(p))} (${pct.toFixed(1)}%)"></div>`;
+        }).join("")}
+      </div>
+      <div class="provider-legend">
+        ${provSorted.slice(0, 5).map((p, idx) => {
+          const pct = (provVal(p) / provTotal) * 100;
+          const col = MODEL_COLORS[idx % MODEL_COLORS.length];
+          return `
+            <span class="provider-legend-item tabular">
+              <span class="swatch" style="background:${col}"></span>
+              <strong>${escapeHtml(fmtProvider(p.provider))}</strong>
+              <span>${pct.toFixed(1)}% (${p.modelsCount}m)</span>
+            </span>
+          `;
+        }).join("")}
+      </div>
+    `;
+  } else {
+    providerStage.innerHTML = "";
+  }
+
+  // 4. Ranked Top Models & Token Composition Bars
+  const visibleCount = state.showAllModels ? ranked.length : Math.min(6, ranked.length);
+  const shownModels = ranked.slice(0, visibleCount);
+  const maxMetric = Math.max(...shownModels.map(valOf), 1e-6);
+
+  barsList.innerHTML = shownModels.map((m, idx) => {
+    const primaryVal = valOf(m);
+    const sharePct = totalVal > 0 ? (primaryVal / totalVal) * 100 : 0;
+    const barScalePct = Math.max(4, (primaryVal / maxMetric) * 100);
+    const totTok = Math.max(1, m.totalTokens || 0);
+    const freshPct = (m.inputTokens / totTok) * 100;
+    const cacheReadPct = (m.cacheReadTokens / totTok) * 100;
+    const cacheWritePct = (m.cacheWriteTokens / totTok) * 100;
+    const outPct = (m.outputTokens / totTok) * 100;
+    const swatch = idx < MODEL_COLORS.length ? MODEL_COLORS[idx] : OTHER_COLOR;
+    const compTitle = `Fresh: ${fmtExact(m.inputTokens)} · Cache read: ${fmtExact(m.cacheReadTokens)} · Cache write: ${fmtExact(m.cacheWriteTokens)} · Output: ${fmtExact(m.outputTokens)}`;
+    const primaryLabel = isCost ? fmtUsd(m.costUsd) : fmtCompact(m.totalTokens);
+    const secondaryLabel = isCost ? fmtCompact(m.totalTokens) : fmtUsd(m.costUsd);
+
+    return `
+      <button
+        type="button"
+        class="model-bar-item"
+        data-model-filter="${escapeHtml(m.key)}"
+        aria-pressed="${state.model === m.key}"
+        title="Click to filter dashboard by ${escapeHtml(m.name)}"
+      >
+        <div class="model-bar-top">
+          <div class="model-bar-id">
+            <span class="swatch" style="background:${swatch}"></span>
+            <span class="model-bar-name">${escapeHtml(m.name)}</span>
+            ${m.subtitle ? `<span class="badge">${escapeHtml(fmtProvider(m.subtitle))}</span>` : ""}
+          </div>
+          <div class="model-bar-nums">
+            <strong>${escapeHtml(primaryLabel)}</strong>
+            <span class="meta-text">${escapeHtml(secondaryLabel)}</span>
+            <span class="meta-text">${sharePct.toFixed(1)}%</span>
+          </div>
+        </div>
+        <div class="model-comp-track" title="${escapeHtml(compTitle)}">
+          <div class="model-comp-fill" style="width:${barScalePct.toFixed(1)}%">
+            ${freshPct > 0 ? `<div class="model-comp-seg" style="width:${freshPct.toFixed(2)}%;background:var(--chart-1)"></div>` : ""}
+            ${cacheReadPct > 0 ? `<div class="model-comp-seg" style="width:${cacheReadPct.toFixed(2)}%;background:var(--chart-2)"></div>` : ""}
+            ${cacheWritePct > 0 ? `<div class="model-comp-seg" style="width:${cacheWritePct.toFixed(2)}%;background:var(--chart-3)"></div>` : ""}
+            ${outPct > 0 ? `<div class="model-comp-seg" style="width:${outPct.toFixed(2)}%;background:var(--chart-4)"></div>` : ""}
+          </div>
+        </div>
+        <div class="model-bar-meta">
+          <span>${fmtExact(m.turns)} turns · ${fmtCompact(m.avgTokensPerTurn || 0)}/turn</span>
+          <span>${m.cacheHitPercent}% cache hit · ${fmtCompact(m.outputTokens)} out</span>
+        </div>
+      </button>
+    `;
+  }).join("") + (ranked.length > 6
+    ? `<div class="model-expand-wrap">
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-toggle-all-models">
+          ${state.showAllModels ? "Show top 6" : `Show all ${ranked.length} models`}
+        </button>
+      </div>`
+    : "");
+
+  barsList.querySelectorAll("[data-model-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => setModelFilter(btn.dataset.modelFilter));
+  });
+  document.getElementById("btn-toggle-all-models")?.addEventListener("click", () => {
+    state.showAllModels = !state.showAllModels;
+    if (state.dashboard) {
+      renderModelInsights(state.dashboard.byModel || [], state.dashboard.byProvider || [], state.dashboard.availableModels || []);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -859,6 +1176,12 @@ function renderTable(groups, totals) {
     ].join("");
     const allIn = g.inputTokens + g.cacheReadTokens + g.cacheWriteTokens;
 
+    const rowSub = state.groupBy === "model"
+      ? [g.subtitle, g.avgTokensPerTurn ? `${fmtCompact(g.avgTokensPerTurn)}/turn` : ""].filter(Boolean).join(" · ")
+      : Array.isArray(g.topModels) && g.topModels.length > 0
+        ? g.topModels.join(" · ")
+        : "";
+
     return `
       <tr>
         <th scope="row" title="${escapeHtml(g.subtitle || g.name)}">
@@ -866,7 +1189,7 @@ function renderTable(groups, totals) {
             ${sw ? `<span class="swatch" style="background:${sw}"></span>` : ""}
             <div style="min-width:0">
               <span class="row-name-text">${escapeHtml(g.name)}</span>
-              ${g.subtitle && state.groupBy === "model" ? `<span class="row-sub">${escapeHtml(g.subtitle)}</span>` : ""}
+              ${rowSub ? `<span class="row-sub" title="${escapeHtml(rowSub)}">${escapeHtml(rowSub)}</span>` : ""}
             </div>
           </div>
         </th>
@@ -986,6 +1309,40 @@ document.getElementById("select-agent").addEventListener("change", (e) => {
   void loadDashboard();
 });
 
+document.getElementById("select-model").addEventListener("change", (e) => {
+  state.model = e.target.value;
+  void loadDashboard();
+});
+
+document.getElementById("btn-clear-model-filter").addEventListener("click", () => {
+  state.model = "all";
+  document.getElementById("select-model").value = "all";
+  void loadDashboard();
+});
+
+document.getElementById("quota-grid").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-filter-model]");
+  if (!chip) return;
+  setModelFilter(chip.dataset.filterModel);
+  document.getElementById("models-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+
+function setChartMetric(metric) {
+  state.metric = metric;
+  syncSegmented("metric-group", "metric", state.metric);
+  syncSegmented("model-metric-group", "metric", state.metric);
+  if (state.dashboard) {
+    renderModelInsights(state.dashboard.byModel || [], state.dashboard.byProvider || [], state.dashboard.availableModels || []);
+    renderChart(state.dashboard.periods);
+  }
+}
+
+document.getElementById("model-metric-group").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-metric]");
+  if (!btn) return;
+  setChartMetric(btn.dataset.metric);
+});
+
 let searchTimer = null;
 document.getElementById("input-search").addEventListener("input", (e) => {
   state.search = e.target.value;
@@ -1018,9 +1375,7 @@ document.getElementById("groupby-group").addEventListener("click", (e) => {
 document.getElementById("metric-group").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-metric]");
   if (!btn) return;
-  state.metric = btn.dataset.metric;
-  syncSegmented("metric-group", "metric", state.metric);
-  if (state.dashboard) renderChart(state.dashboard.periods);
+  setChartMetric(btn.dataset.metric);
 });
 
 document.querySelector("#breakdown-table thead").addEventListener("click", (e) => {

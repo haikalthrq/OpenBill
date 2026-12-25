@@ -34,6 +34,7 @@ DEFAULT_RATES: tuple[tuple[str, ModelRate], ...] = (
     ("claude-sonnet", ModelRate(3.0, 15.0, 0.30, 3.75)),
     ("claude-haiku", ModelRate(1.0, 5.0, 0.10, 1.25)),
     # OpenAI / Codex family
+    ("gpt-6.3", ModelRate(2.50, 15.0, 0.25, 2.50)),
     ("gpt-6.2", ModelRate(2.50, 15.0, 0.25, 2.50)),
     ("gpt-6.1", ModelRate(2.00, 12.0, 0.20, 2.00)),
     ("gpt-6", ModelRate(2.00, 12.0, 0.20, 2.00)),
@@ -122,6 +123,10 @@ def estimate_cost_usd(
     """
     if reported_cost_usd is not None and reported_cost_usd > 0:
         return round(float(reported_cost_usd), 8), "reported"
+
+    norm_key = normalize_model_key(model)
+    if norm_key.endswith(("-free", ":free", "/free")):
+        return 0.0, "free"
 
     rate = lookup_rate(model, custom_pricing)
     if rate is None:

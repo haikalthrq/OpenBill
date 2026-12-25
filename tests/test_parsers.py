@@ -190,10 +190,18 @@ class TestParsersAndNormalization(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_pricing_custom_override(self) -> None:
+    def test_pricing_custom_override_and_free_models(self) -> None:
         usd, src = estimate_cost_usd("my-custom-model", 1_000_000, 0, 0, 1_000_000, custom_pricing={"my-custom": {"input": 1.0, "output": 4.0}})
         self.assertEqual(src, "estimated")
         self.assertAlmostEqual(usd or 0.0, 5.0, places=5)
+
+        free_usd, free_src = estimate_cost_usd("deepseek-v4-flash-free", 500_000, 0, 0, 100_000)
+        self.assertEqual(free_src, "free")
+        self.assertEqual(free_usd, 0.0)
+
+        gpt63_usd, gpt63_src = estimate_cost_usd("gpt-6.3-astra", 1_000_000, 0, 0, 1_000_000)
+        self.assertEqual(gpt63_src, "estimated")
+        self.assertAlmostEqual(gpt63_usd or 0.0, 17.5, places=5)
 
 
 if __name__ == "__main__":

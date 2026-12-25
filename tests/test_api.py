@@ -153,13 +153,26 @@ class TestHubAndVpsCollector(unittest.TestCase):
                 auth_data = json.loads(raw_auth)
                 self.assertEqual(auth_data["events"][0]["project_path"], "")
 
-                # Hub: All nodes returns both PC & VPS (2 turns)
+                # Hub: All nodes returns both PC & VPS (2 turns) + byModel/byProvider/topModels
                 st_all, raw_all = _req(f"http://127.0.0.1:{pc_port}/api/dashboard?node=all&range=7d")
                 self.assertEqual(st_all, 200)
                 d_all = json.loads(raw_all)
                 self.assertEqual(d_all["totals"]["turns"], 2)
                 self.assertEqual(len(d_all["nodes"]), 2)
                 self.assertTrue(all(n["online"] for n in d_all["nodes"]))
+                self.assertEqual(len(d_all["byModel"]), 2)
+                self.assertEqual(len(d_all["byProvider"]), 2)
+                self.assertEqual(len(d_all["availableModels"]), 2)
+                self.assertTrue(all("topModels" in g and len(g["topModels"]) >= 1 for g in d_all["groups"]))
+
+                # Hub: Model cross-filtering filters totals/groups while preserving byModel/availableModels
+                st_mf, raw_mf = _req(f"http://127.0.0.1:{pc_port}/api/dashboard?node=all&range=7d&model=gpt-6.2-sol")
+                self.assertEqual(st_mf, 200)
+                d_mf = json.loads(raw_mf)
+                self.assertEqual(d_mf["totals"]["turns"], 1)
+                self.assertEqual(d_mf["groups"][0]["name"], "OpenBill")
+                self.assertEqual(len(d_mf["byModel"]), 2)
+                self.assertEqual(len(d_mf["availableModels"]), 2)
 
                 # Hub: PC only returns 1 turn (OpenBill)
                 _, raw_pc = _req(f"http://127.0.0.1:{pc_port}/api/dashboard?node=pc&range=7d")

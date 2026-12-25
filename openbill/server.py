@@ -245,6 +245,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
                 interval=q1("interval", "auto"),
                 group_by=q1("groupBy", "project"),
                 agent_filter=q1("agent", "all"),
+                model_filter=q1("model", "all"),
                 search=q1("q", ""),
                 tz_offset_min=_safe_int(q1("tz"), 0) or 0,
                 force=_safe_bool(q1("refresh"), False),
@@ -274,7 +275,8 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             node = q1("node", "all")
             rng = q1("range", "30d")
             agent = q1("agent", "all")
-            csv_text = self.server.hub.build_csv(node_filter=node, rng=rng, agent_filter=agent)
+            model = q1("model", "all")
+            csv_text = self.server.hub.build_csv(node_filter=node, rng=rng, agent_filter=agent, model_filter=model)
             fname = f"openbill-{node}-{rng}.csv"
             self._send_bytes(
                 csv_text.encode("utf-8"),

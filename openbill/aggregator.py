@@ -428,6 +428,7 @@ class HubAggregator:
         interval: str = "auto",
         group_by: str = "project",
         agent_filter: str = "all",
+        model_filter: str = "all",
         search: str = "",
         tz_offset_min: int = 0,
         force: bool = False,
@@ -471,20 +472,33 @@ class HubAggregator:
                 if e["ts_ms"] >= day_start_ms:
                     today_usd += float(c)
 
-        # Apply range, agent, and search filters
-        scoped: list[dict[str, Any]] = []
+        # Apply range, agent, and search filters first (for cross-filterable Model & Provider distribution)
+        pre_model_scoped: list[dict[str, Any]] = []
         q_search = search.strip().lower()
         af = (agent_filter or "all").strip().lower()
+        mf = (model_filter or "all").strip().lower()
         for e in node_events:
             if since_ms is not None and e["ts_ms"] < since_ms:
                 continue
             if af != "all" and e["agent"] != af:
                 continue
             if q_search:
-                hay = f"{e['project_name']} {e['project_key']} {e['model']} {e['agent']} {e['node_name']}".lower()
+                hay = f"{e['project_name']} {e['project_key']} {e['model']} {e['agent']} {e['node_name']} {e.get('provider', '')}".lower()
                 if q_search not in hay:
                     continue
-            scoped.append(e)
+            pre_model_scoped.append(e)
+
+        by_model = _aggregate_groups(pre_model_scoped, "model")
+        by_provider = _aggregate_providers(pre_model_scoped)
+        available_models = [
+            {"key": m["key"], "name": m["name"], "provider": m.get("subtitle") or "", "turns": m["turns"]}
+            for m in by_model
+        ]
+
+        if mf != "all":
+            scoped = [e for e in pre_model_scoped if str(e["model"]).lower() == mf]
+        else:
+            scoped = pre_model_scoped
 
         totals = _aggregate_totals(scoped)
         groups = _aggregate_groups(scoped, group_by)
@@ -508,6 +522,7 @@ class HubAggregator:
                 "interval": resolved_interval,
                 "groupBy": group_by,
                 "agent": af,
+                "model": mf,
             },
             "nodes": nodes,
             "totals": totals,
@@ -515,6 +530,9 @@ class HubAggregator:
             "periods": periods,
             "groups": groups,
             "byAgent": by_agent,
+            "byModel": by_model,
+            "byProvider": by_provider,
+            "availableModels": available_models,
             "byNode": by_node,
             "quotas": filtered_quotas if include_quotas else None,
             "syncStats": self._last_sync_stats,
@@ -556,12 +574,13 @@ class HubAggregator:
             "providers": providers,
         }
 
-    def build_csv(self, node_filter: str = "all", rng: str = "30d", agent_filter: str = "all") -> str:
+    def build_csv(self, node_filter: str = "all", rng: str = "30d", agent_filter: str = "all", model_filter: str = "all") -> str:
         now_ms = int(time.time() * 1000)
         since_ms, until_ms = range_bounds_ms(rng if rng in RANGE_DAYS else "30d", now_ms)
         _, all_events, _ = self.collect_all_nodes(since_ms=since_ms, until_ms=until_ms, force=False, include_quotas=False)
         scoped = self._filter_by_node(all_events, node_filter)
         af = (agent_filter or "all").strip().lower()
+        mf = (model_filter or "all").strip().lower()
 
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -585,6 +604,8 @@ class HubAggregator:
         ])
         for e in scoped:
             if af != "all" and e["agent"] != af:
+                continue
+            if mf != "all" and str(e["model"]).lower() != mf:
                 continue
             ts_iso = datetime.fromtimestamp(e["ts_ms"] / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
             tot = e["input_tokens"] + e["cache_read_tokens"] + e["cache_write_tokens"] + e["output_tokens"]
@@ -685,6 +706,7 @@ def _aggregate_totals(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _aggregate_groups(events: list[dict[str, Any]], group_by: str, since_ms: int | None = None) -> list[dict[str, Any]]:
     buckets: dict[str, dict[str, Any]] = {}
+    model_usage_by_bucket: dict[str, dict[str, int]] = {}
     for e in events:
         if since_ms is not None and e["ts_ms"] < since_ms:
             continue
@@ -710,9 +732,12 @@ def _aggregate_groups(events: list[dict[str, Any]], group_by: str, since_ms: int
                 "lastSeenMs": 0,
             }
             buckets[key] = row
+            if group_by != "model":
+                model_usage_by_bucket[key] = {}
         else:
             row["name"] = _prefer_display_name(row["name"], name)
 
+        tok = e["input_tokens"] + e["cache_read_tokens"] + e["cache_write_tokens"] + e["output_tokens"]
         row["turns"] += 1
         row["agents"].add(e["agent"])
         row["nodes"].add(str(e.get("node_role") or e.get("node_id") or "pc"))
@@ -721,7 +746,12 @@ def _aggregate_groups(events: list[dict[str, Any]], group_by: str, since_ms: int
         row["cacheWriteTokens"] += e["cache_write_tokens"]
         row["outputTokens"] += e["output_tokens"]
         row["reasoningTokens"] += e["reasoning_tokens"]
-        row["totalTokens"] += e["input_tokens"] + e["cache_read_tokens"] + e["cache_write_tokens"] + e["output_tokens"]
+        row["totalTokens"] += tok
+        if group_by != "model":
+            m_name = str(e.get("model") or "").strip()
+            if m_name and m_name != "unknown":
+                m_map = model_usage_by_bucket[key]
+                m_map[m_name] = m_map.get(m_name, 0) + tok
         if e["ts_ms"] > row["lastSeenMs"]:
             row["lastSeenMs"] = e["ts_ms"]
         c = e.get("cost_usd")
@@ -734,17 +764,56 @@ def _aggregate_groups(events: list[dict[str, Any]], group_by: str, since_ms: int
                 row["planEquivalentUsd"] += cf
 
     out: list[dict[str, Any]] = []
-    for row in buckets.values():
+    for key, row in buckets.items():
         all_in = row["inputTokens"] + row["cacheReadTokens"] + row["cacheWriteTokens"]
         row["cacheHitPercent"] = round((row["cacheReadTokens"] / all_in) * 100.0, 1) if all_in > 0 else 0.0
+        row["avgTokensPerTurn"] = int(round(row["totalTokens"] / row["turns"])) if row["turns"] > 0 else 0
         row["costUsd"] = round(row["costUsd"], 4)
         row["billedCostUsd"] = round(row["billedCostUsd"], 4)
         row["planEquivalentUsd"] = round(row["planEquivalentUsd"], 4)
         row["agents"] = sorted(row["agents"])
         row["nodes"] = sorted(row["nodes"])
+        if group_by != "model":
+            m_map = model_usage_by_bucket.get(key) or {}
+            row["topModels"] = [
+                m for m, _ in sorted(m_map.items(), key=lambda kv: kv[1], reverse=True)[:3]
+            ]
         out.append(row)
 
     out.sort(key=lambda r: (r["costUsd"], r["totalTokens"]), reverse=True)
+    return out
+
+
+def _aggregate_providers(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    buckets: dict[str, dict[str, Any]] = {}
+    for e in events:
+        prov = str(e.get("provider") or "other").strip().lower() or "other"
+        row = buckets.get(prov)
+        if row is None:
+            row = {
+                "provider": prov,
+                "models": set(),
+                "turns": 0,
+                "totalTokens": 0,
+                "costUsd": 0.0,
+            }
+            buckets[prov] = row
+        row["turns"] += 1
+        row["models"].add(str(e.get("model") or "unknown"))
+        row["totalTokens"] += e["input_tokens"] + e["cache_read_tokens"] + e["cache_write_tokens"] + e["output_tokens"]
+        if e.get("cost_usd") is not None:
+            row["costUsd"] += float(e["cost_usd"])
+
+    out: list[dict[str, Any]] = []
+    for row in buckets.values():
+        out.append({
+            "provider": row["provider"],
+            "modelsCount": len(row["models"]),
+            "turns": row["turns"],
+            "totalTokens": row["totalTokens"],
+            "costUsd": round(row["costUsd"], 4),
+        })
+    out.sort(key=lambda r: (r["totalTokens"], r["costUsd"]), reverse=True)
     return out
 
 
