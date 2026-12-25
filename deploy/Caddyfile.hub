@@ -1,0 +1,21 @@
+# Caddy reverse proxy template for OpenBill VPS Hub Dashboard (Built-In Login + PC Auto-Push)
+#
+# Usage:
+#   Replace __DOMAIN__ with your domain (e.g. openbill.example.com)
+#   and place in /etc/caddy/Caddyfile, then: sudo systemctl reload caddy
+
+__DOMAIN__ {
+    request_body {
+        max_size 20MB
+    }
+
+    header {
+        X-Robots-Tag "noindex, nofollow"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+
+    reverse_proxy 127.0.0.1:8787 {
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

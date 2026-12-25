@@ -1,11 +1,13 @@
-"""Ultra-lightweight HTTP server supporting both Hub Dashboard (`serve`) and VPS Headless Collector (`collector`)."""
+"""Ultra-lightweight HTTP server supporting Hub Dashboard (`serve` + optional built-in auth + push ingest) and Collector."""
 
 from __future__ import annotations
 
+import gzip
 import hmac
 import json
 import mimetypes
 import threading
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,12 +16,14 @@ from typing import Any
 
 from openbill import __version__
 from openbill.aggregator import HubAggregator, test_remote_node
+from openbill.auth import SessionAuth
 from openbill.config import OpenBillConfig, RemoteNodeConfig, save_runtime_settings
 from openbill.quotas import QuotaManager
 from openbill.storage import UsageStore
 
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+MAX_INGEST_BYTES = 16 * 1024 * 1024  # 16 MB decompressed cap
 
 
 def _safe_int(value: str | None, default: int | None = None) -> int | None:
@@ -37,9 +41,9 @@ def _safe_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _check_bearer(headers: Any, expected_token: str) -> bool:
+def _check_bearer(headers: Any, expected_token: str, *, allow_empty: bool = True) -> bool:
     if not expected_token:
-        return True
+        return allow_empty
     auth = headers.get("Authorization") or ""
     if not auth.startswith("Bearer "):
         return False
@@ -68,16 +72,45 @@ class OpenBillServer(ThreadingHTTPServer):
         self.store = store
         self.quotas = quotas
         self.hub = hub
+        self.auth = SessionAuth(cfg.dashboard_password)
 
 
 class OpenBillHandler(BaseHTTPRequestHandler):
     server: OpenBillServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: object) -> None:
-        # Quiet by default unless OPENBILL_VERBOSE=1
         return
 
-    def _send_json(self, data: Any, status: int = 200) -> None:
+    def _client_ip(self) -> str:
+        for hdr in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
+            val = self.headers.get(hdr)
+            if val:
+                return val.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _is_https(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
+        if proto == "https":
+            return True
+        cf = self.headers.get("CF-Visitor") or ""
+        return '"https"' in cf.lower()
+
+    def _is_authenticated(self) -> bool:
+        return self.server.auth.verify_cookie_header(self.headers.get("Cookie"))
+
+    def _require_browser_auth(self, *, is_api: bool) -> bool:
+        if self._is_authenticated():
+            return True
+        if is_api:
+            self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+        else:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", "/login")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        return False
+
+    def _send_json(self, data: Any, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -85,6 +118,10 @@ class OpenBillHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -94,17 +131,25 @@ class OpenBillHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self) -> dict[str, Any] | None:
+    def _read_json_body(self, *, max_bytes: int = 262_144) -> dict[str, Any] | None:
         length = _safe_int(self.headers.get("Content-Length"), 0) or 0
-        if length <= 0 or length > 262_144:
+        if length <= 0 or length > max_bytes:
             return None
         raw = self.rfile.read(length)
+        if (self.headers.get("Content-Encoding") or "").lower() == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                return None
+            if len(raw) > max_bytes:
+                return None
         try:
             parsed = json.loads(raw.decode("utf-8"))
             return parsed if isinstance(parsed, dict) else None
@@ -129,6 +174,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
                 "nodeId": self.server.cfg.node_id,
                 "nodeName": self.server.cfg.node_name,
                 "nodeRole": self.server.cfg.node_role,
+                "authEnabled": self.server.auth.enabled,
             })
             return
 
@@ -142,11 +188,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             since_ms = _safe_int(q1("since_ms"))
             until_ms = _safe_int(q1("until_ms"))
             events = self.server.store.query_events(since_ms=since_ms, until_ms=until_ms)
-            # Strip absolute project_path over network for privacy; project_key & project_name stay intact
-            sanitized = [
-                {k: ("" if k == "project_path" else v) for k, v in e.items()}
-                for e in events
-            ]
+            sanitized = [{k: ("" if k == "project_path" else v) for k, v in e.items()} for e in events]
             self._send_json({
                 "nodeId": self.server.cfg.node_id,
                 "nodeName": self.server.cfg.node_name,
@@ -168,13 +210,35 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             self._send_json(payload)
             return
 
-        # Headless collector mode exposes no UI routes
         if self.server.mode == "collector":
             self._send_json({"error": "collector_mode_only", "hint": "Use /api/health or /api/v1/collector/*"}, status=404)
             return
 
-        # 3. Hub Dashboard APIs
+        # 3. Auth status & Login page (accessible before sign-in)
+        if path == "/api/auth/status":
+            self._send_json({
+                "authEnabled": self.server.auth.enabled,
+                "authenticated": self._is_authenticated(),
+            })
+            return
+
+        if path == "/login":
+            if not self.server.auth.enabled or self._is_authenticated():
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            self._serve_static("/login.html")
+            return
+
+        if path == "/styles.css":
+            self._serve_static("/styles.css")
+            return
+
+        # 4. Protected Hub Dashboard APIs
         if path == "/api/dashboard":
+            if not self._require_browser_auth(is_api=True):
+                return
             data = self.server.hub.build_dashboard(
                 node_filter=q1("node", "all"),
                 rng=q1("range", "30d"),
@@ -190,6 +254,8 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/quotas":
+            if not self._require_browser_auth(is_api=True):
+                return
             live_param = q1("live", "")
             live_override = None if live_param == "" else _safe_bool(live_param, True)
             async_mode = _safe_bool(q1("async"), True)
@@ -203,6 +269,8 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/export.csv":
+            if not self._require_browser_auth(is_api=True):
+                return
             node = q1("node", "all")
             rng = q1("range", "30d")
             agent = q1("agent", "all")
@@ -216,19 +284,87 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings":
+            if not self._require_browser_auth(is_api=True):
+                return
             self._send_json(self.server.cfg.to_public_dict())
             return
 
-        # 4. Static Web UI files
+        # 5. Protected Static Web UI files
+        if not self._require_browser_auth(is_api=False):
+            return
         self._serve_static(path)
 
     def do_POST(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+
+        # Push ingest API (PC Auto-Push -> VPS Hub; fail-closed Bearer auth)
+        if path == "/api/v1/ingest":
+            if not self.server.cfg.ingest_token:
+                self._send_json({"error": "ingest_disabled"}, status=HTTPStatus.FORBIDDEN)
+                return
+            if not _check_bearer(self.headers, self.server.cfg.ingest_token, allow_empty=False):
+                self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+                return
+            body = self._read_json_body(max_bytes=MAX_INGEST_BYTES)
+            if body is None:
+                self._send_json({"error": "invalid_json"}, status=400)
+                return
+            node_id = str(body.get("nodeId") or "").strip()[:64]
+            if not node_id or node_id == self.server.cfg.node_id:
+                self._send_json({"error": "invalid_node_id"}, status=400)
+                return
+            node_name = str(body.get("nodeName") or node_id).strip()[:120]
+            node_role = str(body.get("nodeRole") or "pc").strip().lower()[:24]
+            events = body.get("events") if isinstance(body.get("events"), list) else []
+            quotas_obj = body.get("quotas")
+            quotas_json = json.dumps(quotas_obj, separators=(",", ":")) if isinstance(quotas_obj, dict) else None
+            count = self.server.store.ingest_pushed_batch(
+                node_id=node_id,
+                node_name=node_name,
+                node_role=node_role,
+                pushed_ms=int(time.time() * 1000),
+                events=events,
+                quotas_json=quotas_json,
+                replace_all=bool(body.get("replaceAll", False)),
+            )
+            self._send_json({"ok": True, "nodeId": node_id, "ingested": count})
+            return
+
         if self.server.mode == "collector":
             self._send_json({"error": "collector_mode_only"}, status=404)
             return
 
-        parsed = urllib.parse.urlsplit(self.path)
-        path = parsed.path
+        # Built-in login & logout
+        if path == "/api/auth/login":
+            body = self._read_json_body()
+            if body is None:
+                self._send_json({"error": "invalid_json"}, status=400)
+                return
+            ok, limited, token = self.server.auth.attempt_login(str(body.get("password") or ""), self._client_ip())
+            if limited:
+                self._send_json({"ok": False, "error": "Too many failed attempts. Wait 5 minutes."}, status=HTTPStatus.TOO_MANY_REQUESTS)
+                return
+            if not ok:
+                self._send_json({"ok": False, "error": "Invalid password"}, status=HTTPStatus.UNAUTHORIZED)
+                return
+            headers = {}
+            if token:
+                headers["Set-Cookie"] = self.server.auth.build_set_cookie(token, secure=self._is_https())
+            self._send_json({"ok": True}, extra_headers=headers)
+            return
+
+        if path == "/api/auth/logout":
+            self._send_json(
+                {"ok": True},
+                extra_headers={"Set-Cookie": self.server.auth.build_clear_cookie(secure=self._is_https())},
+            )
+            return
+
+        # Protected Hub POST routes
+        if not self._require_browser_auth(is_api=True):
+            return
+
         body = self._read_json_body()
         if body is None:
             self._send_json({"error": "invalid_json"}, status=400)
@@ -327,7 +463,6 @@ def create_server(cfg: OpenBillConfig, mode: str = "hub", *, auto_sync: bool = T
     quotas = QuotaManager(store, cfg)
     hub = HubAggregator(store, cfg, quotas)
 
-    # Warm initial local index + live quota cache in background threads so server starts in <100ms
     if auto_sync:
         threading.Thread(target=hub.ensure_local_synced, kwargs={"force": True}, daemon=True).start()
         if cfg.live_probes_enabled:

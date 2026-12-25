@@ -156,6 +156,10 @@ window.addEventListener("storage", (e) => {
 // ---------------------------------------------------------------------------
 async function apiJson(url, opts) {
   const res = await fetch(url, opts);
+  if (res.status === 401) {
+    window.location.replace("/login");
+    throw new Error("Authentication required");
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -205,6 +209,7 @@ async function loadDashboard({ refresh = false } = {}) {
     renderTable(data.groups, data.totals);
     if (data.settings) {
       document.getElementById("live-probes-switch").checked = Boolean(data.settings.liveProbesEnabled);
+      document.getElementById("btn-logout").hidden = !data.settings.authEnabled;
     }
   } catch (err) {
     showError(`Failed to load dashboard telemetry: ${err.message}`);
@@ -268,7 +273,8 @@ function renderNodeTabs(nodes) {
   for (const n of nodes) {
     tabs.push({ id: n.id, label: n.name, role: n.role, online: n.online });
   }
-  if (!roles.has("vps")) {
+  const hostRole = state.dashboard?.settings?.nodeRole;
+  if (hostRole !== "vps" && !roles.has("vps")) {
     tabs.push({ id: "__add_vps__", label: "+ Connect VPS", isAction: true });
   }
 
@@ -291,8 +297,10 @@ function renderNodeStrip(nodes) {
   strip.innerHTML = nodes.map((n) => {
     const statusDot = `<span class="dot ${n.online ? "dot-ok" : "dot-off"}"></span>`;
     const meta = n.online
-      ? `${fmtExact(n.eventCount)} events${n.local ? " · local" : n.latencyMs != null ? ` · ${n.latencyMs}ms` : ""}`
-      : `offline`;
+      ? `${fmtExact(n.eventCount)} events${n.local ? " · local" : n.push ? ` · pushed ${formatLocalStamp(n.lastSyncAt)}` : n.latencyMs != null ? ` · ${n.latencyMs}ms` : ""}`
+      : n.push
+        ? `${fmtExact(n.eventCount)} events · last push ${formatLocalStamp(n.lastSyncAt)}`
+        : `offline`;
     const err = n.error ? `<span class="node-chip-err" title="${escapeHtml(n.error)}">(${escapeHtml(n.error.slice(0, 48))})</span>` : "";
     return `
       <div class="node-chip">
@@ -913,6 +921,14 @@ function renderDraftNodes() {
 // Event Wiring
 // ---------------------------------------------------------------------------
 document.getElementById("btn-theme").addEventListener("click", toggleTheme);
+
+document.getElementById("btn-logout")?.addEventListener("click", async () => {
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } finally {
+    window.location.replace("/login");
+  }
+});
 
 document.getElementById("node-tablist").addEventListener("click", (e) => {
   const settingsBtn = e.target.closest("[data-open-settings]");

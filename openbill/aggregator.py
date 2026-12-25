@@ -322,6 +322,7 @@ class HubAggregator:
                 self.quotas.get_quotas(force_refresh=force, live_override=live_flag, async_mode=async_quotas)
             )
 
+        seen_node_ids = {self.cfg.node_id}
         enabled_remotes = [n for n in self.cfg.remote_nodes if n.enabled]
         if enabled_remotes:
             with ThreadPoolExecutor(max_workers=min(4, len(enabled_remotes))) as pool:
@@ -340,12 +341,14 @@ class HubAggregator:
                 ]
                 for fut in futs:
                     res = fut.result()
+                    seen_node_ids.add(res["id"])
                     nodes.append(
                         {
                             "id": res["id"],
                             "name": res["name"],
                             "role": res["role"],
                             "local": False,
+                            "push": False,
                             "online": res["online"],
                             "latencyMs": res["latencyMs"],
                             "lastSyncAt": res["lastSyncAt"],
@@ -357,6 +360,54 @@ class HubAggregator:
                         all_events.extend(res["events"])
                     if include_quotas and res.get("quotas"):
                         quota_reports.append(res["quotas"])
+
+        # Merge persisted pushed nodes (e.g. PC Auto-Push -> VPS Hub)
+        now_ms = int(time.time() * 1000)
+        for pn in self.store.get_pushed_nodes():
+            nid = str(pn["node_id"])
+            if nid in seen_node_ids:
+                continue
+            seen_node_ids.add(nid)
+            last_push_ms = int(pn["last_push_ms"])
+            is_online = (now_ms - last_push_ms) <= 210_000  # online if pushed within 3.5 minutes
+            pushed_evts = (
+                self.store.query_pushed_events(node_id=nid, since_ms=since_ms, until_ms=until_ms)
+                if include_events
+                else []
+            )
+            nodes.append(
+                {
+                    "id": nid,
+                    "name": pn["node_name"],
+                    "role": pn["node_role"],
+                    "local": False,
+                    "push": True,
+                    "online": is_online,
+                    "latencyMs": None,
+                    "lastSyncAt": datetime.fromtimestamp(last_push_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "eventCount": len(pushed_evts),
+                    "error": None if is_online else "PC idle / offline (showing cached history)",
+                }
+            )
+            if include_events:
+                all_events.extend(pushed_evts)
+            if include_quotas and pn.get("quotas_json"):
+                try:
+                    qp = json.loads(pn["quotas_json"])
+                except Exception:
+                    qp = None
+                if isinstance(qp, dict):
+                    qp["nodeId"] = nid
+                    qp["nodeName"] = pn["node_name"]
+                    qp["nodeRole"] = pn["node_role"]
+                    qp["refreshing"] = []
+                    for p in qp.get("providers") or []:
+                        p["nodeId"] = nid
+                        p["nodeName"] = pn["node_name"]
+                        p["nodeRole"] = pn["node_role"]
+                        p["id"] = f"{nid}:{p.get('agent', p.get('id'))}"
+                        p["refreshing"] = False
+                    quota_reports.append(qp)
 
         return nodes, all_events, quota_reports
 

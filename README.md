@@ -23,7 +23,26 @@ Inspired by the quota UX & first-party CLI security model of [OpenMausBot](https
 
 ## Quick Start
 
-### 1. Run Hub Dashboard on PC (Windows / macOS / Linux)
+### Mode A — Hosted Hub on VPS + PC Auto-Push (Access from PC, Phone, Anywhere)
+
+1. **Install Hub on VPS (with built-in 30-day session login & push ingest):**
+   ```bash
+   git clone https://github.com/haikalthrq/OpenBill.git
+   cd OpenBill
+   sudo bash deploy/install-vps-hub.sh --port 8787
+   ```
+   Put Caddy ([deploy/Caddyfile.hub](deploy/Caddyfile.hub)) or Nginx ([deploy/nginx-hub.conf](deploy/nginx-hub.conf)) in front for HTTPS.
+2. **Enable Always-On PC Auto-Push on Windows** (silently pushes incremental PC events & quotas every 60s via gzip + Bearer token):
+   ```powershell
+   .\deploy\install-pc-pusher.ps1 -Url "https://your-domain" -Token "<OPENBILL_INGEST_TOKEN>"
+   # To remove later:
+   .\deploy\uninstall-pc-pusher.ps1
+   ```
+3. Open `https://your-domain` from your PC or phone, sign in once (stays signed in 30 days), and switch cleanly between **All Nodes**, **PC**, and **VPS**.
+
+### Mode B — Local Hub on PC + Headless VPS Collector
+
+1. **Run Hub Dashboard on PC (Windows / macOS / Linux):**
 
 ```bash
 git clone https://github.com/haikalthrq/OpenBill.git
@@ -47,7 +66,7 @@ To make it **always-on at Windows login** (background `pythonw.exe`, zero termin
 
 Open `http://127.0.0.1:8787` in your browser.
 
-### 2. Run Headless Collector on VPS (Linux)
+2. **Run Headless Collector on VPS (Linux):**
 
 ```bash
 git clone https://github.com/haikalthrq/OpenBill.git

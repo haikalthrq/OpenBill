@@ -1,0 +1,22 @@
+[Unit]
+Description=OpenBill Hub Dashboard (VPS Always-On with Built-In Auth & PC Push Ingest)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__INSTALL_DIR__
+Environment=OPENBILL_NODE_ROLE=vps
+Environment=OPENBILL_NODE_ID=vps
+Environment=OPENBILL_HOST=__BIND_HOST__
+Environment=OPENBILL_PORT=__PORT__
+EnvironmentFile=-/etc/openbill/hub.env
+ExecStart=/usr/bin/python3 __INSTALL_DIR__/openbill.py serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

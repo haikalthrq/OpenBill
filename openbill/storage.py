@@ -64,6 +64,44 @@ CREATE TABLE IF NOT EXISTS quota_cache (
     fetched_ms   INTEGER NOT NULL,
     error_text   TEXT
 );
+
+CREATE TABLE IF NOT EXISTS pushed_nodes (
+    node_id       TEXT PRIMARY KEY,
+    node_name     TEXT NOT NULL,
+    node_role     TEXT NOT NULL,
+    last_push_ms  INTEGER NOT NULL,
+    quotas_json   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pushed_events (
+    node_id            TEXT NOT NULL,
+    event_id           TEXT NOT NULL,
+    agent              TEXT NOT NULL,
+    provider           TEXT NOT NULL,
+    model              TEXT NOT NULL,
+    project_key        TEXT NOT NULL,
+    project_name       TEXT NOT NULL,
+    session_id         TEXT NOT NULL,
+    ts_ms              INTEGER NOT NULL,
+    input_tokens       INTEGER NOT NULL,
+    cache_read_tokens  INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    output_tokens      INTEGER NOT NULL,
+    reasoning_tokens   INTEGER NOT NULL,
+    cost_usd           REAL,
+    cost_source        TEXT NOT NULL,
+    billing_mode       TEXT NOT NULL,
+    PRIMARY KEY (node_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pushed_events_ts ON pushed_events(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_pushed_events_node_ts ON pushed_events(node_id, ts_ms);
+
+CREATE TABLE IF NOT EXISTS push_watermarks (
+    target_url      TEXT PRIMARY KEY,
+    last_ts_ms      INTEGER NOT NULL,
+    last_push_ms    INTEGER NOT NULL
+);
 """
 
 
@@ -269,6 +307,130 @@ class UsageStore:
             base["providers"] = provs
             base["topModel"] = top_m["model"] if top_m else None
             return base
+
+    # ------------------------------------------------------------------
+    # Pushed remote nodes storage (PC Auto-Push -> VPS Hub)
+    # ------------------------------------------------------------------
+    def ingest_pushed_batch(
+        self,
+        *,
+        node_id: str,
+        node_name: str,
+        node_role: str,
+        pushed_ms: int,
+        events: list[dict],
+        quotas_json: str | None = None,
+        replace_all: bool = False,
+    ) -> int:
+        rows = [
+            (
+                node_id,
+                str(e["event_id"]),
+                str(e["agent"]),
+                str(e.get("provider") or ""),
+                str(e.get("model") or "unknown"),
+                str(e.get("project_key") or "unassigned"),
+                str(e.get("project_name") or "Unassigned"),
+                str(e.get("session_id") or ""),
+                int(e["ts_ms"]),
+                int(e.get("input_tokens") or 0),
+                int(e.get("cache_read_tokens") or 0),
+                int(e.get("cache_write_tokens") or 0),
+                int(e.get("output_tokens") or 0),
+                int(e.get("reasoning_tokens") or 0),
+                None if e.get("cost_usd") is None else float(e["cost_usd"]),
+                str(e.get("cost_source") or "estimated"),
+                str(e.get("billing_mode") or "plan"),
+            )
+            for e in events
+            if isinstance(e, dict) and e.get("event_id") and e.get("agent") and e.get("ts_ms") is not None
+        ]
+        with self._lock:
+            cur = self._conn.cursor()
+            if replace_all:
+                cur.execute("DELETE FROM pushed_events WHERE node_id = ?", (node_id,))
+            if rows:
+                cur.executemany(
+                    """
+                    INSERT OR REPLACE INTO pushed_events (
+                        node_id, event_id, agent, provider, model, project_key, project_name,
+                        session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            existing = cur.execute(
+                "SELECT quotas_json FROM pushed_nodes WHERE node_id = ?", (node_id,)
+            ).fetchone()
+            final_quotas = quotas_json if quotas_json is not None else (existing["quotas_json"] if existing else None)
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO pushed_nodes (node_id, node_name, node_role, last_push_ms, quotas_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (node_id, node_name, node_role, pushed_ms, final_quotas),
+            )
+            self._conn.commit()
+            return len(rows)
+
+    def get_pushed_nodes(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT node_id, node_name, node_role, last_push_ms, quotas_json FROM pushed_nodes ORDER BY node_id"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def query_pushed_events(
+        self,
+        *,
+        node_id: str | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if node_id:
+            clauses.append("e.node_id = ?")
+            params.append(node_id)
+        if since_ms is not None:
+            clauses.append("e.ts_ms >= ?")
+            params.append(since_ms)
+        if until_ms is not None:
+            clauses.append("e.ts_ms <= ?")
+            params.append(until_ms)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT e.node_id, n.node_name, n.node_role,
+                   e.event_id, e.agent, e.provider, e.model, e.project_key, e.project_name,
+                   '' AS project_path, e.session_id, e.ts_ms,
+                   e.input_tokens, e.cache_read_tokens, e.cache_write_tokens,
+                   e.output_tokens, e.reasoning_tokens, e.cost_usd, e.cost_source, e.billing_mode
+            FROM pushed_events e
+            JOIN pushed_nodes n ON n.node_id = e.node_id
+            {where}
+            ORDER BY e.ts_ms ASC
+        """
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def get_push_watermark(self, target_url: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_ts_ms FROM push_watermarks WHERE target_url = ?", (target_url,)
+            ).fetchone()
+            return int(row["last_ts_ms"]) if row else 0
+
+    def set_push_watermark(self, target_url: str, last_ts_ms: int, last_push_ms: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO push_watermarks (target_url, last_ts_ms, last_push_ms)
+                VALUES (?, ?, ?)
+                """,
+                (target_url, last_ts_ms, last_push_ms),
+            )
+            self._conn.commit()
 
     def query_events(self, since_ms: int | None = None, until_ms: int | None = None, agent: str | None = None) -> list[dict]:
         clauses: list[str] = []

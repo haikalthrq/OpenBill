@@ -10,6 +10,7 @@ from pathlib import Path
 from openbill import __version__
 from openbill.aggregator import HubAggregator
 from openbill.config import default_data_dir, load_config
+from openbill.pusher import run_pusher_loop
 from openbill.quotas import QuotaManager
 from openbill.server import create_server
 from openbill.storage import UsageStore
@@ -53,6 +54,14 @@ def main(argv: list[str] | None = None) -> int:
     p_col.add_argument("--token", help="Bearer token required by Hub to query this collector")
     p_col.add_argument("--no-live", action="store_true", help="Disable live CLI quota probes on this collector")
 
+    p_push = sub.add_parser("push", help="Run background PC Auto-Push daemon to a remote OpenBill Hub")
+    p_push.add_argument("--url", help="Remote Hub URL (e.g. https://openbill.example.com)")
+    p_push.add_argument("--token", help="Bearer ingest token (or set push_token in openbill.json / OPENBILL_PUSH_TOKEN)")
+    p_push.add_argument("--interval", type=int, help="Push interval in seconds (default 60)")
+    p_push.add_argument("--once", action="store_true", help="Push once and exit")
+    p_push.add_argument("--full", action="store_true", help="Force full historical backfill on first push")
+    p_push.add_argument("--no-live", action="store_true", help="Disable live CLI quota probes during push")
+
     p_snap = sub.add_parser("snapshot", help="Print JSON usage summary to stdout and exit")
     p_snap.add_argument("--range", default="7d", choices=("24h", "7d", "30d", "90d", "all"))
     p_snap.add_argument("--node", default="all")
@@ -80,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         mode = "collector" if cmd == "collector" else "hub"
         srv = create_server(cfg, mode=mode)
         url = f"http://{cfg.host}:{cfg.port}"
-        print(f"OpenBill v{__version__} [{mode}] listening on {url} (node={cfg.node_name}, live_probes={'ON' if cfg.live_probes_enabled else 'OFF'})", flush=True)
+        print(f"OpenBill v{__version__} [{mode}] listening on {url} (node={cfg.node_name}, auth={'ON' if srv.auth.enabled else 'OFF'}, live_probes={'ON' if cfg.live_probes_enabled else 'OFF'})", flush=True)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
@@ -89,6 +98,23 @@ def main(argv: list[str] | None = None) -> int:
             srv.server_close()
             srv.store.close()
         return 0
+
+    if cmd == "push":
+        target_url = (args.url or cfg.push_target_url or "").strip().rstrip("/")
+        token = (args.token or cfg.push_token or "").strip()
+        if not target_url or not token:
+            print("Error: --url and --token (or push_target_url/push_token in openbill.json) are required.", file=sys.stderr)
+            return 2
+        interval = max(15, int(args.interval or cfg.push_interval_sec or 60))
+        return run_pusher_loop(
+            cfg,
+            target_url=target_url,
+            token=token,
+            interval_sec=interval,
+            full_backfill=bool(args.full),
+            live_quotas=not bool(args.no_live),
+            once=bool(args.once),
+        )
 
     store = UsageStore(cfg.cache_db_path)
     quotas = QuotaManager(store, cfg)

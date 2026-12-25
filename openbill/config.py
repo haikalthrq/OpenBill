@@ -40,6 +40,11 @@ class OpenBillConfig:
     host: str = "127.0.0.1"
     port: int = 8787
     collector_token: str = ""
+    ingest_token: str = ""
+    dashboard_password: str = ""
+    push_target_url: str = ""
+    push_token: str = ""
+    push_interval_sec: int = 60
     live_probes_enabled: bool = True
     opencode_go_probe: bool = False
     live_probe_ttl_sec: int = 300
@@ -58,6 +63,7 @@ class OpenBillConfig:
             "nodeId": self.node_id,
             "nodeName": self.node_name,
             "nodeRole": self.node_role,
+            "authEnabled": bool(self.dashboard_password),
             "liveProbesEnabled": self.live_probes_enabled,
             "liveProbeTtlSec": self.live_probe_ttl_sec,
             "budget": {
@@ -171,13 +177,25 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
     if live_env is not None:
         live_default = live_env.strip().lower() not in ("0", "false", "off", "no")
 
+    collector_token = str(raw.get("collector_token") or os.environ.get("OPENBILL_COLLECTOR_TOKEN") or "")
+    ingest_token = str(raw.get("ingest_token") or os.environ.get("OPENBILL_INGEST_TOKEN") or collector_token)
+    dashboard_password = str(raw.get("dashboard_password") or os.environ.get("OPENBILL_DASHBOARD_PASSWORD") or "")
+    push_target_url = str(raw.get("push_target_url") or os.environ.get("OPENBILL_PUSH_URL") or "").rstrip("/")
+    push_token = str(raw.get("push_token") or os.environ.get("OPENBILL_PUSH_TOKEN") or "")
+    push_interval_sec = int(raw.get("push_interval_sec") or os.environ.get("OPENBILL_PUSH_INTERVAL") or 60)
+
     return OpenBillConfig(
         node_id=node_id,
         node_name=node_name,
         node_role=role,
         host=str(raw.get("host") or os.environ.get("OPENBILL_HOST") or "127.0.0.1"),
         port=int(raw.get("port") or os.environ.get("OPENBILL_PORT") or 8787),
-        collector_token=str(raw.get("collector_token") or os.environ.get("OPENBILL_COLLECTOR_TOKEN") or ""),
+        collector_token=collector_token,
+        ingest_token=ingest_token,
+        dashboard_password=dashboard_password,
+        push_target_url=push_target_url,
+        push_token=push_token,
+        push_interval_sec=max(15, push_interval_sec),
         live_probes_enabled=live_default,
         opencode_go_probe=bool(raw.get("opencode_go_probe", False)),
         live_probe_ttl_sec=int(raw.get("live_probe_ttl_sec", 300)),

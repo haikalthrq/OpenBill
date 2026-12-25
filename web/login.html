@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("openbill.color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>Sign in — OpenBill</title>
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    .login-wrap {
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+    }
+    .login-card {
+      width: min(380px, 100%);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      padding: 24px;
+    }
+    .login-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .login-head h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+    .login-sub {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+    .login-form {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .login-err {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--danger-soft);
+      color: var(--danger);
+      font-size: 12.5px;
+    }
+  </style>
+</head>
+<body>
+  <main class="login-wrap">
+    <section class="card login-card" aria-labelledby="login-title">
+      <div>
+        <div class="login-head">
+          <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" rx="5" fill="currentColor" opacity="0.14"/>
+            <path d="M7 15.5V11m5 4.5V7.5m5 8V10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+          </svg>
+          <h1 id="login-title">OpenBill</h1>
+        </div>
+        <p class="login-sub">Enter your dashboard password to view PC &amp; VPS AI usage. Your session stays signed in for 30 days.</p>
+      </div>
+
+      <form id="login-form" class="login-form">
+        <input type="text" name="username" value="openbill" autocomplete="username" class="sr-only" tabindex="-1" aria-hidden="true">
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" name="password" type="password" class="input" autocomplete="current-password" required autofocus placeholder="Dashboard password">
+        </label>
+        <div id="login-error" class="login-err" role="alert" hidden></div>
+        <button id="login-submit" type="submit" class="btn btn-primary">Sign in</button>
+      </form>
+    </section>
+  </main>
+
+  <script type="module">
+    const form = document.getElementById("login-form");
+    const pwInput = document.getElementById("login-password");
+    const errEl = document.getElementById("login-error");
+    const btn = document.getElementById("login-submit");
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl.hidden = true;
+      btn.disabled = true;
+      btn.textContent = "Signing in…";
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: pwInput.value }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          errEl.textContent = data.error || "Sign in failed";
+          errEl.hidden = false;
+          pwInput.select();
+          return;
+        }
+        window.location.replace("/");
+      } catch (err) {
+        errEl.textContent = `Network error: ${err.message}`;
+        errEl.hidden = false;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sign in";
+      }
+    });
+  </script>
+</body>
+</html>
