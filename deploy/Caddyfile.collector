@@ -1,0 +1,35 @@
+# Caddy reverse proxy template for OpenBill Headless VPS Collector (automatic HTTPS)
+#
+# Usage:
+#   Replace __DOMAIN__ with your domain (e.g. openbill.example.com)
+#   and append to /etc/caddy/Caddyfile, then: sudo systemctl reload caddy
+
+__DOMAIN__ {
+    header {
+        X-Robots-Tag "noindex, nofollow"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+
+    @health path /api/health
+    handle @health {
+        reverse_proxy 127.0.0.1:8787
+    }
+
+    @collector {
+        path /api/v1/collector/*
+        header Authorization "Bearer *"
+    }
+    handle @collector {
+        reverse_proxy 127.0.0.1:8787
+    }
+
+    @collector_unauth path /api/v1/collector/*
+    handle @collector_unauth {
+        respond `{"error":"missing_authorization"}` 401
+    }
+
+    handle {
+        respond `{"error":"not_found"}` 404
+    }
+}

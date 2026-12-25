@@ -1,0 +1,207 @@
+"""End-to-end tests for PC Hub + Headless VPS Collector separation, Bearer auth, and CSV export."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from openbill.config import OpenBillConfig, RemoteNodeConfig
+from openbill.parsers.base import UsageEvent
+from openbill.server import create_server
+
+
+def _req(url: str, *, method: str = "GET", token: str = "", body: dict | None = None) -> tuple[int, str]:
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.read().decode("utf-8", errors="replace")
+        finally:
+            exc.close()
+
+
+class TestHubAndVpsCollector(unittest.TestCase):
+    def test_pc_hub_and_vps_collector_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            now_ms = int(time.time() * 1000)
+
+            # 1. Start Headless VPS Collector with Bearer token auth
+            vps_cfg = OpenBillConfig(
+                node_id="vps-1",
+                node_name="VPS Prod",
+                node_role="vps",
+                host="127.0.0.1",
+                port=0,
+                collector_token="secret-vps-token",
+                live_probes_enabled=False,
+                cache_db_path=str(Path(td) / "vps.db"),
+                config_path=str(Path(td) / "vps.json"),
+            )
+            vps_srv = create_server(vps_cfg, mode="collector", auto_sync=False)
+            vps_srv.hub._last_local_sync_ms = now_ms  # Prevent touching real host files during unit test
+            vps_srv.store.replace_file_events(
+                "claude",
+                "vps-mock.jsonl",
+                1,
+                100,
+                now_ms,
+                [
+                    UsageEvent(
+                        event_id="vps-e1",
+                        agent="claude",
+                        provider="anthropic",
+                        model="claude-sonnet-5-5",
+                        project_key="api-backend",
+                        project_name="API Backend",
+                        project_path="/srv/secret-path/api-backend",
+                        session_id="s1",
+                        ts_ms=now_ms - 60_000,
+                        input_tokens=10_000,
+                        cache_read_tokens=40_000,
+                        cache_write_tokens=0,
+                        output_tokens=2_000,
+                        reasoning_tokens=0,
+                        cost_usd=0.072,
+                        cost_source="estimated",
+                        billing_mode="plan",
+                        source_file="vps-mock.jsonl",
+                    )
+                ],
+            )
+            vps_port = vps_srv.server_address[1]
+            t_vps = threading.Thread(target=vps_srv.serve_forever, daemon=True)
+            t_vps.start()
+
+            # 2. Start PC Hub connected to VPS Collector
+            pc_cfg = OpenBillConfig(
+                node_id="pc-main",
+                node_name="Main PC",
+                node_role="pc",
+                host="127.0.0.1",
+                port=0,
+                live_probes_enabled=False,
+                cache_db_path=str(Path(td) / "pc.db"),
+                config_path=str(Path(td) / "pc.json"),
+                remote_nodes=[
+                    RemoteNodeConfig(
+                        id="vps-1",
+                        name="VPS Prod",
+                        role="vps",
+                        url=f"http://127.0.0.1:{vps_port}",
+                        token="secret-vps-token",
+                    )
+                ],
+            )
+            pc_srv = create_server(pc_cfg, mode="hub", auto_sync=False)
+            pc_srv.hub._last_local_sync_ms = now_ms
+            pc_srv.store.replace_file_events(
+                "codex",
+                "pc-mock.jsonl",
+                1,
+                100,
+                now_ms,
+                [
+                    UsageEvent(
+                        event_id="pc-e1",
+                        agent="codex",
+                        provider="openai",
+                        model="gpt-6.2-sol",
+                        project_key="openbill",
+                        project_name="OpenBill",
+                        project_path=r"D:\My Files\Personal Project\OpenBill",
+                        session_id="s2",
+                        ts_ms=now_ms - 30_000,
+                        input_tokens=5_000,
+                        cache_read_tokens=15_000,
+                        cache_write_tokens=0,
+                        output_tokens=1_000,
+                        reasoning_tokens=0,
+                        cost_usd=0.031,
+                        cost_source="estimated",
+                        billing_mode="plan",
+                        source_file="pc-mock.jsonl",
+                    )
+                ],
+            )
+            pc_port = pc_srv.server_address[1]
+            t_pc = threading.Thread(target=pc_srv.serve_forever, daemon=True)
+            t_pc.start()
+
+            try:
+                # Unauthorized collector request must be rejected (401)
+                st_unauth, _ = _req(f"http://127.0.0.1:{vps_port}/api/v1/collector/events")
+                self.assertEqual(st_unauth, 401)
+
+                # Collector strips absolute file paths for privacy
+                st_auth, raw_auth = _req(f"http://127.0.0.1:{vps_port}/api/v1/collector/events", token="secret-vps-token")
+                self.assertEqual(st_auth, 200)
+                auth_data = json.loads(raw_auth)
+                self.assertEqual(auth_data["events"][0]["project_path"], "")
+
+                # Hub: All nodes returns both PC & VPS (2 turns)
+                st_all, raw_all = _req(f"http://127.0.0.1:{pc_port}/api/dashboard?node=all&range=7d")
+                self.assertEqual(st_all, 200)
+                d_all = json.loads(raw_all)
+                self.assertEqual(d_all["totals"]["turns"], 2)
+                self.assertEqual(len(d_all["nodes"]), 2)
+                self.assertTrue(all(n["online"] for n in d_all["nodes"]))
+
+                # Hub: PC only returns 1 turn (OpenBill)
+                _, raw_pc = _req(f"http://127.0.0.1:{pc_port}/api/dashboard?node=pc&range=7d")
+                d_pc = json.loads(raw_pc)
+                self.assertEqual(d_pc["totals"]["turns"], 1)
+                self.assertEqual(d_pc["groups"][0]["name"], "OpenBill")
+
+                # Hub: VPS only returns 1 turn (API Backend)
+                _, raw_vps = _req(f"http://127.0.0.1:{pc_port}/api/dashboard?node=vps&range=7d")
+                d_vps = json.loads(raw_vps)
+                self.assertEqual(d_vps["totals"]["turns"], 1)
+                self.assertEqual(d_vps["groups"][0]["name"], "API Backend")
+
+                # Hub: Quotas endpoint works for both nodes
+                st_q, raw_q = _req(f"http://127.0.0.1:{pc_port}/api/quotas?node=all&live=0")
+                self.assertEqual(st_q, 200)
+                dq = json.loads(raw_q)
+                self.assertEqual(len(dq["providers"]), 10)  # 5 agents on PC + 5 agents on VPS
+
+                # Hub: CSV export works
+                st_csv, csv_body = _req(f"http://127.0.0.1:{pc_port}/api/export.csv?node=all&range=7d")
+                self.assertEqual(st_csv, 200)
+                self.assertIn("timestamp_utc,node_id", csv_body)
+                self.assertIn("API Backend", csv_body)
+                self.assertIn("OpenBill", csv_body)
+
+                # Hub: Node connection test endpoint works
+                st_t, raw_t = _req(
+                    f"http://127.0.0.1:{pc_port}/api/nodes/test",
+                    method="POST",
+                    body={"url": f"http://127.0.0.1:{vps_port}", "token": "secret-vps-token"},
+                )
+                self.assertEqual(st_t, 200)
+                self.assertTrue(json.loads(raw_t)["ok"])
+            finally:
+                pc_srv.shutdown()
+                pc_srv.server_close()
+                pc_srv.store.close()
+                vps_srv.shutdown()
+                vps_srv.server_close()
+                vps_srv.store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

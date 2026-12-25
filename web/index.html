@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("openbill.color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>OpenBill — AI Agent Token, Quota &amp; Spend Monitor</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+          <rect x="2" y="2" width="20" height="20" rx="5" fill="currentColor" opacity="0.14"/>
+          <path d="M7 15.5V11m5 4.5V7.5m5 8V10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name">OpenBill</span>
+          <span class="brand-sub" id="sync-status" aria-live="polite">Loading telemetry…</span>
+        </div>
+      </div>
+
+      <div class="node-tabs" role="tablist" aria-label="Device scope" id="node-tablist">
+        <button type="button" role="tab" id="tab-node-all" data-node="all" aria-selected="true">All Nodes</button>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="live-toggle" title="Toggle first-party CLI live quota checks (Cara 2). When OFF, reads local logs only with zero subprocesses.">
+          <input id="live-probes-switch" type="checkbox" switch checked>
+          <span>Live Quotas</span>
+        </label>
+
+        <button type="button" class="btn btn-ghost" id="btn-refresh" title="Refresh local logs and live quotas">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" class="icon-spin-target">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.75H10.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+
+        <button type="button" class="btn btn-ghost" id="btn-settings" aria-haspopup="dialog">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path d="M8 10.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5Z" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M13.2 9.9a1.1 1.1 0 0 0 .22 1.21l.04.04a1.33 1.33 0 1 1-1.88 1.88l-.04-.04a1.1 1.1 0 0 0-1.21-.22 1.1 1.1 0 0 0-.67 1.01v.11a1.33 1.33 0 1 1-2.66 0v-.06a1.1 1.1 0 0 0-.72-1.01 1.1 1.1 0 0 0-1.21.22l-.04.04a1.33 1.33 0 1 1-1.88-1.88l.04-.04a1.1 1.1 0 0 0 .22-1.21 1.1 1.1 0 0 0-1.01-.67h-.11a1.33 1.33 0 1 1 0-2.66h.06a1.1 1.1 0 0 0 1.01-.72 1.1 1.1 0 0 0-.22-1.21l-.04-.04a1.33 1.33 0 1 1 1.88-1.88l.04.04a1.1 1.1 0 0 0 1.21.22h.05a1.1 1.1 0 0 0 .67-1.01v-.11a1.33 1.33 0 1 1 2.66 0v.06a1.1 1.1 0 0 0 .67 1.01 1.1 1.1 0 0 0 1.21-.22l.04-.04a1.33 1.33 0 1 1 1.88 1.88l-.04.04a1.1 1.1 0 0 0-.22 1.21v.05a1.1 1.1 0 0 0 1.01.67h.11a1.33 1.33 0 1 1 0 2.66h-.06a1.1 1.1 0 0 0-1.01.67Z" fill="none" stroke="currentColor" stroke-width="1.2"/>
+          </svg>
+          <span>Nodes &amp; Budget</span>
+        </button>
+
+        <button type="button" class="btn btn-icon" id="btn-theme" title="Toggle light/dark theme">
+          <span class="theme-option-dark" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="15" height="15"><path d="M13.2 10.4A5.5 5.5 0 0 1 5.6 2.8a5.5 5.5 0 1 0 7.6 7.6Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="theme-option-light" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="15" height="15"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </span>
+          <span class="sr-only">Toggle color theme</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="error-banner" class="alert-banner" role="alert" hidden></div>
+
+    <!-- Node Status Strip -->
+    <section class="node-strip" id="node-strip" aria-label="Connected nodes"></section>
+
+    <!-- Section 1: Plan Quotas & Reset Timers (OpenMausBot PlanUsage inspired) -->
+    <section class="section" aria-labelledby="heading-quotas">
+      <div class="section-head">
+        <div>
+          <h1 id="heading-quotas">Plan Quotas &amp; Reset Windows</h1>
+          <p class="section-desc" id="quota-subtitle">First-party CLI readings (cached 5m) with automatic local log fallback.</p>
+        </div>
+        <div class="section-actions">
+          <span class="meta-text" id="quota-fetched-at"></span>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-refresh-quotas">Check Quotas</button>
+        </div>
+      </div>
+      <div class="quota-grid" id="quota-grid" aria-live="polite">
+        <div class="card skeleton-card"></div>
+        <div class="card skeleton-card"></div>
+        <div class="card skeleton-card"></div>
+      </div>
+    </section>
+
+    <!-- Section 2: KPI Overview & Soft Budget -->
+    <section class="section" aria-labelledby="heading-overview">
+      <div class="section-head">
+        <div>
+          <h2 id="heading-overview">Token &amp; Spend Overview</h2>
+          <p class="section-desc">Separates API-billed spend from subscription plan-equivalent value, with cache reads isolated from writes.</p>
+        </div>
+        <div class="section-actions">
+          <a class="btn btn-sm btn-outline" id="btn-export-csv" href="/api/export.csv" download>
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 2.5v7.5m0 0L5.2 7.2M8 10l2.8-2.8M2.5 11.8v1.2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Export CSV
+          </a>
+        </div>
+      </div>
+
+      <div class="kpi-grid" id="kpi-grid">
+        <div class="card skeleton-kpi"></div>
+        <div class="card skeleton-kpi"></div>
+        <div class="card skeleton-kpi"></div>
+        <div class="card skeleton-kpi"></div>
+      </div>
+
+      <div id="budget-bar-container" hidden></div>
+      <div id="node-split-container" hidden></div>
+    </section>
+
+    <!-- Section 3: Time-Series Stacked Chart & Per-Project / Agent Breakdown (OpenBot inspired) -->
+    <section class="section" aria-labelledby="heading-breakdown">
+      <div class="toolbar" data-slot="usage-toolbar">
+        <div class="toolbar-group">
+          <label class="sr-only" for="select-range">Time range</label>
+          <select id="select-range" class="select">
+            <option value="24h">Last 24 hours</option>
+            <option value="7d">Last 7 days</option>
+            <option value="30d" selected>Last 30 days</option>
+            <option value="90d">Last 90 days</option>
+            <option value="all">All time</option>
+          </select>
+
+          <div class="segmented" role="group" aria-label="Chart interval" id="interval-group">
+            <button type="button" data-interval="auto" aria-pressed="true">Auto</button>
+            <button type="button" data-interval="hour" aria-pressed="false">Hour</button>
+            <button type="button" data-interval="day" aria-pressed="false">Day</button>
+            <button type="button" data-interval="week" aria-pressed="false">Week</button>
+            <button type="button" data-interval="month" aria-pressed="false">Month</button>
+          </div>
+        </div>
+
+        <div class="toolbar-group">
+          <div class="segmented" role="group" aria-label="Group breakdown by" id="groupby-group">
+            <button type="button" data-groupby="project" aria-pressed="true">By Project</button>
+            <button type="button" data-groupby="agent" aria-pressed="false">By Agent</button>
+            <button type="button" data-groupby="model" aria-pressed="false">By Model</button>
+            <button type="button" data-groupby="node" aria-pressed="false">By Node</button>
+          </div>
+
+          <label class="sr-only" for="select-agent">Filter agent</label>
+          <select id="select-agent" class="select">
+            <option value="all">All Agents</option>
+            <option value="claude">Claude Code</option>
+            <option value="codex">OpenAI Codex</option>
+            <option value="agy">Antigravity</option>
+            <option value="opencode">OpenCode</option>
+            <option value="ohmypi">Oh-My-Pi</option>
+          </select>
+
+          <div class="segmented" role="group" aria-label="Chart metric" id="metric-group">
+            <button type="button" data-metric="tokens" aria-pressed="true">Tokens</button>
+            <button type="button" data-metric="cost" aria-pressed="false">Spend ($)</button>
+          </div>
+
+          <label class="sr-only" for="input-search">Search projects or models</label>
+          <input id="input-search" type="search" class="input search-input" placeholder="Search project or model…">
+        </div>
+      </div>
+
+      <div class="card chart-card">
+        <div class="chart-head">
+          <h2 id="heading-breakdown">Usage Over Time</h2>
+          <div class="chart-legend" id="chart-legend"></div>
+        </div>
+        <div class="chart-stage" id="chart-stage"></div>
+        <div class="chart-tooltip" id="chart-tooltip" hidden></div>
+      </div>
+
+      <div class="card table-card">
+        <div class="table-head">
+          <h3 id="table-title">Projects</h3>
+          <span class="meta-text" id="table-meta"></span>
+        </div>
+        <div tabindex="0" role="region" aria-labelledby="table-title" class="table-wrapper">
+          <table id="breakdown-table">
+            <thead>
+              <tr>
+                <th scope="col"><button type="button" class="sort-btn" data-sort="name">Name</button></th>
+                <th scope="col">Agents / Nodes</th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="turns">Turns</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="inputTokens">Input</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="cacheHitPercent">Cache Hit</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="outputTokens">Output</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="totalTokens">Total Tokens</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="costUsd" aria-sort="descending">Est. Spend</button></th>
+                <th scope="col" class="num">Share</th>
+              </tr>
+            </thead>
+            <tbody id="breakdown-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native Settings Dialog: Remote VPS Nodes & Spend Budget -->
+  <dialog id="settings-dialog" class="dialog" closedby="any" aria-labelledby="dialog-title">
+    <form method="dialog" class="dialog-shell" id="settings-form">
+      <div class="dialog-header">
+        <h2 id="dialog-title">Nodes, Live Quotas &amp; Spend Budget</h2>
+        <button type="button" class="btn btn-icon" id="btn-close-dialog" aria-label="Close">✕</button>
+      </div>
+
+      <div class="dialog-body">
+        <fieldset class="fieldset">
+          <legend>Soft Spend Budget (Visual Alerts)</legend>
+          <p class="field-hint">Monitors total estimated equivalent spend for the selected node. Bar turns amber at threshold and red at 100%.</p>
+          <div class="form-row">
+            <label class="field">
+              <span>Monthly budget (USD)</span>
+              <input type="number" step="1" min="0" id="cfg-monthly-usd" class="input" placeholder="e.g. 200">
+            </label>
+            <label class="field">
+              <span>Daily budget (USD)</span>
+              <input type="number" step="1" min="0" id="cfg-daily-usd" class="input" placeholder="e.g. 15">
+            </label>
+            <label class="field">
+              <span>Warn at (%)</span>
+              <input type="number" step="5" min="10" max="99" id="cfg-warn-pct" class="input" value="80">
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset class="fieldset">
+          <legend>Remote VPS Collectors</legend>
+          <p class="field-hint">
+            Run <code>python openbill.py collector --host 127.0.0.1 --port 8787 --token YOUR_TOKEN</code> on your VPS,
+            then connect over Tailscale or SSH tunnel (<code>ssh -N -L 8788:127.0.0.1:8787 user@vps</code>).
+          </p>
+          <div id="remote-nodes-list" class="remote-nodes-list"></div>
+          <div class="add-node-box">
+            <div class="form-row">
+              <label class="field">
+                <span>Node Name</span>
+                <input type="text" id="new-node-name" class="input" placeholder="VPS Production">
+              </label>
+              <label class="field">
+                <span>Role</span>
+                <select id="new-node-role" class="select">
+                  <option value="vps" selected>VPS</option>
+                  <option value="pc">PC</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row">
+              <label class="field field-wide">
+                <span>Collector URL</span>
+                <input type="url" id="new-node-url" class="input" placeholder="http://127.0.0.1:8788 or http://100.x.y.z:8787">
+              </label>
+              <label class="field">
+                <span>Bearer Token</span>
+                <input type="password" id="new-node-token" class="input" placeholder="Optional secret">
+              </label>
+            </div>
+            <div class="add-node-actions">
+              <button type="button" class="btn btn-sm btn-outline" id="btn-test-node">Test Connection</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-add-node">Add Node</button>
+              <span class="meta-text" id="node-test-result" aria-live="polite"></span>
+            </div>
+          </div>
+        </fieldset>
+      </div>
+
+      <div class="dialog-footer">
+        <span class="meta-text" id="settings-save-status" aria-live="polite"></span>
+        <div class="dialog-footer-btns">
+          <button type="button" class="btn btn-ghost" id="btn-cancel-dialog">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-settings">Save Changes</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

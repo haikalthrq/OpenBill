@@ -1,0 +1,1113 @@
+"""First-party CLI live quota probes (Cara 2) + persistent SQLite cache + non-blocking progressive refresh.
+
+Security principle (inspired by milind-soni/OpenMausBot):
+  OpenBill NEVER reads stored login credentials, keychains, cookies, or auth.json tokens.
+  Live quota & account identity checks ONLY use each agent's own CLI or non-secret identity labels:
+    - Claude Code : `claude` stream-json `initialize` (account) + `get_usage` (5h & 7d quotas)
+    - OpenAI Codex: `codex app-server` `account/read` + `account/rateLimits/read` (+ JSONL fallback)
+    - Antigravity : `agy usage --json` (stdin=DEVNULL) + `~/.gemini/google_accounts.json` active email
+    - OpenCode    : API/BYOK usage card by default (optional OpenCode Go CLI probe if enabled)
+    - Oh-My-Pi    : non-PII `usage_history` (provider, email, used_fraction, resets_at) in `~/.omp/agent/agent.db`
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from openbill.config import OpenBillConfig
+from openbill.parsers.base import parse_timestamp_ms
+from openbill.parsers.opencode import opencode_db_path
+from openbill.storage import UsageStore
+
+
+FIVE_HOUR_MS = 5 * 3600 * 1000
+SEVEN_DAY_MS = 7 * 86400 * 1000
+THIRTY_DAY_MS = 30 * 86400 * 1000
+FIVE_HOUR_MIN_S = 3 * 3600
+FIVE_HOUR_MAX_S = 8 * 3600
+WEEK_MIN_S = 5 * 86400
+WEEK_MAX_S = 9 * 86400
+
+
+def _iso_from_ms(ms: int | None) -> str | None:
+    if ms is None or ms <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _iso_or_none(value: Any) -> str | None:
+    return _iso_from_ms(parse_timestamp_ms(value))
+
+
+def _clamp_pct(value: float) -> float:
+    return round(min(100.0, max(0.0, float(value))), 1)
+
+
+def closed_window() -> dict[str, Any]:
+    return {"available": False, "usedPercent": None, "remainingPercent": None, "resetsAt": None, "meter": None}
+
+
+def open_window(used_percent: float, resets_at: str | None, meter: str | None = None) -> dict[str, Any]:
+    used = _clamp_pct(used_percent)
+    return {
+        "available": True,
+        "usedPercent": used,
+        "remainingPercent": _clamp_pct(100.0 - used),
+        "resetsAt": resets_at,
+        "meter": meter,
+    }
+
+
+def _apply_expired_reset(win: dict[str, Any], now_ms: int) -> dict[str, Any]:
+    if not win.get("available") or not win.get("resetsAt"):
+        return win
+    reset_ms = parse_timestamp_ms(win["resetsAt"])
+    if reset_ms is not None and reset_ms <= now_ms:
+        return {**win, "resetDue": True}
+    return win
+
+
+def _clean_text(value: Any, max_len: int = 160) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or len(s) > max_len or "\n" in s or "\r" in s:
+        return None
+    # Never allow anything resembling an API key or JWT token
+    low = s.lower()
+    if any(tok in low for tok in ("sk-ant-", "sk-proj-", "bearer ", "eyj", "access_token", "refresh_token")):
+        return None
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Pure response parsers (unit-testable without spawning CLIs)
+# ---------------------------------------------------------------------------
+
+def parse_claude_account(account: Any) -> dict[str, Any] | None:
+    if not isinstance(account, dict):
+        return None
+    email = _clean_text(account.get("email"), 200)
+    org = _clean_text(account.get("organization") or account.get("orgName"), 160)
+    sub = _clean_text(account.get("subscriptionType"), 80)
+    provider = _clean_text(account.get("apiProvider"), 60)
+    auth_method = _clean_text(account.get("authMethod"), 60)
+    if not (email or org or sub):
+        return None
+    # Avoid redundant org label when org is just "<email>'s Organization"
+    if org and email and org.lower().startswith(email.lower()):
+        org = None
+    return {
+        "label": email or org or sub,
+        "email": email,
+        "org": org,
+        "authMode": auth_method or ("claude.ai" if provider == "firstParty" else provider or "subscription"),
+        "subscription": sub,
+    }
+
+
+def parse_claude_usage_payload(body: Any, account: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Parse Claude CLI `get_usage` control_response payload."""
+    if not isinstance(body, dict):
+        return None
+    if body.get("rate_limits_available") is False:
+        return None
+    rl = body.get("rate_limits") if isinstance(body.get("rate_limits"), dict) else body
+    if not isinstance(rl, dict):
+        return None
+
+    def _read_win(val: Any) -> dict[str, Any] | None:
+        if not isinstance(val, dict):
+            return None
+        util = val.get("utilization_precise")
+        if not isinstance(util, (int, float)):
+            util = val.get("utilization")
+        if not isinstance(util, (int, float)):
+            return None
+        return open_window(float(util), _iso_or_none(val.get("resets_at") or val.get("resetsAt")))
+
+    five_hour = _read_win(rl.get("five_hour")) or closed_window()
+    weekly = _read_win(rl.get("seven_day")) or closed_window()
+    extra: list[dict[str, Any]] = []
+
+    for key, val in rl.items():
+        if key in ("five_hour", "seven_day", "spend", "extra_usage") or not isinstance(val, dict):
+            continue
+        w = _read_win(val)
+        if not w:
+            continue
+        label = key.replace("seven_day_", "Weekly · ").replace("five_hour_", "5h · ").replace("_", " ").title()
+        extra.append({
+            "label": label,
+            "usedPercent": w["usedPercent"],
+            "remainingPercent": w["remainingPercent"],
+            "resetsAt": w["resetsAt"],
+        })
+
+    eu = rl.get("extra_usage")
+    if isinstance(eu, dict) and eu.get("is_enabled") is True:
+        used_c = eu.get("used_credits")
+        lim_c = eu.get("monthly_limit")
+        if isinstance(used_c, (int, float)) and isinstance(lim_c, (int, float)) and lim_c > 0:
+            pct = _clamp_pct((used_c / lim_c) * 100.0)
+            extra.insert(0, {
+                "label": "Extra Usage",
+                "usedPercent": pct,
+                "remainingPercent": _clamp_pct(100.0 - pct),
+                "resetsAt": None,
+                "spend": {
+                    "usedMinor": int(used_c),
+                    "limitMinor": int(lim_c),
+                    "currency": str(eu.get("currency") or "USD").upper(),
+                    "exponent": int(eu.get("decimal_places", 2)),
+                },
+            })
+
+    if not (five_hour["available"] or weekly["available"] or extra):
+        return None
+
+    sub = body.get("subscription_type") or (account.get("subscription") if account else None)
+    plan = str(sub).strip().replace("Claude ", "").title() if isinstance(sub, str) and sub.strip() else None
+    return {
+        "plan": plan,
+        "account": account,
+        "fiveHour": five_hour,
+        "weekly": weekly,
+        "extra": extra,
+        "groups": [],
+    }
+
+
+def parse_codex_account(result: Any) -> dict[str, Any] | None:
+    if not isinstance(result, dict):
+        return None
+    acc = result.get("account") if isinstance(result.get("account"), dict) else result
+    if not isinstance(acc, dict):
+        return None
+    email = _clean_text(acc.get("email"), 200)
+    ws = _clean_text(acc.get("workspaceName"), 120)
+    acc_type = _clean_text(acc.get("type"), 40)
+    plan = _clean_text(acc.get("planType"), 40)
+    if not (email or ws or acc_type):
+        return None
+    label = email or (f"{ws} ({acc_type})" if ws else acc_type)
+    return {
+        "label": label,
+        "email": email,
+        "org": ws,
+        "authMode": "ChatGPT OAuth" if acc_type == "chatgpt" else (acc_type or "codex"),
+        "subscription": plan.title() if plan else None,
+    }
+
+
+def _assign_duration_windows(raw_windows: list[tuple[float, int, str | None]]) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    five_hour = closed_window()
+    weekly = closed_window()
+    extra: list[dict[str, Any]] = []
+    for used, seconds, resets_at in raw_windows:
+        w = open_window(used, resets_at)
+        if FIVE_HOUR_MIN_S <= seconds <= FIVE_HOUR_MAX_S and not five_hour["available"]:
+            five_hour = w
+        elif WEEK_MIN_S <= seconds <= WEEK_MAX_S and not weekly["available"]:
+            weekly = w
+        else:
+            if seconds >= 86400:
+                lbl = f"{max(1, round(seconds / 86400))}-day"
+            elif seconds >= 3600:
+                lbl = f"{max(1, round(seconds / 3600))}-hour"
+            else:
+                lbl = f"{max(1, round(seconds / 60))}-min"
+            extra.append({
+                "label": lbl,
+                "usedPercent": w["usedPercent"],
+                "remainingPercent": w["remainingPercent"],
+                "resetsAt": w["resetsAt"],
+            })
+    return five_hour, weekly, extra
+
+
+def _extract_codex_snapshot(snap: Any) -> list[tuple[float, int, str | None]]:
+    if not isinstance(snap, dict):
+        return []
+    out: list[tuple[float, int, str | None]] = []
+    for key in ("primary", "secondary"):
+        w = snap.get(key)
+        if not isinstance(w, dict):
+            continue
+        used = w.get("usedPercent") if "usedPercent" in w else w.get("used_percent")
+        mins = w.get("windowDurationMins") if "windowDurationMins" in w else w.get("window_minutes")
+        resets = w.get("resetsAt") if "resetsAt" in w else w.get("resets_at")
+        if isinstance(used, (int, float)) and isinstance(mins, (int, float)) and mins > 0:
+            out.append((float(used), int(mins) * 60, _iso_or_none(resets)))
+    return out
+
+
+def parse_codex_usage_payload(body: Any, account: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    if not isinstance(body, dict):
+        return None
+    rl_root = body.get("rateLimits") if isinstance(body.get("rateLimits"), dict) else body
+    if not isinstance(rl_root, dict):
+        return None
+
+    five_hour, weekly, extra = _assign_duration_windows(_extract_codex_snapshot(rl_root))
+    groups: list[dict[str, Any]] = []
+
+    by_id = body.get("rateLimitsByLimitId")
+    own_id = str(rl_root.get("limitId") or rl_root.get("limit_id") or "codex")
+    if isinstance(by_id, dict):
+        for lid, snap in by_id.items():
+            if lid == own_id or not isinstance(snap, dict):
+                continue
+            g5, gw, gex = _assign_duration_windows(_extract_codex_snapshot(snap))
+            if g5["available"] or gw["available"] or gex:
+                gname = str(snap.get("limitName") or lid).replace("_", " ").title()
+                groups.append({"name": gname, "fiveHour": g5, "weekly": gw, "extra": gex})
+
+    if not (five_hour["available"] or weekly["available"] or extra or groups):
+        return None
+
+    plan_raw = rl_root.get("planType") or rl_root.get("plan_type")
+    plan = str(plan_raw).strip().title() if isinstance(plan_raw, str) and plan_raw.strip() else None
+    credits = rl_root.get("credits")
+    has_credits = bool(
+        isinstance(credits, dict)
+        and (credits.get("unlimited") is True or credits.get("hasCredits") is True or credits.get("has_credits") is True)
+    )
+    return {
+        "plan": plan,
+        "account": account,
+        "fiveHour": five_hour,
+        "weekly": weekly,
+        "extra": extra,
+        "groups": groups,
+        "codexCredits": has_credits,
+    }
+
+
+def parse_antigravity_usage_payload(body: Any, account: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    if not isinstance(body, dict):
+        return None
+    cmd = body.get("command") if isinstance(body.get("command"), dict) else {}
+    data = cmd.get("data") if isinstance(cmd.get("data"), dict) else body.get("data")
+    if not isinstance(data, dict):
+        return None
+    raw_groups = data.get("groups")
+    if not isinstance(raw_groups, list):
+        return None
+
+    five_hour = closed_window()
+    weekly = closed_window()
+    groups: list[dict[str, Any]] = []
+
+    for grp in raw_groups:
+        if not isinstance(grp, dict):
+            continue
+        name = str(grp.get("name") or "Antigravity").strip()
+        g5 = closed_window()
+        gw = closed_window()
+        for bucket in grp.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            left = bucket.get("remaining_fraction")
+            win_kind = bucket.get("window")
+            if not isinstance(left, (int, float)) or win_kind not in ("5h", "weekly"):
+                continue
+            w = open_window(100.0 - float(left) * 100.0, _iso_or_none(bucket.get("reset_time")), meter=name)
+            if win_kind == "5h":
+                g5 = w
+                if not five_hour["available"] or (w["usedPercent"] or 0) > (five_hour["usedPercent"] or 0):
+                    five_hour = w
+            elif win_kind == "weekly":
+                gw = w
+                if not weekly["available"] or (w["usedPercent"] or 0) > (weekly["usedPercent"] or 0):
+                    weekly = w
+        if g5["available"] or gw["available"]:
+            groups.append({"name": name, "fiveHour": g5, "weekly": gw, "extra": []})
+
+    if not (five_hour["available"] or weekly["available"]):
+        return None
+
+    return {
+        "plan": "Antigravity",
+        "account": account,
+        "fiveHour": five_hour,
+        "weekly": weekly,
+        "extra": [],
+        "groups": groups,
+    }
+
+
+def parse_opencode_usage_payload(body: Any, account: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    if not isinstance(body, dict):
+        return None
+    usage = body.get("usage") if isinstance(body.get("usage"), dict) else None
+    if usage is None:
+        data = body.get("data")
+        if isinstance(data, dict) and isinstance(data.get("go"), dict):
+            usage = data["go"]
+    if not isinstance(usage, dict):
+        return None
+
+    def _meter(val: Any) -> dict[str, Any] | None:
+        if not isinstance(val, dict):
+            return None
+        pct = val.get("percent")
+        if not isinstance(pct, (int, float)):
+            return None
+        return open_window(float(pct), _iso_or_none(val.get("resetsAt") or val.get("resets_at")))
+
+    five_hour = _meter(usage.get("rolling")) or closed_window()
+    weekly = _meter(usage.get("weekly")) or closed_window()
+    monthly = _meter(usage.get("monthly"))
+    extra = []
+    if monthly:
+        extra.append({
+            "label": "Monthly",
+            "usedPercent": monthly["usedPercent"],
+            "remainingPercent": monthly["remainingPercent"],
+            "resetsAt": monthly["resetsAt"],
+        })
+
+    if not (five_hour["available"] or weekly["available"] or extra):
+        return None
+    return {"plan": "Go", "account": account, "fiveHour": five_hour, "weekly": weekly, "extra": extra, "groups": []}
+
+
+def parse_omp_history_payload(records: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not records:
+        return None
+    five_hour = closed_window()
+    weekly = closed_window()
+    extra: list[dict[str, Any]] = []
+    groups: list[dict[str, Any]] = []
+    accounts: list[str] = []
+
+    for rec in records:
+        try:
+            payload = json.loads(rec["payload_json"])
+        except Exception:
+            continue
+        prov = str(payload.get("provider") or rec.get("provider") or "omp")
+        prov_email = _clean_text(payload.get("email"), 200)
+        if prov_email and prov_email not in accounts:
+            accounts.append(prov_email)
+
+        g5 = closed_window()
+        gw = closed_window()
+        gex: list[dict[str, Any]] = []
+        for lim in payload.get("limits") or []:
+            frac = lim.get("used_fraction")
+            if not isinstance(frac, (int, float)):
+                continue
+            used = float(frac) * 100.0 if frac <= 1.0 else float(frac)
+            resets = _iso_or_none(lim.get("resets_at"))
+            wlbl = str(lim.get("window_label") or lim.get("label") or lim.get("limit_id") or "").lower()
+            w = open_window(used, resets, meter=prov)
+            if "5h" in wlbl or "5-hour" in wlbl or "daily" in wlbl:
+                if not g5["available"] or (w["usedPercent"] or 0) > (g5["usedPercent"] or 0):
+                    g5 = w
+                if not five_hour["available"] or (w["usedPercent"] or 0) > (five_hour["usedPercent"] or 0):
+                    five_hour = w
+            elif "week" in wlbl or "7 day" in wlbl:
+                if not gw["available"] or (w["usedPercent"] or 0) > (gw["usedPercent"] or 0):
+                    gw = w
+                if not weekly["available"] or (w["usedPercent"] or 0) > (weekly["usedPercent"] or 0):
+                    weekly = w
+            else:
+                lbl = str(lim.get("label") or lim.get("window_label") or "Window")
+                entry = {
+                    "label": lbl,
+                    "usedPercent": w["usedPercent"],
+                    "remainingPercent": w["remainingPercent"],
+                    "resetsAt": resets,
+                }
+                gex.append(entry)
+                extra.append({**entry, "label": f"{prov} · {lbl}"})
+        if g5["available"] or gw["available"] or gex:
+            groups.append({
+                "name": prov,
+                "account": prov_email,
+                "fiveHour": g5,
+                "weekly": gw,
+                "extra": gex,
+            })
+
+    if not (five_hour["available"] or weekly["available"] or extra):
+        return None
+
+    acc_obj = {
+        "label": ", ".join(accounts[:2]) if accounts else "Multi-provider",
+        "email": accounts[0] if accounts else None,
+        "emails": accounts,
+        "authMode": "OMP multi-provider",
+    }
+    return {
+        "plan": "OMP Cache",
+        "account": acc_obj,
+        "fiveHour": five_hour,
+        "weekly": weekly,
+        "extra": extra,
+        "groups": groups,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fast local non-secret account identity helpers (0ms file/DB metadata reads)
+# ---------------------------------------------------------------------------
+
+def read_antigravity_local_account() -> dict[str, Any] | None:
+    """Read active Google account email from ~/.gemini/google_accounts.json (contains emails only, zero secrets)."""
+    p = Path.home() / ".gemini" / "google_accounts.json"
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        email = _clean_text(data.get("active"), 200) if isinstance(data, dict) else None
+        if email:
+            return {"label": email, "email": email, "org": None, "authMode": "Google Account"}
+    except Exception:
+        pass
+    return None
+
+
+def read_opencode_local_account(active_providers: list[str]) -> dict[str, Any]:
+    """Read non-secret email from opencode.db `account`/`control_account` if signed in, else API/BYOK provider summary."""
+    db_path = opencode_db_path()
+    email: str | None = None
+    if db_path.exists():
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            for sql in (
+                "SELECT email FROM control_account WHERE active = 1 AND email IS NOT NULL LIMIT 1",
+                "SELECT email FROM account WHERE email IS NOT NULL LIMIT 1",
+            ):
+                try:
+                    row = con.execute(sql).fetchone()
+                    if row and row[0]:
+                        email = _clean_text(str(row[0]), 200)
+                        if email:
+                            break
+                except sqlite3.Error:
+                    continue
+            con.close()
+        except sqlite3.Error:
+            pass
+
+    if email:
+        return {"label": email, "email": email, "org": None, "authMode": "OpenCode Account", "providers": active_providers}
+    prov_label = ", ".join(active_providers[:3]) if active_providers else "API / BYOK"
+    return {
+        "label": f"API / BYOK ({prov_label})" if active_providers else "API / BYOK",
+        "email": None,
+        "org": None,
+        "authMode": "API-based",
+        "providers": active_providers,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cross-OS CLI binary discovery & safe subprocess runners
+# ---------------------------------------------------------------------------
+
+def find_cli_binary(agent: str, cfg: OpenBillConfig) -> str | None:
+    custom = cfg.cli_paths.get(agent)
+    if custom and Path(custom).exists():
+        return custom
+
+    is_win = platform.system().lower() == "windows"
+    home = Path.home()
+    candidates: list[str] = []
+
+    if agent == "claude":
+        for name in ("claude.exe", "claude") if is_win else ("claude",):
+            found = shutil.which(name)
+            if found:
+                return found
+        candidates = [str(home / ".local" / "bin" / ("claude.exe" if is_win else "claude"))]
+    elif agent == "codex":
+        for name in ("codex.cmd", "codex.exe", "codex") if is_win else ("codex",):
+            found = shutil.which(name)
+            if found:
+                return found
+        if is_win:
+            candidates = [str(Path(os.environ.get("APPDATA", "")) / "npm" / "codex.cmd")]
+    elif agent == "agy":
+        for name in ("agy.exe", "agy") if is_win else ("agy",):
+            found = shutil.which(name)
+            if found:
+                return found
+        candidates = [
+            str(home / ".gemini" / "bin" / ("agy.exe" if is_win else "agy")),
+            str(home / ".local" / "bin" / ("agy.exe" if is_win else "agy")),
+        ]
+    elif agent == "opencode":
+        for name in ("opencode.cmd", "opencode.exe", "opencode") if is_win else ("opencode",):
+            found = shutil.which(name)
+            if found:
+                return found
+        if is_win:
+            candidates = [str(Path(os.environ.get("APPDATA", "")) / "npm" / "opencode.cmd")]
+        else:
+            candidates = [str(home / ".opencode" / "bin" / "opencode")]
+
+    for cand in candidates:
+        if cand and Path(cand).exists():
+            return cand
+    return None
+
+
+def _creationflags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if platform.system().lower() == "windows" else 0
+
+
+def _kill_proc(proc: subprocess.Popen[str]) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        if platform.system().lower() == "windows" and proc.pid:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    creationflags=_creationflags(),
+                )
+            except Exception:
+                pass
+
+
+def probe_agy_cli(cli: str, timeout: float = 20.0) -> dict[str, Any] | None:
+    """Run `agy usage --json` with stdin=DEVNULL (prevents hanging when launched from interactive shells)."""
+    res = subprocess.run(
+        [cli, "usage", "--json"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=_creationflags(),
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    return parse_antigravity_usage_payload(json.loads(res.stdout), account=read_antigravity_local_account())
+
+
+def probe_codex_cli(cli: str, timeout: float = 12.0) -> dict[str, Any] | None:
+    """Ask one `codex app-server` process for BOTH `account/rateLimits/read` and `account/read`."""
+    proc = subprocess.Popen(
+        [cli, "app-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_creationflags(),
+    )
+    try:
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(json.dumps({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "openbill", "version": "0.1"}}}) + "\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + timeout
+        inited = False
+        rl_result: Any = None
+        acc_result: Any = None
+        got_rl = False
+        got_acc = False
+
+        while time.monotonic() < deadline and not (got_rl and got_acc):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if not inited and msg.get("id") == 1:
+                if msg.get("error") or not msg.get("result"):
+                    return None
+                inited = True
+                proc.stdin.write(json.dumps({"method": "initialized", "params": {}}) + "\n")
+                proc.stdin.write(json.dumps({"id": 2, "method": "account/rateLimits/read"}) + "\n")
+                proc.stdin.write(json.dumps({"id": 3, "method": "account/read", "params": {"refreshToken": False}}) + "\n")
+                proc.stdin.flush()
+            elif inited and msg.get("id") == 2:
+                got_rl = True
+                if not msg.get("error"):
+                    rl_result = msg.get("result")
+            elif inited and msg.get("id") == 3:
+                got_acc = True
+                if not msg.get("error"):
+                    acc_result = msg.get("result")
+
+        if rl_result is None:
+            return None
+        return parse_codex_usage_payload(rl_result, account=parse_codex_account(acc_result))
+    finally:
+        _kill_proc(proc)
+
+
+def probe_claude_cli(cli: str, timeout: float = 18.0) -> dict[str, Any] | None:
+    """Ask Claude CLI for BOTH `initialize` (account identity) and `get_usage` (5h & 7d quotas)."""
+    env = os.environ.copy()
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("ANTHROPIC_AUTH_TOKEN", None)
+    proc = subprocess.Popen(
+        [cli, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        creationflags=_creationflags(),
+    )
+    try:
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(json.dumps({"type": "control_request", "request_id": "init1", "request": {"subtype": "initialize"}}) + "\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + timeout
+        sent_usage = False
+        account: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if msg.get("type") != "control_response":
+                continue
+            resp = msg.get("response") if isinstance(msg.get("response"), dict) else {}
+            rid = resp.get("request_id")
+            if rid == "init1" and not sent_usage:
+                init_body = resp.get("response") if isinstance(resp.get("response"), dict) else {}
+                account = parse_claude_account(init_body.get("account"))
+                sent_usage = True
+                proc.stdin.write(
+                    json.dumps({"type": "control_request", "request_id": "u1", "request": {"subtype": "get_usage", "skip_behaviors": True}}) + "\n"
+                )
+                proc.stdin.flush()
+            elif rid == "u1":
+                if resp.get("subtype") != "success":
+                    return None
+                return parse_claude_usage_payload(resp.get("response"), account=account)
+        return None
+    finally:
+        _kill_proc(proc)
+
+
+def probe_opencode_cli(cli: str, timeout: float = 12.0) -> dict[str, Any] | None:
+    env = os.environ.copy()
+    env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+    res = subprocess.run(
+        [cli, "api", "--standalone", "GET", "/api/experimental/usage/limits"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=timeout,
+        creationflags=_creationflags(),
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        return parse_opencode_usage_payload(json.loads(res.stdout))
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Quota Manager (Persistent SQLite Cache + Non-blocking Per-Agent Refresh)
+# ---------------------------------------------------------------------------
+
+AGENT_LABELS = {
+    "claude": "Claude Code",
+    "codex": "OpenAI Codex",
+    "agy": "Antigravity",
+    "opencode": "OpenCode",
+    "ohmypi": "Oh-My-Pi",
+}
+
+AGENT_BILLING_KIND = {
+    "claude": "subscription",
+    "codex": "subscription",
+    "agy": "subscription",
+    "opencode": "api",
+    "ohmypi": "api",
+}
+
+
+class QuotaManager:
+    """Manages persistent last-known-good live CLI quotas and fast non-blocking progressive refresh."""
+
+    def __init__(self, store: UsageStore, cfg: OpenBillConfig) -> None:
+        self.store = store
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self._cached_live: dict[str, dict[str, Any]] = {}
+        self._agent_refreshing: set[str] = set()
+        self._agent_last_attempt: dict[str, float] = {}
+        self._agent_last_error: dict[str, str | None] = {}
+        self._load_persisted_cache()
+
+    def _load_persisted_cache(self) -> None:
+        """Hydrate last-known-good live quotas from SQLite so page loads are instant (<10ms)."""
+        rows = self.store.get_quota_cache()
+        with self._lock:
+            for ag, r in rows.items():
+                try:
+                    data = json.loads(r["payload_json"])
+                except Exception:
+                    continue
+                if isinstance(data, dict):
+                    self._cached_live[ag] = {
+                        "status": r["status"],
+                        "data": data,
+                        "fetched_ms": int(r["fetched_ms"]),
+                        "error": r.get("error_text"),
+                    }
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._cached_live.clear()
+            self._agent_last_attempt.clear()
+            self._agent_last_error.clear()
+
+    def _live_targets(self) -> list[tuple[str, Any]]:
+        targets: list[tuple[str, Any]] = [
+            ("codex", probe_codex_cli),
+            ("claude", probe_claude_cli),
+            ("agy", probe_agy_cli),
+        ]
+        if self.cfg.opencode_go_probe:
+            targets.append(("opencode", probe_opencode_cli))
+        return targets
+
+    def _probe_single_agent(self, agent: str, fn: Any) -> None:
+        cli = find_cli_binary(agent, self.cfg)
+        now_ms = int(time.time() * 1000)
+        try:
+            if not cli:
+                with self._lock:
+                    self._agent_last_error[agent] = f"{agent} CLI not installed on this node"
+                return
+            data = fn(cli)
+            if data is not None:
+                entry = {"status": "ok", "data": data, "fetched_ms": now_ms, "error": None}
+                with self._lock:
+                    self._cached_live[agent] = entry
+                    self._agent_last_error[agent] = None
+                self.store.upsert_quota_cache(agent, "ok", json.dumps(data), now_ms, None)
+            else:
+                with self._lock:
+                    # Preserve last-known-good data if we had one; only mark no_plan if never had live quota
+                    if agent not in self._cached_live:
+                        self._cached_live[agent] = {"status": "no_plan", "data": None, "fetched_ms": now_ms, "error": None}
+                    self._agent_last_error[agent] = "CLI returned no active subscription quota"
+        except subprocess.TimeoutExpired:
+            with self._lock:
+                self._agent_last_error[agent] = "CLI probe timed out (showing last cached reading)" if agent in self._cached_live else "CLI probe timed out"
+        except Exception as exc:
+            msg = str(exc)[:140]
+            with self._lock:
+                self._agent_last_error[agent] = f"Probe failed: {msg}"
+        finally:
+            with self._lock:
+                self._agent_refreshing.discard(agent)
+
+    def start_background_refresh(self, force: bool = False) -> list[str]:
+        """Kick off per-agent parallel probes without blocking the caller; returns list of agents refreshing."""
+        now = time.time()
+        to_start: list[tuple[str, Any]] = []
+        with self._lock:
+            for agent, fn in self._live_targets():
+                if agent in self._agent_refreshing:
+                    continue
+                prev = self._cached_live.get(agent)
+                last_at = (prev["fetched_ms"] / 1000.0) if (prev and prev.get("fetched_ms")) else 0.0
+                last_try = self._agent_last_attempt.get(agent, 0.0)
+                min_wait = self.cfg.live_probe_manual_cooldown_sec if force else self.cfg.live_probe_ttl_sec
+                if force:
+                    # Respect manual cooldown only against active retry spam when a recent valid reading exists
+                    if (now - last_try) < 5.0:
+                        continue
+                else:
+                    if (now - max(last_at, last_try)) < min_wait:
+                        continue
+                self._agent_refreshing.add(agent)
+                self._agent_last_attempt[agent] = now
+                to_start.append((agent, fn))
+            active = sorted(self._agent_refreshing)
+
+        for agent, fn in to_start:
+            threading.Thread(target=self._probe_single_agent, args=(agent, fn), daemon=True).start()
+        return active
+
+    def _run_sync_probes(self) -> None:
+        targets = self._live_targets()
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            futs = [pool.submit(self._probe_single_agent, ag, fn) for ag, fn in targets]
+            for fut in as_completed(futs):
+                fut.result()
+
+    def get_quotas(
+        self,
+        force_refresh: bool = False,
+        live_override: bool | None = None,
+        *,
+        async_mode: bool = False,
+    ) -> dict[str, Any]:
+        now = time.time()
+        now_ms = int(now * 1000)
+        live_enabled = self.cfg.live_probes_enabled if live_override is None else live_override
+
+        refreshing: list[str] = []
+        if live_enabled:
+            if async_mode:
+                refreshing = self.start_background_refresh(force=force_refresh)
+            else:
+                # Synchronous path (CLI `openbill.py quota`)
+                need_sync = force_refresh or any(
+                    ag not in self._cached_live or (now - self._cached_live[ag]["fetched_ms"] / 1000.0) >= self.cfg.live_probe_ttl_sec
+                    for ag, _ in self._live_targets()
+                )
+                if need_sync:
+                    self._run_sync_probes()
+
+        with self._lock:
+            live_map = {k: dict(v) for k, v in self._cached_live.items()}
+            err_map = dict(self._agent_last_error)
+            refreshing = sorted(self._agent_refreshing)
+
+        local_rls = self.store.get_local_rate_limits()
+        codex_local = next((r for r in local_rls if r["agent"] == "codex"), None)
+        omp_locals = [r for r in local_rls if r["agent"] == "ohmypi"]
+
+        providers: list[dict[str, Any]] = []
+        latest_live_ms: int | None = None
+
+        for agent in ("claude", "codex", "agy", "opencode", "ohmypi"):
+            w5 = self.store.window_token_summary(agent, now_ms - FIVE_HOUR_MS)
+            w7 = self.store.window_token_summary(agent, now_ms - SEVEN_DAY_MS)
+            w30 = self.store.agent_usage_overview(agent, now_ms - THIRTY_DAY_MS)
+            w_all = self.store.agent_usage_overview(agent, 0) if int(w30.get("turns") or 0) == 0 else w30
+            api_scope = "30d" if int(w30.get("turns") or 0) > 0 else "all"
+            window_stats = {
+                "last5hTurns": int(w5.get("turns") or 0),
+                "last5hTokens": int(
+                    (w5.get("input_tokens") or 0)
+                    + (w5.get("cache_read_tokens") or 0)
+                    + (w5.get("cache_write_tokens") or 0)
+                    + (w5.get("output_tokens") or 0)
+                ),
+                "last5hCostUsd": round(float(w5.get("cost_usd") or 0.0), 4),
+                "last7dTurns": int(w7.get("turns") or 0),
+                "last7dTokens": int(
+                    (w7.get("input_tokens") or 0)
+                    + (w7.get("cache_read_tokens") or 0)
+                    + (w7.get("cache_write_tokens") or 0)
+                    + (w7.get("output_tokens") or 0)
+                ),
+                "last7dCostUsd": round(float(w7.get("cost_usd") or 0.0), 4),
+                "apiScope": api_scope,
+                "last30dTurns": int(w_all.get("turns") or 0),
+                "last30dTokens": int(w_all.get("tokens") or 0),
+                "last30dCostUsd": round(float(w_all.get("cost_usd") or 0.0), 4),
+                "activeProviders": w_all.get("providers") or [],
+                "topModel": w_all.get("topModel"),
+                "est5hResetAt": _iso_from_ms(int(w5["first_ts_ms"]) + FIVE_HOUR_MS) if w5.get("first_ts_ms") else None,
+            }
+
+            live_entry = live_map.get(agent)
+            if live_entry and live_entry.get("fetched_ms"):
+                fm = int(live_entry["fetched_ms"])
+                if latest_live_ms is None or fm > latest_live_ms:
+                    latest_live_ms = fm
+
+            row = self._build_agent_row(
+                agent=agent,
+                live_enabled=live_enabled,
+                live_entry=live_entry,
+                last_error=err_map.get(agent),
+                is_refreshing=(agent in refreshing),
+                codex_local=codex_local,
+                omp_locals=omp_locals,
+                window_stats=window_stats,
+                now_ms=now_ms,
+            )
+            providers.append(row)
+
+        return {
+            "nodeId": self.cfg.node_id,
+            "nodeName": self.cfg.node_name,
+            "nodeRole": self.cfg.node_role,
+            "liveProbesEnabled": live_enabled,
+            "refreshing": refreshing,
+            "fetchedAt": _iso_from_ms(now_ms),
+            "liveCachedAt": _iso_from_ms(latest_live_ms),
+            "providers": providers,
+        }
+
+    def _build_agent_row(
+        self,
+        agent: str,
+        live_enabled: bool,
+        live_entry: dict[str, Any] | None,
+        last_error: str | None,
+        is_refreshing: bool,
+        codex_local: dict[str, Any] | None,
+        omp_locals: list[dict[str, Any]],
+        window_stats: dict[str, Any],
+        now_ms: int,
+    ) -> dict[str, Any]:
+        billing_kind = AGENT_BILLING_KIND[agent]
+        default_account: dict[str, Any] | None = None
+        if agent == "agy":
+            default_account = read_antigravity_local_account()
+        elif agent == "opencode":
+            default_account = read_opencode_local_account(window_stats["activeProviders"])
+
+        base = {
+            "id": f"{self.cfg.node_id}:{agent}",
+            "agent": agent,
+            "name": AGENT_LABELS[agent],
+            "billingKind": billing_kind,
+            "nodeId": self.cfg.node_id,
+            "nodeName": self.cfg.node_name,
+            "nodeRole": self.cfg.node_role,
+            "plan": None,
+            "account": default_account,
+            "source": "api_usage" if billing_kind == "api" else "estimated",
+            "refreshing": is_refreshing,
+            "ok": True,
+            "note": None,
+            "staleError": None,
+            "observedAt": None,
+            "fiveHour": closed_window(),
+            "weekly": closed_window(),
+            "extra": [],
+            "groups": [],
+            "codexCredits": False,
+            "windowStats": window_stats,
+        }
+
+        # 1. Prefer live CLI reading (including persisted last-known-good!) if available
+        if live_entry and live_entry.get("status") == "ok" and isinstance(live_entry.get("data"), dict):
+            data = live_entry["data"]
+            obs_ms = int(live_entry.get("fetched_ms") or now_ms)
+            acc = data.get("account") or default_account
+            return {
+                **base,
+                "billingKind": "subscription",
+                "plan": data.get("plan"),
+                "account": acc,
+                "source": "live_cli" if live_enabled else "cached_cli",
+                "observedAt": _iso_from_ms(obs_ms),
+                "staleError": last_error,
+                "fiveHour": _apply_expired_reset(data["fiveHour"], now_ms),
+                "weekly": _apply_expired_reset(data["weekly"], now_ms),
+                "extra": data.get("extra", []),
+                "groups": [
+                    {
+                        **g,
+                        "fiveHour": _apply_expired_reset(g["fiveHour"], now_ms),
+                        "weekly": _apply_expired_reset(g["weekly"], now_ms),
+                    }
+                    for g in data.get("groups", [])
+                ],
+                "codexCredits": bool(data.get("codexCredits", False)),
+            }
+
+        # 2. API/BYOK harnesses (OpenCode without Go subscription, and Oh-My-Pi)
+        if agent in ("opencode", "ohmypi"):
+            top_m = window_stats.get("topModel")
+            acc = default_account
+            if agent == "ohmypi":
+                parsed_omp = parse_omp_history_payload(omp_locals) if omp_locals else None
+                omp_acc = parsed_omp.get("account") if parsed_omp else None
+                provs = window_stats.get("activeProviders") or []
+                if omp_acc and omp_acc.get("email"):
+                    acc = {**omp_acc, "authMode": "API / BYOK"}
+                else:
+                    prov_lbl = ", ".join(provs[:3])
+                    acc = {
+                        "label": f"API / BYOK ({prov_lbl})" if prov_lbl else "API / BYOK",
+                        "email": None,
+                        "org": None,
+                        "authMode": "API-based",
+                        "providers": provs,
+                    }
+            note = f"API-based usage · top model: {top_m}" if top_m else "API-based usage (no quota window)"
+            return {
+                **base,
+                "billingKind": "api",
+                "plan": "API / BYOK",
+                "account": acc,
+                "source": "api_usage",
+                "note": note,
+            }
+
+        # 3. Local structured quota logs (Codex JSONL rate_limits)
+        if agent == "codex" and codex_local is not None:
+            try:
+                parsed = parse_codex_usage_payload(json.loads(codex_local["payload_json"]))
+            except Exception:
+                parsed = None
+            if parsed:
+                return {
+                    **base,
+                    "plan": parsed.get("plan"),
+                    "source": "local_log",
+                    "observedAt": _iso_from_ms(int(codex_local["observed_ms"])),
+                    "staleError": last_error,
+                    "fiveHour": _apply_expired_reset(parsed["fiveHour"], now_ms),
+                    "weekly": _apply_expired_reset(parsed["weekly"], now_ms),
+                    "extra": parsed.get("extra", []),
+                    "groups": parsed.get("groups", []),
+                    "codexCredits": bool(parsed.get("codexCredits", False)),
+                    "note": "Last observed from Codex session log",
+                }
+
+        # 4. Local-only rolling-window fallback
+        note = "Checking live CLI quota…" if is_refreshing else (
+            last_error or ("Local rolling 5h/7d window (Live Quotas OFF)" if not live_enabled else "Waiting for first live CLI check")
+        )
+        return {
+            **base,
+            "source": "estimated",
+            "note": note,
+            "fiveHour": {
+                "available": False,
+                "usedPercent": None,
+                "remainingPercent": None,
+                "resetsAt": window_stats["est5hResetAt"],
+                "meter": None,
+            },
+        }

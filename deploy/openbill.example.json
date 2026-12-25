@@ -1,0 +1,25 @@
+{
+  "node_id": "pc",
+  "node_name": "Main PC",
+  "node_role": "pc",
+  "host": "127.0.0.1",
+  "port": 8787,
+  "live_probes_enabled": true,
+  "live_probe_ttl_sec": 300,
+  "budget": {
+    "monthly_usd": 200,
+    "daily_usd": 15,
+    "warn_at_percent": 80
+  },
+  "remote_nodes": [
+    {
+      "id": "vps",
+      "name": "VPS Primary",
+      "role": "vps",
+      "url": "http://127.0.0.1:8788",
+      "token": "REPLACE_WITH_SHARED_SECRET",
+      "enabled": true
+    }
+  ],
+  "custom_pricing": {}
+}

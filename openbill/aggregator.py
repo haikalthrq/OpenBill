@@ -1,0 +1,692 @@
+"""Multi-node (PC & VPS) aggregation, time-bucketed charts, budget evaluation, and CSV export.
+
+Combines OpenBot's range/interval/stacked-top-5-groups analytics model with
+OpenMausBot's billing split (API billed vs Plan-equivalent) and multi-node PC/VPS isolation.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from openbill.config import OpenBillConfig, RemoteNodeConfig
+from openbill.parsers import sync_all_agents
+from openbill.quotas import AGENT_LABELS, QuotaManager
+from openbill.storage import UsageStore
+
+
+DAY_MS = 86_400_000
+HOUR_MS = 3_600_000
+
+RANGE_DAYS: dict[str, int | None] = {
+    "24h": 1,
+    "7d": 7,
+    "30d": 30,
+    "90d": 90,
+    "all": None,
+}
+
+
+def default_interval_for_range(rng: str) -> str:
+    if rng == "24h":
+        return "hour"
+    if rng == "90d":
+        return "week"
+    if rng == "all":
+        return "month"
+    return "day"
+
+
+def range_bounds_ms(rng: str, now_ms: int) -> tuple[int | None, int]:
+    days = RANGE_DAYS.get(rng, 30)
+    if days is None:
+        return (None, now_ms)
+    if rng == "24h":
+        return (now_ms - 24 * HOUR_MS, now_ms)
+    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+    start_day = datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc) - timedelta(days=days - 1)
+    return (int(start_day.timestamp() * 1000), now_ms)
+
+
+def _bucket_key(ts_ms: int, interval: str, tz_offset_min: int = 0) -> str:
+    tz = timezone(timedelta(minutes=tz_offset_min))
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=tz)
+    if interval == "hour":
+        return dt.strftime("%Y-%m-%dT%H:00")
+    if interval == "week":
+        monday = dt - timedelta(days=dt.weekday())
+        return monday.strftime("%Y-%m-%d")
+    if interval == "month":
+        return dt.strftime("%Y-%m-01")
+    return dt.strftime("%Y-%m-%d")
+
+
+def _generate_empty_buckets(since_ms: int | None, until_ms: int, interval: str, tz_offset_min: int = 0) -> list[str]:
+    if since_ms is None:
+        return []
+    tz = timezone(timedelta(minutes=tz_offset_min))
+    start_dt = datetime.fromtimestamp(since_ms / 1000.0, tz=tz)
+    end_dt = datetime.fromtimestamp(until_ms / 1000.0, tz=tz)
+    keys: list[str] = []
+    seen: set[str] = set()
+    cur = start_dt
+    step = timedelta(hours=1) if interval == "hour" else timedelta(days=7) if interval == "week" else timedelta(days=1)
+    guard = 0
+    while cur <= end_dt and guard < 400:
+        k = _bucket_key(int(cur.timestamp() * 1000), interval, tz_offset_min)
+        if k not in seen:
+            seen.add(k)
+            keys.append(k)
+        if interval == "month":
+            if cur.month == 12:
+                cur = cur.replace(year=cur.year + 1, month=1, day=1)
+            else:
+                cur = cur.replace(month=cur.month + 1, day=1)
+        else:
+            cur += step
+        guard += 1
+    end_k = _bucket_key(until_ms, interval, tz_offset_min)
+    if end_k not in seen:
+        keys.append(end_k)
+    return keys
+
+
+def _http_get_json(url: str, token: str = "", timeout: float = 8.0) -> tuple[dict[str, Any], float]:
+    headers = {"Accept": "application/json", "User-Agent": "OpenBill/0.1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+        return json.loads(raw), latency_ms
+
+
+def test_remote_node(url: str, token: str = "", timeout: float = 6.0) -> dict[str, Any]:
+    clean_url = url.rstrip("/")
+    try:
+        health, latency_ms = _http_get_json(f"{clean_url}/api/health", token=token, timeout=timeout)
+        # Also verify auth on collector endpoint
+        _http_get_json(f"{clean_url}/api/v1/collector/events?since_ms={int(time.time()*1000)}", token=token, timeout=timeout)
+        return {
+            "ok": True,
+            "latencyMs": latency_ms,
+            "remoteNodeId": health.get("nodeId"),
+            "remoteNodeName": health.get("nodeName"),
+            "remoteNodeRole": health.get("nodeRole"),
+            "version": health.get("version"),
+        }
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "error": f"HTTP {exc.code}: {exc.reason}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:180]}
+
+
+class HubAggregator:
+    """Coordinates local SQLite indexing, remote VPS collector sync, and dashboard analytics."""
+
+    def __init__(self, store: UsageStore, cfg: OpenBillConfig, quotas: QuotaManager) -> None:
+        self.store = store
+        self.cfg = cfg
+        self.quotas = quotas
+        self._remote_lock = threading.Lock()
+        self._remote_cache: dict[str, dict[str, Any]] = {}
+        self._last_local_sync_ms: int = 0
+        self._last_sync_stats: dict[str, Any] = {}
+        self._sync_ttl_ms = 15_000
+        self._remote_ttl_sec = 30.0
+
+    def ensure_local_synced(self, force: bool = False) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        if force or (now_ms - self._last_local_sync_ms) >= self._sync_ttl_ms:
+            self._last_sync_stats = sync_all_agents(self.store, self.cfg)
+            self._last_local_sync_ms = int(time.time() * 1000)
+        return self._last_sync_stats
+
+    def _fetch_remote_node(self, node: RemoteNodeConfig, since_ms: int | None, force: bool, include_quotas: bool, live_quotas: bool) -> dict[str, Any]:
+        now = time.time()
+        with self._remote_lock:
+            cached = self._remote_cache.get(node.id)
+            if (
+                not force
+                and cached
+                and (now - cached["fetched_at"]) < self._remote_ttl_sec
+                and cached.get("since_ms") == since_ms
+                and (not include_quotas or cached.get("quotas") is not None)
+            ):
+                return cached
+
+        qs = f"?since_ms={since_ms}" if since_ms is not None else ""
+        events: list[dict[str, Any]] = []
+        quota_payload: dict[str, Any] | None = None
+        online = False
+        error: str | None = None
+        latency_ms: float | None = None
+
+        try:
+            ev_resp, latency_ms = _http_get_json(f"{node.url}/api/v1/collector/events{qs}", token=node.token, timeout=node.timeout_sec)
+            raw_events = ev_resp.get("events", [])
+            for e in raw_events:
+                e["node_id"] = node.id
+                e["node_name"] = node.name
+                e["node_role"] = node.role
+            events = raw_events
+            online = True
+            if include_quotas:
+                q_qs = f"?refresh={1 if force else 0}&live={1 if live_quotas else 0}"
+                quota_payload, _ = _http_get_json(f"{node.url}/api/v1/collector/quotas{q_qs}", token=node.token, timeout=max(node.timeout_sec, 18.0))
+                if isinstance(quota_payload, dict):
+                    quota_payload["nodeId"] = node.id
+                    quota_payload["nodeName"] = node.name
+                    quota_payload["nodeRole"] = node.role
+                    for p in quota_payload.get("providers") or []:
+                        p["nodeId"] = node.id
+                        p["nodeName"] = node.name
+                        p["nodeRole"] = node.role
+                        p["id"] = f"{node.id}:{p.get('agent', p.get('id'))}"
+        except Exception as exc:
+            error = str(exc)[:180]
+            # Keep stale cached events if node temporarily drops offline
+            with self._remote_lock:
+                prev = self._remote_cache.get(node.id)
+                if prev:
+                    events = prev.get("events", [])
+                    quota_payload = prev.get("quotas")
+
+        entry = {
+            "id": node.id,
+            "name": node.name,
+            "role": node.role,
+            "url": node.url,
+            "online": online,
+            "latencyMs": latency_ms,
+            "error": error,
+            "fetched_at": now,
+            "lastSyncAt": datetime.fromtimestamp(now, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            "since_ms": since_ms,
+            "events": events,
+            "quotas": quota_payload,
+        }
+        with self._remote_lock:
+            self._remote_cache[node.id] = entry
+        return entry
+
+    def collect_all_nodes(
+        self,
+        since_ms: int | None,
+        until_ms: int,
+        force: bool = False,
+        include_quotas: bool = False,
+        live_quotas: bool | None = None,
+        async_quotas: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return (node_statuses, merged_events, quota_reports)."""
+        self.ensure_local_synced(force=force)
+        local_events = self.store.query_events(since_ms=since_ms, until_ms=until_ms)
+        for e in local_events:
+            e["node_id"] = self.cfg.node_id
+            e["node_name"] = self.cfg.node_name
+            e["node_role"] = self.cfg.node_role
+
+        now_iso = datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        nodes: list[dict[str, Any]] = [
+            {
+                "id": self.cfg.node_id,
+                "name": self.cfg.node_name,
+                "role": self.cfg.node_role,
+                "local": True,
+                "online": True,
+                "latencyMs": 0.0,
+                "lastSyncAt": now_iso,
+                "eventCount": len(local_events),
+                "error": None,
+            }
+        ]
+        all_events = list(local_events)
+        quota_reports: list[dict[str, Any]] = []
+
+        live_flag = self.cfg.live_probes_enabled if live_quotas is None else live_quotas
+        if include_quotas:
+            quota_reports.append(
+                self.quotas.get_quotas(force_refresh=force, live_override=live_flag, async_mode=async_quotas)
+            )
+
+        enabled_remotes = [n for n in self.cfg.remote_nodes if n.enabled]
+        if enabled_remotes:
+            with ThreadPoolExecutor(max_workers=min(4, len(enabled_remotes))) as pool:
+                futs = [
+                    pool.submit(self._fetch_remote_node, rn, since_ms, force, include_quotas, live_flag)
+                    for rn in enabled_remotes
+                ]
+                for fut in futs:
+                    res = fut.result()
+                    nodes.append(
+                        {
+                            "id": res["id"],
+                            "name": res["name"],
+                            "role": res["role"],
+                            "local": False,
+                            "online": res["online"],
+                            "latencyMs": res["latencyMs"],
+                            "lastSyncAt": res["lastSyncAt"],
+                            "eventCount": len(res["events"]),
+                            "error": res["error"],
+                        }
+                    )
+                    all_events.extend(res["events"])
+                    if include_quotas and res.get("quotas"):
+                        quota_reports.append(res["quotas"])
+
+        return nodes, all_events, quota_reports
+
+    def _filter_by_node(self, events: list[dict[str, Any]], node_filter: str) -> list[dict[str, Any]]:
+        nf = (node_filter or "all").strip().lower()
+        if nf == "all":
+            return events
+        return [
+            e
+            for e in events
+            if str(e.get("node_id", "")).lower() == nf or str(e.get("node_role", "")).lower() == nf
+        ]
+
+    def build_dashboard(
+        self,
+        node_filter: str = "all",
+        rng: str = "30d",
+        interval: str = "auto",
+        group_by: str = "project",
+        agent_filter: str = "all",
+        search: str = "",
+        tz_offset_min: int = 0,
+        force: bool = False,
+        include_quotas: bool = False,
+    ) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        rng = rng if rng in RANGE_DAYS else "30d"
+        resolved_interval = default_interval_for_range(rng) if interval in ("auto", "") else interval
+        if resolved_interval not in ("hour", "day", "week", "month"):
+            resolved_interval = default_interval_for_range(rng)
+        if group_by not in ("project", "agent", "model", "node"):
+            group_by = "project"
+
+        since_ms, until_ms = range_bounds_ms(rng, now_ms)
+        # Always pull at least month-to-date if budget is configured so budget bar is exact
+        dt_now = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone(timedelta(minutes=tz_offset_min)))
+        month_start_ms = int(datetime(dt_now.year, dt_now.month, 1, tzinfo=dt_now.tzinfo).timestamp() * 1000)
+        day_start_ms = int(datetime(dt_now.year, dt_now.month, dt_now.day, tzinfo=dt_now.tzinfo).timestamp() * 1000)
+
+        fetch_since = since_ms
+        if fetch_since is not None and month_start_ms < fetch_since:
+            fetch_since = month_start_ms
+
+        nodes, all_events, quota_reports = self.collect_all_nodes(
+            since_ms=fetch_since,
+            until_ms=until_ms,
+            force=force,
+            include_quotas=include_quotas,
+        )
+
+        node_events = self._filter_by_node(all_events, node_filter)
+
+        # Compute budget spend (MTD & today) for selected node scope BEFORE range/agent filters
+        mtd_usd = 0.0
+        today_usd = 0.0
+        for e in node_events:
+            c = e.get("cost_usd")
+            if isinstance(c, (int, float)):
+                if e["ts_ms"] >= month_start_ms:
+                    mtd_usd += float(c)
+                if e["ts_ms"] >= day_start_ms:
+                    today_usd += float(c)
+
+        # Apply range, agent, and search filters
+        scoped: list[dict[str, Any]] = []
+        q_search = search.strip().lower()
+        af = (agent_filter or "all").strip().lower()
+        for e in node_events:
+            if since_ms is not None and e["ts_ms"] < since_ms:
+                continue
+            if af != "all" and e["agent"] != af:
+                continue
+            if q_search:
+                hay = f"{e['project_name']} {e['project_key']} {e['model']} {e['agent']} {e['node_name']}".lower()
+                if q_search not in hay:
+                    continue
+            scoped.append(e)
+
+        totals = _aggregate_totals(scoped)
+        groups = _aggregate_groups(scoped, group_by)
+        by_agent = _aggregate_groups(scoped, "agent")
+        by_node = _aggregate_groups(self._filter_by_node(all_events, "all"), "node", since_ms=since_ms)
+        periods = _aggregate_periods(scoped, groups[:5], group_by, since_ms, until_ms, resolved_interval, tz_offset_min)
+
+        # Filter quota rows to match node_filter when requested
+        filtered_quotas: list[dict[str, Any]] = []
+        nf = (node_filter or "all").strip().lower()
+        for qr in quota_reports:
+            for p in qr.get("providers") or []:
+                if nf == "all" or str(p.get("nodeId", "")).lower() == nf or str(p.get("nodeRole", "")).lower() == nf:
+                    filtered_quotas.append(p)
+
+        return {
+            "generatedAt": datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            "filters": {
+                "node": node_filter,
+                "range": rng,
+                "interval": resolved_interval,
+                "groupBy": group_by,
+                "agent": af,
+            },
+            "nodes": nodes,
+            "totals": totals,
+            "budget": _evaluate_budget(self.cfg, mtd_usd, today_usd),
+            "periods": periods,
+            "groups": groups,
+            "byAgent": by_agent,
+            "byNode": by_node,
+            "quotas": filtered_quotas if include_quotas else None,
+            "syncStats": self._last_sync_stats,
+            "settings": self.cfg.to_public_dict(),
+        }
+
+    def build_quotas_payload(
+        self,
+        node_filter: str = "all",
+        force: bool = False,
+        live_override: bool | None = None,
+        *,
+        async_mode: bool = False,
+    ) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        nodes, _, quota_reports = self.collect_all_nodes(
+            since_ms=now_ms - DAY_MS,
+            until_ms=now_ms,
+            force=force,
+            include_quotas=True,
+            live_quotas=live_override,
+            async_quotas=async_mode,
+        )
+        nf = (node_filter or "all").strip().lower()
+        providers: list[dict[str, Any]] = []
+        refreshing: list[str] = []
+        for qr in quota_reports:
+            for r_ag in qr.get("refreshing") or []:
+                refreshing.append(f"{qr.get('nodeId', 'local')}:{r_ag}")
+            for p in qr.get("providers") or []:
+                if nf == "all" or str(p.get("nodeId", "")).lower() == nf or str(p.get("nodeRole", "")).lower() == nf:
+                    providers.append(p)
+        return {
+            "fetchedAt": datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            "liveProbesEnabled": self.cfg.live_probes_enabled if live_override is None else live_override,
+            "refreshing": refreshing,
+            "nodes": nodes,
+            "providers": providers,
+        }
+
+    def build_csv(self, node_filter: str = "all", rng: str = "30d", agent_filter: str = "all") -> str:
+        now_ms = int(time.time() * 1000)
+        since_ms, until_ms = range_bounds_ms(rng if rng in RANGE_DAYS else "30d", now_ms)
+        _, all_events, _ = self.collect_all_nodes(since_ms=since_ms, until_ms=until_ms, force=False, include_quotas=False)
+        scoped = self._filter_by_node(all_events, node_filter)
+        af = (agent_filter or "all").strip().lower()
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "timestamp_utc",
+            "node_id",
+            "node_role",
+            "agent",
+            "provider",
+            "model",
+            "project",
+            "input_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "total_tokens",
+            "cost_usd",
+            "cost_source",
+            "billing_mode",
+        ])
+        for e in scoped:
+            if af != "all" and e["agent"] != af:
+                continue
+            ts_iso = datetime.fromtimestamp(e["ts_ms"] / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            tot = e["input_tokens"] + e["cache_read_tokens"] + e["cache_write_tokens"] + e["output_tokens"]
+            writer.writerow([
+                ts_iso,
+                e.get("node_id", ""),
+                e.get("node_role", ""),
+                e["agent"],
+                e["provider"],
+                e["model"],
+                e["project_name"],
+                e["input_tokens"],
+                e["cache_read_tokens"],
+                e["cache_write_tokens"],
+                e["output_tokens"],
+                e["reasoning_tokens"],
+                tot,
+                "" if e["cost_usd"] is None else f"{e['cost_usd']:.6f}",
+                e["cost_source"],
+                e["billing_mode"],
+            ])
+        return buf.getvalue()
+
+
+def _group_identity(e: dict[str, Any], group_by: str) -> tuple[str, str, str | None]:
+    if group_by == "agent":
+        ag = e["agent"]
+        return (ag, AGENT_LABELS.get(ag, ag), None)
+    if group_by == "model":
+        m = e["model"]
+        return (m.lower(), m, e.get("provider"))
+    if group_by == "node":
+        nid = str(e.get("node_id") or "local")
+        return (nid, str(e.get("node_name") or nid), str(e.get("node_role") or ""))
+    # Default: project (grouped by normalized project_key so 'RINGKAS 2.0' & 'RINGKAS-2.0' merge!)
+    return (e["project_key"], e["project_name"], e.get("project_path") or None)
+
+
+def _prefer_display_name(current: str, candidate: str) -> str:
+    """Prefer cleaner human names (e.g., spaces over hyphen-encoded slugs, mixed case over lowercase)."""
+    if not current:
+        return candidate
+    if " " in candidate and " " not in current:
+        return candidate
+    if current == current.lower() and candidate != candidate.lower():
+        return candidate
+    return current
+
+
+def _aggregate_totals(events: list[dict[str, Any]]) -> dict[str, Any]:
+    fresh_in = cache_read = cache_write = output = reasoning = 0
+    total_cost = billed_cost = plan_cost = 0.0
+    unpriced = 0
+    sessions: set[str] = set()
+    projects: set[str] = set()
+
+    for e in events:
+        fresh_in += e["input_tokens"]
+        cache_read += e["cache_read_tokens"]
+        cache_write += e["cache_write_tokens"]
+        output += e["output_tokens"]
+        reasoning += e["reasoning_tokens"]
+        sessions.add(f"{e.get('node_id', '')}:{e['agent']}:{e['session_id']}")
+        projects.add(e["project_key"])
+        c = e.get("cost_usd")
+        if c is None:
+            unpriced += 1
+        else:
+            cf = float(c)
+            total_cost += cf
+            if e.get("billing_mode") == "api":
+                billed_cost += cf
+            else:
+                plan_cost += cf
+
+    all_in = fresh_in + cache_read + cache_write
+    total_tok = all_in + output
+    cache_hit = round((cache_read / all_in) * 100.0, 1) if all_in > 0 else 0.0
+
+    return {
+        "turns": len(events),
+        "sessions": len(sessions),
+        "projects": len(projects),
+        "inputTokens": fresh_in,
+        "cacheReadTokens": cache_read,
+        "cacheWriteTokens": cache_write,
+        "allInputTokens": all_in,
+        "outputTokens": output,
+        "reasoningTokens": reasoning,
+        "totalTokens": total_tok,
+        "cacheHitPercent": cache_hit,
+        "totalCostUsd": round(total_cost, 4),
+        "billedCostUsd": round(billed_cost, 4),
+        "planEquivalentUsd": round(plan_cost, 4),
+        "unpricedTurns": unpriced,
+    }
+
+
+def _aggregate_groups(events: list[dict[str, Any]], group_by: str, since_ms: int | None = None) -> list[dict[str, Any]]:
+    buckets: dict[str, dict[str, Any]] = {}
+    for e in events:
+        if since_ms is not None and e["ts_ms"] < since_ms:
+            continue
+        key, name, subtitle = _group_identity(e, group_by)
+        row = buckets.get(key)
+        if row is None:
+            row = {
+                "key": key,
+                "name": name,
+                "subtitle": subtitle,
+                "agents": set(),
+                "nodes": set(),
+                "turns": 0,
+                "inputTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "outputTokens": 0,
+                "reasoningTokens": 0,
+                "totalTokens": 0,
+                "costUsd": 0.0,
+                "billedCostUsd": 0.0,
+                "planEquivalentUsd": 0.0,
+                "lastSeenMs": 0,
+            }
+            buckets[key] = row
+        else:
+            row["name"] = _prefer_display_name(row["name"], name)
+
+        row["turns"] += 1
+        row["agents"].add(e["agent"])
+        row["nodes"].add(str(e.get("node_role") or e.get("node_id") or "pc"))
+        row["inputTokens"] += e["input_tokens"]
+        row["cacheReadTokens"] += e["cache_read_tokens"]
+        row["cacheWriteTokens"] += e["cache_write_tokens"]
+        row["outputTokens"] += e["output_tokens"]
+        row["reasoningTokens"] += e["reasoning_tokens"]
+        row["totalTokens"] += e["input_tokens"] + e["cache_read_tokens"] + e["cache_write_tokens"] + e["output_tokens"]
+        if e["ts_ms"] > row["lastSeenMs"]:
+            row["lastSeenMs"] = e["ts_ms"]
+        c = e.get("cost_usd")
+        if c is not None:
+            cf = float(c)
+            row["costUsd"] += cf
+            if e.get("billing_mode") == "api":
+                row["billedCostUsd"] += cf
+            else:
+                row["planEquivalentUsd"] += cf
+
+    out: list[dict[str, Any]] = []
+    for row in buckets.values():
+        all_in = row["inputTokens"] + row["cacheReadTokens"] + row["cacheWriteTokens"]
+        row["cacheHitPercent"] = round((row["cacheReadTokens"] / all_in) * 100.0, 1) if all_in > 0 else 0.0
+        row["costUsd"] = round(row["costUsd"], 4)
+        row["billedCostUsd"] = round(row["billedCostUsd"], 4)
+        row["planEquivalentUsd"] = round(row["planEquivalentUsd"], 4)
+        row["agents"] = sorted(row["agents"])
+        row["nodes"] = sorted(row["nodes"])
+        out.append(row)
+
+    out.sort(key=lambda r: (r["costUsd"], r["totalTokens"]), reverse=True)
+    return out
+
+
+def _aggregate_periods(
+    events: list[dict[str, Any]],
+    top_groups: list[dict[str, Any]],
+    group_by: str,
+    since_ms: int | None,
+    until_ms: int,
+    interval: str,
+    tz_offset_min: int,
+) -> dict[str, Any]:
+    top_keys = [g["key"] for g in top_groups]
+    top_set = set(top_keys)
+
+    period_keys = _generate_empty_buckets(since_ms, until_ms, interval, tz_offset_min)
+    buckets: dict[str, dict[str, Any]] = {
+        k: {"start": k, "tokens": {gk: 0 for gk in top_keys}, "otherTokens": 0, "costUsd": {gk: 0.0 for gk in top_keys}, "otherCostUsd": 0.0, "totalTokens": 0, "totalCostUsd": 0.0, "turns": 0}
+        for k in period_keys
+    }
+
+    for e in events:
+        bk = _bucket_key(e["ts_ms"], interval, tz_offset_min)
+        b = buckets.get(bk)
+        if b is None:
+            b = {"start": bk, "tokens": {gk: 0 for gk in top_keys}, "otherTokens": 0, "costUsd": {gk: 0.0 for gk in top_keys}, "otherCostUsd": 0.0, "totalTokens": 0, "totalCostUsd": 0.0, "turns": 0}
+            buckets[bk] = b
+        gkey, _, _ = _group_identity(e, group_by)
+        tok = e["input_tokens"] + e["cache_read_tokens"] + e["cache_write_tokens"] + e["output_tokens"]
+        cost = float(e["cost_usd"] or 0.0)
+        b["turns"] += 1
+        b["totalTokens"] += tok
+        b["totalCostUsd"] += cost
+        if gkey in top_set:
+            b["tokens"][gkey] += tok
+            b["costUsd"][gkey] += cost
+        else:
+            b["otherTokens"] += tok
+            b["otherCostUsd"] += cost
+
+    ordered = [buckets[k] for k in sorted(buckets.keys())]
+    for b in ordered:
+        b["totalCostUsd"] = round(b["totalCostUsd"], 4)
+        b["otherCostUsd"] = round(b["otherCostUsd"], 4)
+        for gk in top_keys:
+            b["costUsd"][gk] = round(b["costUsd"][gk], 4)
+
+    return {
+        "interval": interval,
+        "series": [{"key": g["key"], "label": g["name"]} for g in top_groups],
+        "buckets": ordered,
+    }
+
+
+def _evaluate_budget(cfg: OpenBillConfig, mtd_usd: float, today_usd: float) -> dict[str, Any]:
+    warn_at = cfg.budget.warn_at_percent
+
+    def _calc(spent: float, limit: float | None) -> dict[str, Any]:
+        if not limit or limit <= 0:
+            return {"spentUsd": round(spent, 2), "limitUsd": None, "percent": 0.0, "state": "none"}
+        pct = round((spent / limit) * 100.0, 1)
+        state = "reached" if pct >= 100.0 else "near" if pct >= warn_at else "under"
+        return {"spentUsd": round(spent, 2), "limitUsd": round(limit, 2), "percent": min(100.0, pct), "rawPercent": pct, "state": state}
+
+    return {
+        "warnAtPercent": warn_at,
+        "monthly": _calc(mtd_usd, cfg.budget.monthly_usd),
+        "daily": _calc(today_usd, cfg.budget.daily_usd),
+    }

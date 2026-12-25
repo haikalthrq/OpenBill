@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openbill"
+version = "0.1.0"
+description = "Lightweight multi-node (PC & VPS) AI agent token, quota, reset-window, and spend monitor inspired by OpenMausBot and OpenBot."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+openbill = "openbill.__main__:main"

@@ -1,0 +1,236 @@
+"""Configuration loading and local path discovery for OpenBill."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import socket
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+SUPPORTED_AGENTS = ("claude", "codex", "agy", "opencode", "ohmypi")
+
+
+@dataclass
+class RemoteNodeConfig:
+    id: str
+    name: str
+    url: str
+    token: str = ""
+    role: str = "vps"  # "vps" | "pc" | "remote"
+    enabled: bool = True
+    timeout_sec: float = 8.0
+
+
+@dataclass
+class BudgetConfig:
+    monthly_usd: float | None = None
+    daily_usd: float | None = None
+    warn_at_percent: int = 80
+
+
+@dataclass
+class OpenBillConfig:
+    node_id: str = ""
+    node_name: str = ""
+    node_role: str = ""  # "pc" | "vps"
+    host: str = "127.0.0.1"
+    port: int = 8787
+    collector_token: str = ""
+    live_probes_enabled: bool = True
+    opencode_go_probe: bool = False
+    live_probe_ttl_sec: int = 300
+    live_probe_manual_cooldown_sec: int = 30
+    cache_db_path: str = ""
+    config_path: str = ""
+    projects_roots: list[str] = field(default_factory=list)
+    remote_nodes: list[RemoteNodeConfig] = field(default_factory=list)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    custom_pricing: dict[str, dict[str, float]] = field(default_factory=dict)
+    cli_paths: dict[str, str] = field(default_factory=dict)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize settings safe for UI display (never returns tokens)."""
+        return {
+            "nodeId": self.node_id,
+            "nodeName": self.node_name,
+            "nodeRole": self.node_role,
+            "liveProbesEnabled": self.live_probes_enabled,
+            "liveProbeTtlSec": self.live_probe_ttl_sec,
+            "budget": {
+                "monthlyUsd": self.budget.monthly_usd,
+                "dailyUsd": self.budget.daily_usd,
+                "warnAtPercent": self.budget.warn_at_percent,
+            },
+            "remoteNodes": [
+                {
+                    "id": n.id,
+                    "name": n.name,
+                    "url": n.url,
+                    "role": n.role,
+                    "enabled": n.enabled,
+                    "hasToken": bool(n.token),
+                }
+                for n in self.remote_nodes
+            ],
+        }
+
+
+def default_data_dir() -> Path:
+    env_dir = os.environ.get("OPENBILL_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".openbill"
+
+
+def default_config_path() -> Path:
+    env_cfg = os.environ.get("OPENBILL_CONFIG")
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    cwd_cfg = Path.cwd() / "openbill.json"
+    if cwd_cfg.exists():
+        return cwd_cfg
+    return default_data_dir() / "openbill.json"
+
+
+def _detect_default_role() -> str:
+    sys_name = platform.system().lower()
+    if sys_name == "windows" or sys_name == "darwin":
+        return "pc"
+    return "vps"
+
+
+def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
+    path = Path(config_path).expanduser() if config_path else default_config_path()
+    raw: dict[str, Any] = {}
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+
+    hostname = socket.gethostname()
+    role = str(raw.get("node_role") or os.environ.get("OPENBILL_NODE_ROLE") or _detect_default_role()).lower()
+    node_id = str(raw.get("node_id") or os.environ.get("OPENBILL_NODE_ID") or role or hostname.lower())
+    node_name = str(
+        raw.get("node_name")
+        or os.environ.get("OPENBILL_NODE_NAME")
+        or (f"PC ({hostname})" if role == "pc" else f"VPS ({hostname})")
+    )
+
+    data_dir = default_data_dir()
+    cache_db = str(
+        raw.get("cache_db_path")
+        or os.environ.get("OPENBILL_CACHE_DB")
+        or (data_dir / "openbill_cache.db")
+    )
+
+    remotes: list[RemoteNodeConfig] = []
+    for item in raw.get("remote_nodes", []):
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        rid = str(item.get("id") or item.get("name") or "vps").strip()
+        remotes.append(
+            RemoteNodeConfig(
+                id=rid,
+                name=str(item.get("name") or rid),
+                url=str(item["url"]).rstrip("/"),
+                token=str(item.get("token") or os.environ.get(f"OPENBILL_NODE_TOKEN_{rid.upper()}", "")),
+                role=str(item.get("role") or "vps").lower(),
+                enabled=bool(item.get("enabled", True)),
+                timeout_sec=float(item.get("timeout_sec", 8.0)),
+            )
+        )
+
+    # Also support single VPS node via env vars for quick setup
+    env_vps_url = os.environ.get("OPENBILL_VPS_URL", "").strip()
+    if env_vps_url and not any(r.url == env_vps_url.rstrip("/") for r in remotes):
+        remotes.append(
+            RemoteNodeConfig(
+                id=os.environ.get("OPENBILL_VPS_ID", "vps"),
+                name=os.environ.get("OPENBILL_VPS_NAME", "VPS"),
+                url=env_vps_url.rstrip("/"),
+                token=os.environ.get("OPENBILL_VPS_TOKEN", ""),
+                role="vps",
+                enabled=True,
+            )
+        )
+
+    b_raw = raw.get("budget") if isinstance(raw.get("budget"), dict) else {}
+    budget = BudgetConfig(
+        monthly_usd=_opt_float(b_raw.get("monthly_usd")),
+        daily_usd=_opt_float(b_raw.get("daily_usd")),
+        warn_at_percent=int(b_raw.get("warn_at_percent", 80)),
+    )
+
+    live_env = os.environ.get("OPENBILL_LIVE_PROBES")
+    live_default = bool(raw.get("live_probes_enabled", True))
+    if live_env is not None:
+        live_default = live_env.strip().lower() not in ("0", "false", "off", "no")
+
+    return OpenBillConfig(
+        node_id=node_id,
+        node_name=node_name,
+        node_role=role,
+        host=str(raw.get("host") or os.environ.get("OPENBILL_HOST") or "127.0.0.1"),
+        port=int(raw.get("port") or os.environ.get("OPENBILL_PORT") or 8787),
+        collector_token=str(raw.get("collector_token") or os.environ.get("OPENBILL_COLLECTOR_TOKEN") or ""),
+        live_probes_enabled=live_default,
+        opencode_go_probe=bool(raw.get("opencode_go_probe", False)),
+        live_probe_ttl_sec=int(raw.get("live_probe_ttl_sec", 300)),
+        live_probe_manual_cooldown_sec=int(raw.get("live_probe_manual_cooldown_sec", 30)),
+        cache_db_path=cache_db,
+        config_path=str(path),
+        projects_roots=[str(p) for p in raw.get("projects_roots", []) if isinstance(p, str)],
+        remote_nodes=remotes,
+        budget=budget,
+        custom_pricing=raw.get("custom_pricing", {}) if isinstance(raw.get("custom_pricing"), dict) else {},
+        cli_paths=raw.get("cli_paths", {}) if isinstance(raw.get("cli_paths"), dict) else {},
+    )
+
+
+def save_runtime_settings(cfg: OpenBillConfig) -> None:
+    """Persist user-updated UI settings (live_probes, budget, remote nodes) back to config file."""
+    path = Path(cfg.config_path) if cfg.config_path else default_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw: dict[str, Any] = {}
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+    raw["node_id"] = cfg.node_id
+    raw["node_name"] = cfg.node_name
+    raw["node_role"] = cfg.node_role
+    raw["live_probes_enabled"] = cfg.live_probes_enabled
+    raw["budget"] = {
+        "monthly_usd": cfg.budget.monthly_usd,
+        "daily_usd": cfg.budget.daily_usd,
+        "warn_at_percent": cfg.budget.warn_at_percent,
+    }
+    raw["remote_nodes"] = [
+        {
+            "id": n.id,
+            "name": n.name,
+            "url": n.url,
+            "token": n.token,
+            "role": n.role,
+            "enabled": n.enabled,
+            "timeout_sec": n.timeout_sec,
+        }
+        for n in cfg.remote_nodes
+    ]
+    path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        num = float(value)
+        return num if num > 0 else None
+    except (TypeError, ValueError):
+        return None

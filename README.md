@@ -1,0 +1,86 @@
+# OpenBill
+
+Lightweight, zero-dependency multi-node (**PC & VPS**) monitoring dashboard for AI coding agents — tracking **tokens, cache efficiency, remaining plan quotas, reset countdowns, and estimated spending** per agent and per project.
+
+Inspired by the quota UX & first-party CLI security model of [OpenMausBot](https://github.com/milind-soni/OpenMausBot) and the stacked analytics & spend-budget design of [OpenBot](https://github.com/CopilotKit/openbot).
+
+## Supported AI Agents (PC & VPS)
+
+| Agent | Local Telemetry Source | Live Quota Probe (Toggleable ON/OFF) |
+| :--- | :--- | :--- |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl` (deduplicated per message ID) | `claude` stream-json `control_request: get_usage` |
+| **OpenAI Codex** | `~/.codex/sessions/**/*.jsonl` (cumulative delta + native `rate_limits`) | `codex app-server` `account/rateLimits/read` (+ local JSONL fallback) |
+| **Antigravity** | `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` | `agy usage --json` (all model groups, 5h & weekly windows) |
+| **OpenCode** | `~/.local/share/opencode/opencode.db` (read-only SQLite) | API / BYOK usage card (optional `opencode_go_probe` if on Go) |
+| **Oh-My-Pi (`omp`)** | `~/.omp/agent/sessions/**/*.jsonl` | API / BYOK usage card (spend, tokens, active providers) |
+
+## Security & Efficiency Design
+
+- **Zero external dependencies:** Pure Python 3.10+ stdlib backend + zero-build vanilla ES modules / SVG UI (~30 MB RAM, starts in <100 ms).
+- **Incremental SQLite cache:** Tracks file `mtime` + `size` locally (`~/.openbill/openbill_cache.db`); warm refreshes run in milliseconds.
+- **Zero credential scraping:** OpenBill **never** reads `auth.json`, API keys, browser cookies, or keychains. Live quota checks ask each agent's own official CLI (cached 5 minutes with 30s manual cooldown), and can be switched **OFF** anytime for pure local-log mode.
+- **Privacy across PC ↔ VPS:** The VPS collector only serves aggregated token/cost numbers and quota percentages (never prompts, chat text, file paths, or secrets), protected by a Bearer token over `127.0.0.1` + SSH tunnel or Tailscale.
+
+## Quick Start
+
+### 1. Run Hub Dashboard on PC (Windows / macOS / Linux)
+
+```bash
+git clone https://github.com/haikalthrq/OpenBill.git
+cd OpenBill
+python openbill.py serve --port 8787
+```
+
+Or on Windows PowerShell:
+
+```powershell
+.\deploy\start-pc.ps1 -Port 8787
+```
+
+To make it **always-on at Windows login** (background `pythonw.exe`, zero terminal window, auto-restart on crash, no admin required):
+
+```powershell
+.\deploy\install-pc-autostart.ps1 -Port 8787
+# To remove later:
+.\deploy\uninstall-pc-autostart.ps1
+```
+
+Open `http://127.0.0.1:8787` in your browser.
+
+### 2. Run Headless Collector on VPS (Linux)
+
+```bash
+git clone https://github.com/haikalthrq/OpenBill.git
+cd OpenBill
+sudo bash deploy/install-vps.sh --port 8787
+```
+
+This binds safely to `127.0.0.1:8787` and generates a random `OPENBILL_COLLECTOR_TOKEN` in `/etc/openbill/collector.env`.
+
+Choose how your PC connects to the VPS collector:
+
+- **Option A — Reverse Proxy HTTPS (Recommended for always-on without Tailscale):**
+  Use [deploy/Caddyfile.collector](deploy/Caddyfile.collector) (auto-TLS) or [deploy/nginx-collector.conf](deploy/nginx-collector.conf) + Certbot to expose `/api/health` and `/api/v1/collector/*` over HTTPS (`https://your-domain`), protected by `OPENBILL_COLLECTOR_TOKEN`.
+- **Option B — SSH Tunnel (No domain / no public port):**
+  ```bash
+  ssh -N -L 8788:127.0.0.1:8787 user@<VPS-IP>
+  ```
+- **Option C — Tailscale:**
+  Bind directly to your VPS Tailscale IP (`sudo bash deploy/install-vps.sh --port 8787 --host 100.x.y.z`).
+
+Then open OpenBill on your PC (`http://127.0.0.1:8787`) → click **Nodes & Budget** → add your VPS URL (`https://your-domain` or `http://127.0.0.1:8788`) + token from `/etc/openbill/collector.env` → **Test Connection** → **Save Changes**.  
+You can now switch cleanly between **All Nodes**, **PC**, and **VPS** from the top bar.
+
+### 3. CLI Snapshots (Optional)
+
+```bash
+python openbill.py snapshot --range 7d --group-by project
+python openbill.py quota
+python openbill.py quota --no-live
+```
+
+## Development & Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
