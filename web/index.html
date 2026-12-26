@@ -43,19 +43,20 @@
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" class="icon-spin-target">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.75H10.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span>Refresh</span>
+          <span class="btn-label">Refresh</span>
         </button>
 
-        <button type="button" class="btn btn-ghost" id="btn-settings" aria-haspopup="dialog">
+        <button type="button" class="btn btn-ghost" id="btn-settings" aria-haspopup="dialog" title="Nodes &amp; Budget">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <path d="M8 10.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5Z" fill="none" stroke="currentColor" stroke-width="1.5"/>
             <path d="M13.2 9.9a1.1 1.1 0 0 0 .22 1.21l.04.04a1.33 1.33 0 1 1-1.88 1.88l-.04-.04a1.1 1.1 0 0 0-1.21-.22 1.1 1.1 0 0 0-.67 1.01v.11a1.33 1.33 0 1 1-2.66 0v-.06a1.1 1.1 0 0 0-.72-1.01 1.1 1.1 0 0 0-1.21.22l-.04.04a1.33 1.33 0 1 1-1.88-1.88l.04-.04a1.1 1.1 0 0 0 .22-1.21 1.1 1.1 0 0 0-1.01-.67h-.11a1.33 1.33 0 1 1 0-2.66h.06a1.1 1.1 0 0 0 1.01-.72 1.1 1.1 0 0 0-.22-1.21l-.04-.04a1.33 1.33 0 1 1 1.88-1.88l.04.04a1.1 1.1 0 0 0 1.21.22h.05a1.1 1.1 0 0 0 .67-1.01v-.11a1.33 1.33 0 1 1 2.66 0v.06a1.1 1.1 0 0 0 .67 1.01 1.1 1.1 0 0 0 1.21-.22l.04-.04a1.33 1.33 0 1 1 1.88 1.88l-.04.04a1.1 1.1 0 0 0-.22 1.21v.05a1.1 1.1 0 0 0 1.01.67h.11a1.33 1.33 0 1 1 0 2.66h-.06a1.1 1.1 0 0 0-1.01.67Z" fill="none" stroke="currentColor" stroke-width="1.2"/>
           </svg>
-          <span>Nodes &amp; Budget</span>
+          <span class="btn-label">Nodes &amp; Budget</span>
         </button>
 
         <button type="button" class="btn btn-ghost" id="btn-logout" hidden title="Sign out of this browser session">
-          <span>Sign out</span>
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3M10.5 11l3-3-3-3M13.5 8H6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="btn-label">Sign out</span>
         </button>
 
         <button type="button" class="btn btn-icon" id="btn-theme" title="Toggle light/dark theme">
@@ -81,8 +82,8 @@
     <section class="section" aria-labelledby="heading-quotas">
       <div class="section-head">
         <div>
-          <h1 id="heading-quotas">Plan Quotas &amp; Reset Windows</h1>
-          <p class="section-desc" id="quota-subtitle">First-party CLI readings (cached 5m) with automatic local log fallback.</p>
+          <h1 id="heading-quotas">Plan quotas &amp; reset windows</h1>
+          <p class="section-desc" id="quota-subtitle">Live CLI limits with local log fallback</p>
         </div>
         <div class="section-actions">
           <span class="meta-text" id="quota-fetched-at"></span>
@@ -100,7 +101,7 @@
     <section class="section" aria-labelledby="heading-overview">
       <div class="section-head">
         <div>
-          <h2 id="heading-overview">Token &amp; Spend Overview</h2>
+          <h2 id="heading-overview">Token &amp; spend overview</h2>
           <p class="section-desc">Separates API-billed spend from subscription plan-equivalent value, with cache reads isolated from writes.</p>
         </div>
         <div class="section-actions">
@@ -112,10 +113,10 @@
       </div>
 
       <div class="kpi-grid" id="kpi-grid">
-        <div class="card skeleton-kpi"></div>
-        <div class="card skeleton-kpi"></div>
-        <div class="card skeleton-kpi"></div>
-        <div class="card skeleton-kpi"></div>
+        <div class="kpi-tile skeleton-kpi"></div>
+        <div class="kpi-tile skeleton-kpi"></div>
+        <div class="kpi-tile skeleton-kpi"></div>
+        <div class="kpi-tile skeleton-kpi"></div>
       </div>
 
       <div id="budget-bar-container" hidden></div>
@@ -126,7 +127,7 @@
     <section class="section" aria-labelledby="heading-models" id="models-section">
       <div class="section-head">
         <div>
-          <h2 id="heading-models">Models Used &amp; Distribution</h2>
+          <h2 id="heading-models">Models used &amp; distribution</h2>
           <p class="section-desc">Share by model and provider, plus token composition (fresh input, cache read/write, output). Click any model to filter the dashboard.</p>
         </div>
         <div class="section-actions">
@@ -144,27 +145,27 @@
       <div class="model-viz-grid" id="model-viz-grid">
         <div class="card model-donut-card">
           <div class="model-card-head">
-            <h3>Model Share</h3>
+            <h3>Model share</h3>
             <span class="meta-text" id="model-donut-meta"></span>
           </div>
           <div class="donut-layout" id="model-donut-stage">
-            <div class="skeleton-kpi" style="width:100%;height:190px;border-radius:10px"></div>
+            <div class="skeleton-block"></div>
           </div>
           <div class="provider-mix" id="provider-mix-stage"></div>
         </div>
 
         <div class="card model-bars-card">
           <div class="model-card-head">
-            <h3>Top Models &amp; Token Composition</h3>
+            <h3>Top models &amp; token composition</h3>
             <div class="comp-legend" aria-label="Token composition color key">
-              <span class="comp-key"><span class="swatch" style="background:var(--chart-1)"></span>Fresh</span>
-              <span class="comp-key"><span class="swatch" style="background:var(--chart-2)"></span>Cache read</span>
-              <span class="comp-key"><span class="swatch" style="background:var(--chart-3)"></span>Cache write</span>
-              <span class="comp-key"><span class="swatch" style="background:var(--chart-4)"></span>Output</span>
+              <span class="comp-key"><span class="swatch comp-cache-read"></span>Cache read</span>
+              <span class="comp-key"><span class="swatch comp-cache-write"></span>Cache write</span>
+              <span class="comp-key"><span class="swatch comp-fresh"></span>Fresh</span>
+              <span class="comp-key"><span class="swatch comp-output"></span>Output</span>
             </div>
           </div>
           <div class="model-bars-list" id="model-bars-list">
-            <div class="skeleton-kpi" style="height:220px;border-radius:10px"></div>
+            <div class="skeleton-block"></div>
           </div>
         </div>
       </div>
@@ -174,60 +175,66 @@
     <section class="section" aria-labelledby="heading-breakdown">
       <div class="toolbar" data-slot="usage-toolbar">
         <div class="toolbar-group">
-          <label class="sr-only" for="select-range">Time range</label>
-          <select id="select-range" class="select">
-            <option value="24h">Last 24 hours</option>
-            <option value="7d">Last 7 days</option>
-            <option value="30d" selected>Last 30 days</option>
-            <option value="90d">Last 90 days</option>
-            <option value="all">All time</option>
-          </select>
+          <span class="toolbar-label" aria-hidden="true">Filter</span>
+          <div class="toolbar-controls">
+            <label class="sr-only" for="select-range">Time range</label>
+            <select id="select-range" class="select">
+              <option value="24h">Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d" selected>Last 30 days</option>
+              <option value="90d">Last 90 days</option>
+              <option value="all">All time</option>
+            </select>
 
-          <div class="segmented" role="group" aria-label="Chart interval" id="interval-group">
-            <button type="button" data-interval="auto" aria-pressed="true">Auto</button>
-            <button type="button" data-interval="hour" aria-pressed="false">Hour</button>
-            <button type="button" data-interval="day" aria-pressed="false">Day</button>
-            <button type="button" data-interval="week" aria-pressed="false">Week</button>
-            <button type="button" data-interval="month" aria-pressed="false">Month</button>
+            <label class="sr-only" for="select-agent">Filter agent</label>
+            <select id="select-agent" class="select">
+              <option value="all">All agents</option>
+              <option value="claude">Claude Code</option>
+              <option value="codex">OpenAI Codex</option>
+              <option value="agy">Antigravity</option>
+              <option value="opencode">OpenCode</option>
+              <option value="ohmypi">Oh-My-Pi</option>
+            </select>
+
+            <label class="sr-only" for="select-model">Filter model</label>
+            <select id="select-model" class="select select-model">
+              <option value="all">All models</option>
+            </select>
+
+            <label class="sr-only" for="input-search">Search projects or models</label>
+            <input id="input-search" type="search" class="input search-input" placeholder="Search project or model…">
           </div>
         </div>
 
         <div class="toolbar-group">
-          <div class="segmented" role="group" aria-label="Group breakdown by" id="groupby-group">
-            <button type="button" data-groupby="project" aria-pressed="true">By Project</button>
-            <button type="button" data-groupby="agent" aria-pressed="false">By Agent</button>
-            <button type="button" data-groupby="model" aria-pressed="false">By Model</button>
-            <button type="button" data-groupby="node" aria-pressed="false">By Node</button>
+          <span class="toolbar-label" aria-hidden="true">View</span>
+          <div class="toolbar-controls">
+            <div class="segmented" role="group" aria-label="Group breakdown by" id="groupby-group">
+              <button type="button" data-groupby="project" aria-pressed="true">By project</button>
+              <button type="button" data-groupby="agent" aria-pressed="false">By agent</button>
+              <button type="button" data-groupby="model" aria-pressed="false">By model</button>
+              <button type="button" data-groupby="node" aria-pressed="false">By node</button>
+            </div>
+
+            <div class="segmented" role="group" aria-label="Chart interval" id="interval-group">
+              <button type="button" data-interval="auto" aria-pressed="true">Auto</button>
+              <button type="button" data-interval="hour" aria-pressed="false">Hour</button>
+              <button type="button" data-interval="day" aria-pressed="false">Day</button>
+              <button type="button" data-interval="week" aria-pressed="false">Week</button>
+              <button type="button" data-interval="month" aria-pressed="false">Month</button>
+            </div>
+
+            <div class="segmented toolbar-end" role="group" aria-label="Chart metric" id="metric-group">
+              <button type="button" data-metric="tokens" aria-pressed="true">Tokens</button>
+              <button type="button" data-metric="cost" aria-pressed="false">Spend ($)</button>
+            </div>
           </div>
-
-          <label class="sr-only" for="select-agent">Filter agent</label>
-          <select id="select-agent" class="select">
-            <option value="all">All Agents</option>
-            <option value="claude">Claude Code</option>
-            <option value="codex">OpenAI Codex</option>
-            <option value="agy">Antigravity</option>
-            <option value="opencode">OpenCode</option>
-            <option value="ohmypi">Oh-My-Pi</option>
-          </select>
-
-          <label class="sr-only" for="select-model">Filter model</label>
-          <select id="select-model" class="select select-model">
-            <option value="all">All Models</option>
-          </select>
-
-          <div class="segmented" role="group" aria-label="Chart metric" id="metric-group">
-            <button type="button" data-metric="tokens" aria-pressed="true">Tokens</button>
-            <button type="button" data-metric="cost" aria-pressed="false">Spend ($)</button>
-          </div>
-
-          <label class="sr-only" for="input-search">Search projects or models</label>
-          <input id="input-search" type="search" class="input search-input" placeholder="Search project or model…">
         </div>
       </div>
 
       <div class="card chart-card">
         <div class="chart-head">
-          <h2 id="heading-breakdown">Usage Over Time</h2>
+          <h2 id="heading-breakdown">Usage over time</h2>
           <div class="chart-legend" id="chart-legend"></div>
         </div>
         <div class="chart-stage" id="chart-stage"></div>
@@ -243,14 +250,14 @@
           <table id="breakdown-table">
             <thead>
               <tr>
-                <th scope="col"><button type="button" class="sort-btn" data-sort="name">Name</button></th>
+                <th scope="col"><button type="button" class="sort-btn" data-sort="name" aria-description="Sortable">Name</button></th>
                 <th scope="col">Agents / Nodes</th>
-                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="turns">Turns</button></th>
-                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="inputTokens">Input</button></th>
-                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="cacheHitPercent">Cache Hit</button></th>
-                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="outputTokens">Output</button></th>
-                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="totalTokens">Total Tokens</button></th>
-                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="costUsd" aria-sort="descending">Est. Spend</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="turns" aria-description="Sortable">Turns</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="inputTokens" aria-description="Sortable">Input</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="cacheHitPercent" aria-description="Sortable">Cache hit</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="outputTokens" aria-description="Sortable">Output</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="totalTokens" aria-description="Sortable">Total tokens</button></th>
+                <th scope="col" class="num" aria-sort="descending"><button type="button" class="sort-btn" data-sort="costUsd" aria-description="Sortable">Est. spend</button></th>
                 <th scope="col" class="num">Share</th>
               </tr>
             </thead>
@@ -265,13 +272,13 @@
   <dialog id="settings-dialog" class="dialog" closedby="any" aria-labelledby="dialog-title">
     <form method="dialog" class="dialog-shell" id="settings-form">
       <div class="dialog-header">
-        <h2 id="dialog-title">Nodes, Live Quotas &amp; Spend Budget</h2>
+        <h2 id="dialog-title">Nodes, live quotas &amp; spend budget</h2>
         <button type="button" class="btn btn-icon" id="btn-close-dialog" aria-label="Close">✕</button>
       </div>
 
       <div class="dialog-body">
         <fieldset class="fieldset">
-          <legend>Soft Spend Budget (Visual Alerts)</legend>
+          <legend>Soft spend budget (visual alerts)</legend>
           <p class="field-hint">Monitors total estimated equivalent spend for the selected node. Bar turns amber at threshold and red at 100%.</p>
           <div class="form-row">
             <label class="field">
@@ -290,7 +297,7 @@
         </fieldset>
 
         <fieldset class="fieldset">
-          <legend>Remote VPS Collectors</legend>
+          <legend>Remote VPS collectors</legend>
           <p class="field-hint">
             Run <code>python openbill.py collector --host 127.0.0.1 --port 8787 --token YOUR_TOKEN</code> on your VPS,
             then connect over Tailscale or SSH tunnel (<code>ssh -N -L 8788:127.0.0.1:8787 user@vps</code>).
@@ -299,7 +306,7 @@
           <div class="add-node-box">
             <div class="form-row">
               <label class="field">
-                <span>Node Name</span>
+                <span>Node name</span>
                 <input type="text" id="new-node-name" class="input" placeholder="VPS Production">
               </label>
               <label class="field">
@@ -316,13 +323,13 @@
                 <input type="url" id="new-node-url" class="input" placeholder="http://127.0.0.1:8788 or http://100.x.y.z:8787">
               </label>
               <label class="field">
-                <span>Bearer Token</span>
+                <span>Bearer token</span>
                 <input type="password" id="new-node-token" class="input" placeholder="Optional secret">
               </label>
             </div>
             <div class="add-node-actions">
-              <button type="button" class="btn btn-sm btn-outline" id="btn-test-node">Test Connection</button>
-              <button type="button" class="btn btn-sm btn-primary" id="btn-add-node">Add Node</button>
+              <button type="button" class="btn btn-sm btn-outline" id="btn-test-node">Test connection</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-add-node">Add node</button>
               <span class="meta-text" id="node-test-result" aria-live="polite"></span>
             </div>
           </div>
@@ -333,7 +340,7 @@
         <span class="meta-text" id="settings-save-status" aria-live="polite"></span>
         <div class="dialog-footer-btns">
           <button type="button" class="btn btn-ghost" id="btn-cancel-dialog">Cancel</button>
-          <button type="submit" class="btn btn-primary" id="btn-save-settings">Save Changes</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-settings">Save changes</button>
         </div>
       </div>
     </form>

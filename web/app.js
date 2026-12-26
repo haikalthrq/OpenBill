@@ -1,21 +1,131 @@
 /* OpenBill Dashboard Client (Zero-build modern ES module) */
 
-const SERIES_COLORS = [
-  "var(--chart-1)",
-  "var(--chart-2)",
-  "var(--chart-3)",
-  "var(--chart-4)",
-  "var(--chart-5)",
-];
-const MODEL_COLORS = [
-  "var(--chart-1)",
-  "var(--chart-2)",
-  "var(--chart-3)",
-  "var(--chart-4)",
-  "var(--chart-5)",
-  "var(--chart-6)",
-];
+const SERIES_COLORS = [1, 2, 3, 4, 5].map((i) => `var(--series-${i})`);
+const AGENT_COLORS = {
+  claude: "var(--fam-anthropic-1)",
+  codex: "var(--fam-openai-1)",
+  agy: "var(--fam-google-1)",
+  opencode: "var(--fam-other-1)",
+  ohmypi: "var(--fam-deepseek-1)",
+};
+const AGENT_NAMES = {
+  claude: "Claude Code",
+  codex: "Codex",
+  agy: "Antigravity",
+  opencode: "OpenCode",
+  ohmypi: "Oh-My-Pi",
+};
+const DONUT_SLICES = 6;
+const FAMILY_SHADES = 5;
 const OTHER_COLOR = "var(--chart-other)";
+
+// ---------------------------------------------------------------------------
+// Model labels: raw IDs stay in data attributes, titles and CSV; UI shows these
+// ---------------------------------------------------------------------------
+const MODEL_WORDS = {
+  ai: "AI",
+  deepseek: "DeepSeek",
+  glm: "GLM",
+  gpt: "GPT",
+  hy3: "HY3",
+  mimo: "MiMo",
+  minimax: "MiniMax",
+  openai: "OpenAI",
+  oss: "OSS",
+};
+const EFFORT_LABELS = { xhigh: "xHigh", high: "High", medium: "Medium", low: "Low" };
+
+function formatModelLabel(rawModel) {
+  const raw = String(rawModel ?? "").trim();
+  let id = raw.slice(raw.lastIndexOf("/") + 1).replace(/[<>]/g, "");
+  let isFree = false;
+  let effort = "";
+  id = id.replace(/[-:]free$/i, () => {
+    isFree = true;
+    return "";
+  });
+  id = id.replace(/[-@]20(?:\d{6}|\d{2}-\d{2}-\d{2})(?=$|-)/, ""); // snapshot date
+  id = id.replace(/(?:-tiered)?-(xhigh|high|medium|low)$/i, (_, level) => {
+    effort = EFFORT_LABELS[level.toLowerCase()];
+    return "";
+  });
+  if (isFree) id = id.replace(/-contributor$/i, "");
+  if (/^(gemini-)?antigravity$/i.test(id)) return { name: "Antigravity", effort, isFree, raw };
+
+  const words = [];
+  for (const token of id.split(/[-_\s]+/).filter(Boolean)) {
+    const low = token.toLowerCase();
+    // Version parts split by hyphens: 5-5 becomes 5.5
+    if (/^\d{1,2}$/.test(token) && /^\d{1,2}(\.\d{1,2})*$/.test(words.at(-1) ?? "")) {
+      words[words.length - 1] += `.${token}`;
+    } else if (MODEL_WORDS[low]) {
+      words.push(MODEL_WORDS[low]);
+    } else if (/^o\d/.test(low)) {
+      words.push(low);
+    } else if (/^([vkmr]\d+(\.\d+)?|\d+[bkm])$/.test(low)) {
+      words.push(low.toUpperCase());
+    } else {
+      words.push(token[0].toUpperCase() + token.slice(1));
+    }
+  }
+  // OpenAI writes the family and version as one unit: GPT-6.3, GPT-OSS
+  if (words[0] === "GPT" && /^(\d|OSS$)/.test(words[1] ?? "")) words.splice(0, 2, `GPT-${words[1]}`);
+  return { name: words.join(" ") || "Unknown model", effort, isFree, raw };
+}
+
+/** Plain-text label for options, tooltips and text nodes. */
+function modelText(rawModel) {
+  const m = formatModelLabel(rawModel);
+  return [m.name, m.effort, m.isFree ? "Free" : ""].filter(Boolean).join(" · ");
+}
+
+/** Name plus subtle effort / free tags. */
+function modelHtml(rawModel) {
+  const m = formatModelLabel(rawModel);
+  const tags = [m.effort, m.isFree ? "Free" : ""].filter(Boolean);
+  return `<span class="model-name">${escapeHtml(m.name)}</span>${tags.map((t) => `<span class="tag">${t}</span>`).join("")}`;
+}
+
+/** Rewrite model slugs that arrive inside backend-provided sentences or labels. */
+function humanizeModelSlugs(text) {
+  return String(text ?? "").replace(/\b(?:claude|gpt|gemini|deepseek|mimo|muse)-[\w.:-]*\w/gi, (slug) => modelText(slug));
+}
+
+function modelFamily(model) {
+  const id = String(model ?? "").toLowerCase().split("/").pop();
+  if (/claude|sonnet|opus|haiku/.test(id)) return "anthropic";
+  if (/^(gpt|o\d|chatgpt|codex)/.test(id)) return "openai";
+  if (/gemini|gemma|antigravity/.test(id)) return "google";
+  if (id.includes("deepseek")) return "deepseek";
+  return "other";
+}
+
+function providerFamily(provider) {
+  const p = String(provider ?? "").toLowerCase();
+  return ["anthropic", "openai", "google", "deepseek"].find((f) => p.startsWith(f)) || "other";
+}
+
+/** Assign one shade per item inside its family, in the order given. */
+function familyColors(items, keyOf, familyOf) {
+  const used = {};
+  return new Map(items.map((item) => {
+    const fam = familyOf(item);
+    used[fam] = (used[fam] || 0) + 1;
+    return [keyOf(item), `var(--fam-${fam}-${((used[fam] - 1) % FAMILY_SHADES) + 1})`];
+  }));
+}
+
+let modelColorMap = new Map();
+
+function modelColor(key) {
+  return modelColorMap.get(key) ?? `var(--fam-${modelFamily(key)}-1)`;
+}
+
+function seriesColor(key, idx, groupBy) {
+  if (groupBy === "model") return modelColor(key);
+  if (groupBy === "agent" && AGENT_COLORS[key]) return AGENT_COLORS[key];
+  return SERIES_COLORS[idx % SERIES_COLORS.length];
+}
 
 const state = {
   node: "all",
@@ -172,12 +282,21 @@ function toggleTheme() {
     if (matchesSystem) localStorage.removeItem("openbill.color-scheme");
     else localStorage.setItem("openbill.color-scheme", target);
   } catch {}
-  metaScheme.content = matchesSystem ? "light dark" : target;
+  applyScheme(matchesSystem ? "light dark" : target);
+}
+
+/** Swap palettes with transitions off, so no control is caught half-way between them. */
+function applyScheme(content) {
+  const root = document.documentElement;
+  root.classList.add("theme-switching");
+  metaScheme.content = content;
+  void getComputedStyle(root).color; // flush the new palette while transitions are off
+  requestAnimationFrame(() => root.classList.remove("theme-switching"));
 }
 
 window.addEventListener("storage", (e) => {
   if (e.key === "openbill.color-scheme") {
-    metaScheme.content = e.newValue === "light" || e.newValue === "dark" ? e.newValue : "light dark";
+    applyScheme(e.newValue === "light" || e.newValue === "dark" ? e.newValue : "light dark");
   }
 });
 
@@ -294,7 +413,7 @@ function renderSyncStatus(data) {
   const ms = data.syncStats?.elapsedMs;
   const turns = data.totals?.turns ?? 0;
   const nodes = (data.nodes || []).length;
-  el.textContent = `${fmtExact(turns)} turns · ${nodes} node${nodes === 1 ? "" : "s"}${ms != null ? ` · synced ${ms}ms` : ""}`;
+  el.innerHTML = `<span class="sync-full">${fmtExact(turns)}</span><span class="sync-short">${fmtCompact(turns)}</span> turns · ${nodes} node${nodes === 1 ? "" : "s"}${ms != null ? `<span class="sync-ms"> · synced ${Number(ms) || 0}ms</span>` : ""}`;
 }
 
 function renderNodeTabs(nodes) {
@@ -330,7 +449,7 @@ function renderNodeStrip(nodes) {
   strip.innerHTML = nodes.map((n) => {
     const statusDot = `<span class="dot ${n.online ? "dot-ok" : "dot-off"}"></span>`;
     const meta = n.online
-      ? `${fmtExact(n.eventCount)} events${n.local ? " · local" : n.push ? ` · pushed ${formatLocalStamp(n.lastSyncAt)}` : n.latencyMs != null ? ` · ${n.latencyMs}ms` : ""}`
+      ? `${fmtExact(n.eventCount)} events${n.local ? "" : n.push ? ` · pushed ${formatLocalStamp(n.lastSyncAt)}` : n.latencyMs != null ? ` · ${n.latencyMs}ms` : ""}`
       : n.push
         ? `${fmtExact(n.eventCount)} events · last push ${formatLocalStamp(n.lastSyncAt)}`
         : `offline`;
@@ -339,7 +458,7 @@ function renderNodeStrip(nodes) {
       <div class="node-chip">
         ${statusDot}
         <strong>${escapeHtml(n.name)}</strong>
-        <span class="node-chip-role">${escapeHtml(n.role)}</span>
+        ${String(n.name).toLowerCase().includes(String(n.role).toLowerCase()) ? "" : `<span class="node-chip-role">${escapeHtml(n.role)}</span>`}
         <span class="node-chip-meta">${escapeHtml(meta)}</span>
         ${err}
       </div>
@@ -354,7 +473,7 @@ function renderDualRingSvg(weekly, fiveHour, expired = false) {
   const wLeft = allowanceLeft(weekly);
   const fLeft = allowanceLeft(fiveHour);
   if (expired || (wLeft === null && fLeft === null)) {
-    const code = expired ? "OLD" : "EST";
+    const code = expired ? "Old" : "Est";
     return `
       <svg class="quota-ring tone-muted" viewBox="0 0 64 64" fill="none" aria-hidden="true">
         <circle cx="32" cy="32" r="26" stroke="currentColor" stroke-width="5.5" opacity="0.18"/>
@@ -388,13 +507,16 @@ function renderAccountBar(account, billingKind) {
     return `
       <div class="quota-account-bar" title="Account identity will appear once checked by CLI">
         ${icon}
-        <span class="quota-account-label" style="color:var(--ink-muted)">Account not detected yet</span>
+        <span class="meta-text">Account not detected yet</span>
       </div>
     `;
   }
+  // "API / BYOK (...)" labels only repeat the badge and the provider stat below
+  if (billingKind === "api" && account.label.startsWith("API / BYOK")) return "";
   const emailsTip = Array.isArray(account.emails) && account.emails.length ? account.emails.join(", ") : account.email;
   const fullTip = [emailsTip, account.org, account.authMode].filter(Boolean).join(" · ");
-  const mode = account.org || account.authMode || "";
+  const rawMode = account.org || account.authMode || "";
+  const mode = billingKind === "api" && /^api/i.test(rawMode) ? "" : rawMode;
   return `
     <div class="quota-account-bar" title="${escapeHtml(fullTip || account.label)}">
       ${icon}
@@ -407,35 +529,40 @@ function renderAccountBar(account, billingKind) {
 function renderApiHarnessBody(p) {
   const ws = p.windowStats || {};
   const scopeLabel = ws.apiScope === "all" ? "All-time" : "30d";
-  const provs = (ws.activeProviders || []).length ? ws.activeProviders.join(", ") : "None recorded";
+  const provs = (ws.activeProviders || []).length ? ws.activeProviders.map(fmtProvider).join(", ") : "None recorded";
   return `
     <div class="api-card-metrics">
-      <div class="api-stat-box">
-        <span class="api-stat-label">${scopeLabel} Spend (Est.)</span>
+      <div class="api-stat">
+        <span class="api-stat-label">${scopeLabel} spend (est.)</span>
         <span class="api-stat-val">${fmtUsd(ws.last30dCostUsd)}</span>
-        <span class="api-stat-sub">${fmtExact(ws.last30dTurns)} turns</span>
+        <span class="api-stat-sub tabular">${fmtExact(ws.last30dTurns)} turns</span>
       </div>
-      <div class="api-stat-box">
-        <span class="api-stat-label">${scopeLabel} Tokens</span>
+      <div class="api-stat">
+        <span class="api-stat-label">${scopeLabel} tokens</span>
         <span class="api-stat-val">${fmtCompact(ws.last30dTokens)}</span>
-        <span class="api-stat-sub" title="${escapeHtml(provs)}">${escapeHtml(provs.slice(0, 22))}</span>
+        <span class="api-stat-sub" title="${escapeHtml(provs)}">${escapeHtml(provs)}</span>
       </div>
     </div>
   `;
 }
 
-function renderWindowLine(label, win, ringType, muted = false) {
+function renderWindowLine(label, win, ringType, muted = false, grouped = false) {
   const left = allowanceLeft(win);
-  const used = left === null ? null : Math.round(100 - left);
+  // Complement of the rounded value, so the pair always totals 100%
   const leftRounded = left === null ? null : Math.round(left);
+  const used = left === null ? null : 100 - leftRounded;
   const tone = muted ? "tone-muted" : toneForLeft(left);
   const cd = formatResetCountdown(win?.resetsAt);
   const resetHtml = cd
     ? cd.due
       ? `<div class="win-reset ${muted ? "" : "win-reset-due"}">${muted ? "Last reset" : "Window elapsed · ready to refresh"} (<time datetime="${escapeHtml(win.resetsAt)}">${escapeHtml(cd.localTime)}</time>)</div>`
-      : `<div class="win-reset">Resets in <strong>${escapeHtml(cd.text)}</strong> · <time datetime="${escapeHtml(win.resetsAt)}">${escapeHtml(cd.localTime)}</time></div>`
+      : grouped
+        ? `<div class="win-reset" title="${escapeHtml(cd.localTime)}">Resets in <strong>${escapeHtml(cd.text)}</strong></div>`
+        : `<div class="win-reset">Resets in <strong>${escapeHtml(cd.text)}</strong> · <time datetime="${escapeHtml(win.resetsAt)}">${escapeHtml(cd.localTime)}</time></div>`
     : "";
-  const meterHtml = win?.meter ? `<div class="win-meter">${escapeHtml(win.meter)}</div>` : "";
+  // With several groups, each main ring shows the tightest one: name it beside the window label
+  const scope = grouped && win?.meter ? `<span class="win-scope">· ${escapeHtml(humanizeModelSlugs(win.meter))}</span>` : "";
+  const meterHtml = !grouped && win?.meter ? `<div class="win-meter">${escapeHtml(win.meter)}</div>` : "";
 
   return `
     <div class="win-row">
@@ -443,13 +570,26 @@ function renderWindowLine(label, win, ringType, muted = false) {
         <span class="win-label">
           <span class="ring-key ${ringType === "outer" ? "ring-key-outer" : "ring-key-inner"} ${tone}"></span>
           ${escapeHtml(label)}
+          ${scope}
         </span>
         <span class="win-pct">
-          ${used !== null ? `${used}% used · ${leftRounded}% left` : "Not reported"}
+          ${used !== null ? `${leftRounded}% left · ${used}% used` : "Not reported"}
         </span>
       </div>
       ${meterHtml}
       ${resetHtml}
+    </div>
+  `;
+}
+
+function renderExtraRow(ex, expired) {
+  const left = typeof ex.usedPercent === "number" ? Math.round(Math.min(100, Math.max(0, 100 - ex.usedPercent))) : null;
+  const tone = expired ? "tone-muted" : toneForLeft(left);
+  return `
+    <div class="mini-bar-row">
+      <span title="${escapeHtml(ex.label)}">${escapeHtml(humanizeModelSlugs(ex.label).slice(0, 18))}</span>
+      <div class="meter-track ${tone}"><div class="meter-fill" style="width:${left ?? 0}%"></div></div>
+      <span class="tabular">${left === null ? "Not reported" : `${left}% left`}</span>
     </div>
   `;
 }
@@ -460,8 +600,8 @@ function renderQuotas(payload) {
   const fetchedEl = document.getElementById("quota-fetched-at");
 
   sub.textContent = payload.liveProbesEnabled
-    ? "Live CLI Probes ON — progressive per-agent check (cached 5m in SQLite, zero credential access)."
-    : "Live CLI Probes OFF — reading local logs & rolling 5h/7d windows only (zero subprocesses).";
+    ? "Live CLI limits with local log fallback"
+    : "Local log estimates only · live checks are off";
   fetchedEl.textContent = payload.fetchedAt ? `Updated ${formatLocalStamp(payload.fetchedAt)}` : "";
 
   const providers = payload.providers || [];
@@ -473,17 +613,22 @@ function renderQuotas(payload) {
   const showNodeBadge = state.node === "all" && (payload.nodes?.length || 0) > 1;
 
   grid.innerHTML = providers.map((p) => {
-    const srcBadge = p.source === "live_cli"
-      ? `<span class="badge badge-live">Live CLI</span>`
+    const isApiCard = p.billingKind === "api";
+    const sourceText = p.source === "live_cli"
+      ? "Live CLI"
       : p.source === "cached_cli"
-        ? `<span class="badge badge-log">Cached CLI</span>`
-        : p.source === "api_usage"
-          ? `<span class="badge badge-log">API Usage</span>`
-          : p.source === "local_log"
-            ? `<span class="badge badge-log">Local Log</span>`
-            : `<span class="badge">Local Est</span>`;
+        ? "Cached CLI"
+        : isApiCard
+          ? ""
+          : p.source === "local_log" ? "Local log" : "Local est.";
+    const srcBadge = sourceText ? `<span class="meta-text">${sourceText}</span>` : "";
+    // API / BYOK cards carry exactly one billing label
+    const byokBadge = isApiCard ? `<span class="badge">API / BYOK</span>` : "";
     const checkingBadge = p.refreshing ? `<span class="badge badge-checking">Checking…</span>` : "";
-    const planBadge = p.plan && p.plan.toLowerCase() !== p.name.toLowerCase() ? `<span class="badge">${escapeHtml(p.plan)}</span>` : "";
+    const showPlan = p.plan
+      && p.plan.toLowerCase() !== p.name.toLowerCase()
+      && !(isApiCard && /^(api|omp cache)/i.test(p.plan));
+    const planBadge = showPlan ? `<span class="quota-plan">${escapeHtml(p.plan)}</span>` : "";
     const nodeBadge = showNodeBadge ? `<span class="badge">${escapeHtml(p.nodeRole.toUpperCase())}</span>` : "";
 
     const weeklyLeft = allowanceLeft(p.weekly);
@@ -491,7 +636,6 @@ function renderQuotas(payload) {
       ? { ...p.fiveHour, usedPercent: 100, remainingPercent: 0 }
       : p.fiveHour;
 
-    const isApiCard = p.billingKind === "api";
     const isExpired = Boolean(p.expiredSnapshot);
     const mainBodyHtml = isApiCard
       ? renderApiHarnessBody(p)
@@ -499,8 +643,8 @@ function renderQuotas(payload) {
         <div class="quota-body">
           ${renderDualRingSvg(p.weekly, fiveHourShown, isExpired)}
           <div class="quota-windows">
-            ${renderWindowLine("Weekly", p.weekly, "outer", isExpired)}
-            ${renderWindowLine("5-hour", fiveHourShown, "inner", isExpired)}
+            ${renderWindowLine("Weekly", p.weekly, "outer", isExpired, p.groups?.length > 0)}
+            ${renderWindowLine("5-hour", fiveHourShown, "inner", isExpired, p.groups?.length > 0)}
           </div>
         </div>
       `;
@@ -514,38 +658,37 @@ function renderQuotas(payload) {
             ].filter((x) => x.w && x.w.available);
             const gExtra = (g.extra || []).slice(0, 2);
             if (!bars.length && !gExtra.length) return "";
+            const cells = [
+              { lbl: "5h", w: g.fiveHour },
+              { lbl: "7d", w: g.weekly },
+            ].map(({ lbl, w }) => {
+              if (!w?.available) return `<span></span>`;
+              const left = allowanceLeft(w);
+              const leftRounded = left === null ? null : Math.round(left);
+              const tone = isExpired ? "tone-muted" : toneForLeft(left);
+              const cd = formatResetCountdown(w.resetsAt);
+              const reset = !cd ? "" : cd.due ? " · window elapsed" : ` · resets in ${cd.text}`;
+              const value = leftRounded === null ? "n/a" : `${leftRounded}%`;
+              return `
+                <div class="group-meter" title="${escapeHtml(`${lbl}: ${value} left${reset}`)}">
+                  <span>${lbl}</span>
+                  <div class="meter-track ${tone}" role="meter" aria-label="${escapeHtml(g.name)} ${lbl} remaining" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${leftRounded ?? 0}" aria-valuetext="${escapeHtml(`${value} left${reset}`)}">
+                    <div class="meter-fill" style="width:${leftRounded ?? 0}%"></div>
+                  </div>
+                  <span class="tabular">${value}</span>
+                </div>
+              `;
+            }).join("");
             return `
               <div class="quota-group-block">
-                <div class="quota-group-head">
-                  <span class="quota-group-name">${escapeHtml(g.name)}</span>
-                  ${g.account ? `<span class="quota-group-acc" title="${escapeHtml(g.account)}">${escapeHtml(g.account)}</span>` : ""}
+                <div class="quota-group-line">
+                  <div class="quota-group-id">
+                    <span class="quota-group-name">${escapeHtml(humanizeModelSlugs(g.name))}</span>
+                    ${g.account ? `<span class="quota-group-acc" title="${escapeHtml(g.account)}">${escapeHtml(g.account)}</span>` : ""}
+                  </div>
+                  ${cells}
                 </div>
-                ${bars.map(({ lbl, w }) => {
-                  const left = allowanceLeft(w);
-                  const used = Math.round(100 - left);
-                  const tone = isExpired ? "tone-muted" : toneForLeft(left);
-                  const cd = formatResetCountdown(w.resetsAt);
-                  return `
-                    <div class="mini-bar-row">
-                      <span>${lbl}</span>
-                      <div class="meter-track ${tone}" role="meter" aria-label="${escapeHtml(g.name)} ${lbl}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${used}">
-                        <div class="meter-fill" style="width:${used}%"></div>
-                      </div>
-                      <span class="tabular">${used}%${cd && !cd.due ? ` · ${escapeHtml(cd.text)}` : ""}</span>
-                    </div>
-                  `;
-                }).join("")}
-                ${gExtra.map((ex) => {
-                  const used = Math.round(ex.usedPercent ?? 0);
-                  const tone = isExpired ? "tone-muted" : toneForLeft(100 - used);
-                  return `
-                    <div class="mini-bar-row">
-                      <span>${escapeHtml(ex.label.slice(0, 12))}</span>
-                      <div class="meter-track ${tone}"><div class="meter-fill" style="width:${used}%"></div></div>
-                      <span class="tabular">${used}%</span>
-                    </div>
-                  `;
-                }).join("")}
+                ${gExtra.map((ex) => renderExtraRow(ex, isExpired)).join("")}
               </div>
             `;
           }).join("")}
@@ -554,17 +697,7 @@ function renderQuotas(payload) {
 
     const extraHtml = (!isApiCard && !(p.groups && p.groups.length > 0) && p.extra && p.extra.length > 0)
       ? `<div class="quota-groups">
-          ${p.extra.slice(0, 3).map((ex) => {
-            const used = Math.round(ex.usedPercent ?? 0);
-            const tone = toneForLeft(100 - used);
-            return `
-              <div class="mini-bar-row">
-                <span title="${escapeHtml(ex.label)}">${escapeHtml(ex.label.slice(0, 14))}</span>
-                <div class="meter-track ${tone}"><div class="meter-fill" style="width:${used}%"></div></div>
-                <span class="tabular">${used}%</span>
-              </div>
-            `;
-          }).join("")}
+          ${p.extra.slice(0, 3).map((ex) => renderExtraRow(ex, isExpired)).join("")}
         </div>`
       : "";
 
@@ -572,12 +705,14 @@ function renderQuotas(payload) {
     const topModels = Array.isArray(ws.topModels) ? ws.topModels.slice(0, 3) : [];
     const activeModelsHtml = topModels.length > 0
       ? `<div class="quota-models" aria-label="Active models">
-          ${topModels.map((m) => `<button type="button" class="quota-model-chip" data-filter-model="${escapeHtml(String(m.model).toLowerCase())}" title="Filter dashboard by ${escapeHtml(m.model)} (${fmtCompact(m.tokens)} tokens · ${fmtExact(m.turns)} turns)">${escapeHtml(m.model)}</button>`).join("")}
+          ${topModels.map((m) => `<button type="button" class="quota-model-chip" data-filter-model="${escapeHtml(String(m.model).toLowerCase())}" title="Filter dashboard by ${escapeHtml(m.model)} (${fmtCompact(m.tokens)} tokens · ${fmtExact(m.turns)} turns)">${modelHtml(m.model)}</button>`).join("")}
         </div>`
       : "";
-    const staleHtml = p.staleError ? `<div class="quota-stale-warn">${escapeHtml(p.staleError)}</div>` : "";
-    const noteHtml = p.note ? `<div class="quota-note">${escapeHtml(p.note)}</div>` : "";
-    const creditsHtml = p.codexCredits ? `<div class="badge badge-live">Extra credits available</div>` : "";
+    const staleHtml = p.staleError ? `<div class="quota-stale-warn"><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 2 14.5 13.5h-13ZM8 6.5v3.2M8 11.6v.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>${escapeHtml(p.staleError)}</span></div>` : "";
+    // The generic "API-based usage" note repeats the badge and the model chips
+    const showNote = p.note && !(isApiCard && p.note.startsWith("API-based usage"));
+    const noteHtml = showNote ? `<div class="quota-note">${escapeHtml(humanizeModelSlugs(p.note))}</div>` : "";
+    const creditsHtml = p.codexCredits ? `<div class="quota-note">Extra credits available</div>` : "";
 
     return `
       <article class="card quota-card">
@@ -590,6 +725,7 @@ function renderQuotas(payload) {
           <div class="quota-head-right">
             ${checkingBadge}
             ${srcBadge}
+            ${byokBadge}
           </div>
         </div>
 
@@ -602,9 +738,9 @@ function renderQuotas(payload) {
         ${noteHtml}
         ${activeModelsHtml}
 
-        <div class="quota-foot tabular">
-          <span>5h burn: <strong>${fmtCompact(ws.last5hTokens)}</strong> (${fmtUsd(ws.last5hCostUsd)})</span>
-          <span>7d: <strong>${fmtCompact(ws.last7dTokens)}</strong> (${fmtUsd(ws.last7dCostUsd)})</span>
+        <div class="quota-foot">
+          <span>5h burn <strong class="tabular">${fmtCompact(ws.last5hTokens)}</strong> · <span class="tabular">${fmtUsd(ws.last5hCostUsd)}</span></span>
+          <span>7d <strong class="tabular">${fmtCompact(ws.last7dTokens)}</strong> · <span class="tabular">${fmtUsd(ws.last7dCostUsd)}</span></span>
         </div>
       </article>
     `;
@@ -622,7 +758,7 @@ function renderKpis(totals, budget, byNode) {
 
   const tiles = [
     {
-      label: "Total Tokens",
+      label: "Total tokens",
       value: fmtCompact(totals.totalTokens),
       title: `${fmtExact(totals.totalTokens)} tokens`,
       notes: [
@@ -631,7 +767,7 @@ function renderKpis(totals, budget, byNode) {
       ],
     },
     {
-      label: "Input Tokens",
+      label: "Input tokens",
       value: fmtCompact(allIn),
       title: `${fmtExact(allIn)} total input (${fmtExact(totals.inputTokens)} fresh)`,
       notes: [
@@ -640,7 +776,7 @@ function renderKpis(totals, budget, byNode) {
       ],
     },
     {
-      label: "Output Tokens",
+      label: "Output tokens",
       value: fmtCompact(totals.outputTokens),
       title: `${fmtExact(totals.outputTokens)} output tokens`,
       notes: [
@@ -648,7 +784,7 @@ function renderKpis(totals, budget, byNode) {
       ],
     },
     {
-      label: "Estimated Spending",
+      label: "Estimated spending",
       value: fmtUsd(totals.totalCostUsd),
       title: `API billed: ${fmtUsd(totals.billedCostUsd)} · Plan equivalent: ${fmtUsd(totals.planEquivalentUsd)}`,
       notes: [
@@ -659,7 +795,7 @@ function renderKpis(totals, budget, byNode) {
   ];
 
   grid.innerHTML = tiles.map((t) => `
-    <div class="card kpi-tile">
+    <div class="kpi-tile">
       <span class="kpi-label">${escapeHtml(t.label)}</span>
       <span class="kpi-value" title="${escapeHtml(t.title)}">${escapeHtml(t.value)}</span>
       <div class="kpi-notes">
@@ -671,8 +807,8 @@ function renderKpis(totals, budget, byNode) {
   // Budget bar
   const bWrap = document.getElementById("budget-bar-container");
   const items = [];
-  if (budget?.monthly?.limitUsd) items.push({ title: "Monthly Spend Budget (MTD)", ...budget.monthly });
-  if (budget?.daily?.limitUsd) items.push({ title: "Daily Spend Budget (Today)", ...budget.daily });
+  if (budget?.monthly?.limitUsd) items.push({ title: "Monthly spend budget (month to date)", ...budget.monthly });
+  if (budget?.daily?.limitUsd) items.push({ title: "Daily spend budget (today)", ...budget.daily });
 
   if (!items.length) {
     bWrap.hidden = true;
@@ -683,14 +819,18 @@ function renderKpis(totals, budget, byNode) {
       <div class="card budget-card">
         ${items.map((b) => {
           const cls = b.state === "reached" ? "budget-reached" : b.state === "near" ? "budget-near" : "budget-under";
+          const pct = Number(b.percent);
+          const barPct = Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
+          const rawPct = Number(b.rawPercent ?? b.percent);
+          const shownPct = Number.isFinite(rawPct) ? rawPct : 0;
           return `
             <div class="budget-item">
               <div class="budget-top">
                 <span><strong>${escapeHtml(b.title)}</strong></span>
-                <span class="tabular">${fmtUsd(b.spentUsd)} of ${fmtUsd(b.limitUsd)} (${b.rawPercent ?? b.percent}%)</span>
+                <span class="tabular">${fmtUsd(b.spentUsd)} of ${fmtUsd(b.limitUsd)} (${shownPct}%)</span>
               </div>
-              <div class="budget-bar" role="meter" aria-label="${escapeHtml(b.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(b.percent)}">
-                <div class="budget-fill ${cls}" style="width:${b.percent}%"></div>
+              <div class="budget-bar" role="meter" aria-label="${escapeHtml(b.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(barPct)}">
+                <div class="budget-fill ${cls}" style="width:${barPct}%"></div>
               </div>
             </div>
           `;
@@ -706,7 +846,7 @@ function renderKpis(totals, budget, byNode) {
     splitEl.hidden = false;
     splitEl.innerHTML = `
       <div class="card node-split-card">
-        <span class="meta-text"><strong>Device Split:</strong></span>
+        <span class="meta-text">Device split</span>
         ${byNode.map((n, i) => {
           const pct = grand > 0 ? ((n.totalTokens / grand) * 100).toFixed(1) : "0.0";
           return `
@@ -738,12 +878,15 @@ function setModelFilter(modelKey) {
 }
 
 function renderModelInsights(byModel, byProvider, availableModels) {
+  // Colours come from the unfiltered model list so click-filtering never repaints
+  modelColorMap = familyColors(availableModels, (m) => m.key, (m) => modelFamily(m.key));
+
   // 1. Sync Model Filter dropdown & active clear chip
   const sel = document.getElementById("select-model");
   if (sel) {
     const opts = [
-      `<option value="all">All Models (${availableModels.length})</option>`,
-      ...availableModels.map((m) => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.name)}</option>`),
+      `<option value="all">All models (${availableModels.length})</option>`,
+      ...availableModels.map((m) => `<option value="${escapeHtml(m.key)}" title="${escapeHtml(m.name)}">${escapeHtml(modelText(m.name))}</option>`),
     ];
     sel.innerHTML = opts.join("");
     if (state.model !== "all" && !availableModels.some((m) => m.key === state.model)) {
@@ -756,7 +899,9 @@ function renderModelInsights(byModel, byProvider, availableModels) {
   const clearLbl = document.getElementById("active-model-filter-label");
   if (state.model !== "all") {
     const matched = availableModels.find((m) => m.key === state.model);
-    clearLbl.textContent = `Model: ${matched ? matched.name : state.model}`;
+    const rawName = matched ? matched.name : state.model;
+    clearLbl.textContent = `Model: ${modelText(rawName)}`;
+    clearBtn.title = `Clear filter: ${rawName}`;
     clearBtn.hidden = false;
   } else {
     clearBtn.hidden = true;
@@ -784,17 +929,19 @@ function renderModelInsights(byModel, byProvider, availableModels) {
   }
 
   // 2. Build Donut Slices (Top 6 + Other)
-  const topSix = ranked.slice(0, MODEL_COLORS.length);
-  const restModels = ranked.slice(MODEL_COLORS.length);
+  const topSix = ranked.slice(0, DONUT_SLICES);
+  const restModels = ranked.slice(DONUT_SLICES);
   const otherVal = restModels.reduce((acc, m) => acc + valOf(m), 0);
 
   const slices = topSix
-    .map((m, idx) => ({
+    .map((m) => ({
       key: m.key,
-      label: m.name,
+      label: modelText(m.name),
+      html: modelHtml(m.name),
+      raw: m.name,
       val: valOf(m),
       pct: totalVal > 0 ? (valOf(m) / totalVal) * 100 : 0,
-      color: MODEL_COLORS[idx],
+      color: modelColor(m.key),
       isOther: false,
     }))
     .filter((s) => s.val > 0);
@@ -803,6 +950,8 @@ function renderModelInsights(byModel, byProvider, availableModels) {
     slices.push({
       key: "__other__",
       label: `Other (${restModels.length})`,
+      html: `<span class="model-name">Other (${restModels.length})</span>`,
+      raw: restModels.map((m) => m.name).join(", "),
       val: otherVal,
       pct: (otherVal / totalVal) * 100,
       color: OTHER_COLOR,
@@ -813,7 +962,8 @@ function renderModelInsights(byModel, byProvider, availableModels) {
   let offsetAcc = 0;
   const radius = 68;
   const circlesSvg = slices.map((s, idx) => {
-    const dash = Math.max(0.4, s.pct);
+    // Small gap keeps neighbouring shades of one family distinct
+    const dash = Math.max(0.4, slices.length > 1 ? s.pct - 0.5 : s.pct);
     const segOffset = -offsetAcc;
     offsetAcc += s.pct;
     const isSelected = state.model !== "all" && state.model === s.key;
@@ -831,7 +981,7 @@ function renderModelInsights(byModel, byProvider, availableModels) {
         stroke-dasharray="${dash.toFixed(2)} 100"
         stroke-dashoffset="${segOffset.toFixed(2)}"
         transform="rotate(-90 92 92)"
-      ><title>${escapeHtml(s.label)}: ${fmtMetric(s.val)} (${s.pct.toFixed(1)}%)</title></circle>
+      ><title>${escapeHtml(s.raw)}: ${fmtMetric(s.val)} (${s.pct.toFixed(1)}%)</title></circle>
     `;
   }).join("");
 
@@ -850,7 +1000,7 @@ function renderModelInsights(byModel, byProvider, availableModels) {
       </svg>
       <div class="donut-center">
         <span class="donut-center-val" id="donut-center-val">${escapeHtml(defaultCenterVal)}</span>
-        <span class="donut-center-lbl" id="donut-center-lbl" title="${escapeHtml(defaultCenterLbl)}">${escapeHtml(defaultCenterLbl)}</span>
+        <span class="donut-center-lbl" id="donut-center-lbl">${escapeHtml(defaultCenterLbl)}</span>
         <span class="donut-center-sub" id="donut-center-sub">${escapeHtml(defaultCenterSub)}</span>
       </div>
     </div>
@@ -865,7 +1015,7 @@ function renderModelInsights(byModel, byProvider, availableModels) {
           ${s.isOther ? "disabled" : ""}
         >
           <span class="swatch" style="background:${s.color}"></span>
-          <span class="donut-legend-name" title="${escapeHtml(s.label)}">${escapeHtml(s.label)}</span>
+          <span class="donut-legend-name" title="${escapeHtml(s.raw)}">${s.html}</span>
           <span class="donut-legend-val">${escapeHtml(fmtMetric(s.val))}</span>
           <span class="donut-legend-pct">${s.pct.toFixed(1)}%</span>
         </button>
@@ -899,29 +1049,35 @@ function renderModelInsights(byModel, byProvider, availableModels) {
   const provVal = (p) => (isCost ? Number(p.costUsd || 0) : Number(p.totalTokens || 0));
   const provSorted = [...byProvider].sort((a, b) => provVal(b) - provVal(a));
   const provTotal = provSorted.reduce((acc, p) => acc + provVal(p), 0);
+  // Shade order follows provider name so it holds still when the metric changes
+  const provColors = familyColors(
+    [...provSorted].sort((a, b) => String(a.provider).localeCompare(String(b.provider))),
+    (p) => p.provider,
+    (p) => providerFamily(p.provider),
+  );
   if (provSorted.length > 0 && provTotal > 0) {
     providerStage.innerHTML = `
       <div class="provider-mix-head">
-        <span><strong>Provider Mix</strong> (${isCost ? "by spend" : "by tokens"})</span>
+        <span><strong>Provider mix</strong> ${isCost ? "by spend" : "by tokens"}</span>
         <span>${provSorted.length} provider${provSorted.length === 1 ? "" : "s"}</span>
       </div>
       <div class="provider-bar" role="img" aria-label="Provider usage distribution">
-        ${provSorted.map((p, idx) => {
+        ${provSorted.map((p) => {
           const pct = (provVal(p) / provTotal) * 100;
           if (pct <= 0) return "";
-          const col = MODEL_COLORS[idx % MODEL_COLORS.length];
+          const col = provColors.get(p.provider);
           return `<div class="provider-bar-seg" style="width:${pct.toFixed(2)}%;background:${col}" title="${escapeHtml(fmtProvider(p.provider))}: ${fmtMetric(provVal(p))} (${pct.toFixed(1)}%)"></div>`;
         }).join("")}
       </div>
       <div class="provider-legend">
-        ${provSorted.slice(0, 5).map((p, idx) => {
+        ${provSorted.slice(0, 5).map((p) => {
           const pct = (provVal(p) / provTotal) * 100;
-          const col = MODEL_COLORS[idx % MODEL_COLORS.length];
+          const col = provColors.get(p.provider);
           return `
-            <span class="provider-legend-item tabular">
+            <span class="provider-legend-item">
               <span class="swatch" style="background:${col}"></span>
               <strong>${escapeHtml(fmtProvider(p.provider))}</strong>
-              <span>${pct.toFixed(1)}% (${p.modelsCount}m)</span>
+              <span>${pct.toFixed(1)}% · ${fmtExact(p.modelsCount)} model${Number(p.modelsCount) === 1 ? "" : "s"}</span>
             </span>
           `;
         }).join("")}
@@ -936,7 +1092,7 @@ function renderModelInsights(byModel, byProvider, availableModels) {
   const shownModels = ranked.slice(0, visibleCount);
   const maxMetric = Math.max(...shownModels.map(valOf), 1e-6);
 
-  barsList.innerHTML = shownModels.map((m, idx) => {
+  barsList.innerHTML = shownModels.map((m) => {
     const primaryVal = valOf(m);
     const sharePct = totalVal > 0 ? (primaryVal / totalVal) * 100 : 0;
     const barScalePct = Math.max(4, (primaryVal / maxMetric) * 100);
@@ -945,7 +1101,7 @@ function renderModelInsights(byModel, byProvider, availableModels) {
     const cacheReadPct = (m.cacheReadTokens / totTok) * 100;
     const cacheWritePct = (m.cacheWriteTokens / totTok) * 100;
     const outPct = (m.outputTokens / totTok) * 100;
-    const swatch = idx < MODEL_COLORS.length ? MODEL_COLORS[idx] : OTHER_COLOR;
+    const swatch = modelColor(m.key);
     const compTitle = `Fresh: ${fmtExact(m.inputTokens)} · Cache read: ${fmtExact(m.cacheReadTokens)} · Cache write: ${fmtExact(m.cacheWriteTokens)} · Output: ${fmtExact(m.outputTokens)}`;
     const primaryLabel = isCost ? fmtUsd(m.costUsd) : fmtCompact(m.totalTokens);
     const secondaryLabel = isCost ? fmtCompact(m.totalTokens) : fmtUsd(m.costUsd);
@@ -959,10 +1115,10 @@ function renderModelInsights(byModel, byProvider, availableModels) {
         title="Click to filter dashboard by ${escapeHtml(m.name)}"
       >
         <div class="model-bar-top">
-          <div class="model-bar-id">
+          <div class="model-bar-label">
             <span class="swatch" style="background:${swatch}"></span>
-            <span class="model-bar-name">${escapeHtml(m.name)}</span>
-            ${m.subtitle ? `<span class="badge">${escapeHtml(fmtProvider(m.subtitle))}</span>` : ""}
+            ${modelHtml(m.name)}
+            ${m.subtitle ? `<span class="model-bar-provider">${escapeHtml(fmtProvider(m.subtitle))}</span>` : ""}
           </div>
           <div class="model-bar-nums">
             <strong>${escapeHtml(primaryLabel)}</strong>
@@ -972,15 +1128,15 @@ function renderModelInsights(byModel, byProvider, availableModels) {
         </div>
         <div class="model-comp-track" title="${escapeHtml(compTitle)}">
           <div class="model-comp-fill" style="width:${barScalePct.toFixed(1)}%">
-            ${freshPct > 0 ? `<div class="model-comp-seg" style="width:${freshPct.toFixed(2)}%;background:var(--chart-1)"></div>` : ""}
-            ${cacheReadPct > 0 ? `<div class="model-comp-seg" style="width:${cacheReadPct.toFixed(2)}%;background:var(--chart-2)"></div>` : ""}
-            ${cacheWritePct > 0 ? `<div class="model-comp-seg" style="width:${cacheWritePct.toFixed(2)}%;background:var(--chart-3)"></div>` : ""}
-            ${outPct > 0 ? `<div class="model-comp-seg" style="width:${outPct.toFixed(2)}%;background:var(--chart-4)"></div>` : ""}
+            ${cacheReadPct > 0 ? `<div class="model-comp-seg comp-cache-read" style="width:${cacheReadPct.toFixed(2)}%"></div>` : ""}
+            ${cacheWritePct > 0 ? `<div class="model-comp-seg comp-cache-write" style="width:${cacheWritePct.toFixed(2)}%"></div>` : ""}
+            ${freshPct > 0 ? `<div class="model-comp-seg comp-fresh" style="width:${freshPct.toFixed(2)}%"></div>` : ""}
+            ${outPct > 0 ? `<div class="model-comp-seg comp-output" style="width:${outPct.toFixed(2)}%"></div>` : ""}
           </div>
         </div>
         <div class="model-bar-meta">
           <span>${fmtExact(m.turns)} turns · ${fmtCompact(m.avgTokensPerTurn || 0)}/turn</span>
-          <span>${m.cacheHitPercent}% cache hit · ${fmtCompact(m.outputTokens)} out</span>
+          <span>${Number(m.cacheHitPercent) || 0}% cache hit · ${fmtCompact(m.outputTokens)} out</span>
         </div>
       </button>
     `;
@@ -1006,6 +1162,28 @@ function renderModelInsights(byModel, byProvider, availableModels) {
 // ---------------------------------------------------------------------------
 // Rendering: Interactive Stacked SVG Bar Chart (Zero external chart library)
 // ---------------------------------------------------------------------------
+/** Tell apart series whose raw IDs format to the same display name. */
+function seriesQualifiers(series) {
+  const count = (list) => list.reduce((acc, v) => acc.set(v, (acc.get(v) || 0) + 1), new Map());
+  const names = series.map((s) => modelText(s.label));
+  const prefixes = series.map((s) => String(s.label).split("/").slice(0, -1).join("/"));
+  const nameCount = count(names);
+  const pairCount = count(names.map((n, i) => `${n}|${prefixes[i]}`));
+  const qualifiers = new Map(series.flatMap((s, i) => {
+    if (nameCount.get(names[i]) < 2) return [];
+    const unique = prefixes[i] && pairCount.get(`${names[i]}|${prefixes[i]}`) === 1;
+    return [[s.key, unique ? prefixes[i] : s.key]];
+  }));
+  // A prefix can equal another member's raw key: then the whole group shows raw keys
+  for (const name of new Set(names)) {
+    const group = series.filter((s, i) => names[i] === name && qualifiers.has(s.key));
+    if (new Set(group.map((s) => qualifiers.get(s.key))).size < group.length) {
+      group.forEach((s) => qualifiers.set(s.key, s.key));
+    }
+  }
+  return qualifiers;
+}
+
 function renderChart(periods) {
   const stage = document.getElementById("chart-stage");
   const legend = document.getElementById("chart-legend");
@@ -1016,10 +1194,18 @@ function renderChart(periods) {
   const buckets = periods?.buckets || [];
   const interval = periods?.interval || "day";
   const isCost = state.metric === "cost";
+  const groupBy = state.dashboard?.filters?.groupBy || state.groupBy;
+  const colors = series.map((s, idx) => seriesColor(s.key, idx, groupBy));
+  const qualifiers = groupBy === "model" ? seriesQualifiers(series) : new Map();
+  const labelHtml = (s) => {
+    if (groupBy !== "model") return escapeHtml(s.label);
+    const q = qualifiers.get(s.key);
+    return `${modelHtml(s.label)}${q ? `<span class="meta-text">${escapeHtml(q)}</span>` : ""}`;
+  };
 
   const hasOther = buckets.some((b) => (isCost ? b.otherCostUsd : b.otherTokens) > 0);
   legend.innerHTML = [
-    ...series.map((s, idx) => `<span class="legend-item"><span class="swatch" style="background:${SERIES_COLORS[idx]}"></span>${escapeHtml(s.label)}</span>`),
+    ...series.map((s, idx) => `<span class="legend-item" title="${escapeHtml(s.label)}"><span class="swatch" style="background:${colors[idx]}"></span>${labelHtml(s)}</span>`),
     ...(hasOther ? [`<span class="legend-item"><span class="swatch" style="background:${OTHER_COLOR}"></span>Other</span>`] : []),
   ].join("");
 
@@ -1028,10 +1214,12 @@ function renderChart(periods) {
     return;
   }
 
-  const width = 960;
-  const height = 225;
-  const padL = 54;
-  const padR = 14;
+  // Draw at the real pixel width so axis text is never stretched
+  chartWidth = Math.round(stage.clientWidth) || 960;
+  const width = Math.max(260, chartWidth);
+  const height = 236;
+  const padL = isCost ? 68 : 48;
+  const padR = 18;
   const padT = 12;
   const padB = 28;
   const plotW = width - padL - padR;
@@ -1041,8 +1229,9 @@ function renderChart(periods) {
   const yTicks = [0, 0.25, 0.5, 0.75, 1];
 
   const barStep = plotW / buckets.length;
-  const barW = Math.max(4, Math.min(34, barStep * 0.68));
-  const labelStride = Math.max(1, Math.ceil(buckets.length / 9));
+  const barW = Math.max(2, Math.min(28, barStep * 0.64));
+  const labelStride = Math.max(1, Math.ceil(buckets.length / Math.max(2, Math.floor(plotW / 76))));
+  const lastIdx = buckets.length - 1;
 
   const gridLines = yTicks.map((frac) => {
     const y = padT + plotH * (1 - frac);
@@ -1063,7 +1252,7 @@ function renderChart(periods) {
     const segs = [
       ...series.map((s, si) => ({
         val: isCost ? (b.costUsd?.[s.key] || 0) : (b.tokens?.[s.key] || 0),
-        color: SERIES_COLORS[si],
+        color: colors[si],
       })),
       ...(hasOther ? [{ val: isCost ? b.otherCostUsd : b.otherTokens, color: OTHER_COLOR }] : []),
     ];
@@ -1072,10 +1261,11 @@ function renderChart(periods) {
       if (seg.val <= 0) continue;
       const h = Math.max(1, (seg.val / maxVal) * plotH);
       yCursor -= h;
-      rects.push(`<rect x="${x.toFixed(1)}" y="${yCursor.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${seg.color}" rx="1.5"/>`);
+      rects.push(`<rect x="${x.toFixed(1)}" y="${yCursor.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${seg.color}"/>`);
     }
 
-    const showLabel = i % labelStride === 0 || i === buckets.length - 1;
+    // Always label the latest bucket, and drop any neighbour that would collide
+    const showLabel = i === lastIdx || (i % labelStride === 0 && lastIdx - i >= labelStride * 0.75);
     const xLabel = showLabel
       ? `<text x="${cx.toFixed(1)}" y="${height - 6}" text-anchor="middle" class="chart-axis-text">${escapeHtml(formatBucketLabel(b.start, interval))}</text>`
       : "";
@@ -1089,7 +1279,7 @@ function renderChart(periods) {
     `;
   }).join("");
 
-  stage.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="Token and spend history bar chart">${gridLines}${barsSvg}</svg>`;
+  stage.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Token and spend history bar chart">${gridLines}${barsSvg}</svg>`;
 
   // Hover tooltip
   const cardRect = () => stage.closest(".chart-card").getBoundingClientRect();
@@ -1099,18 +1289,18 @@ function renderChart(periods) {
       if (!b) return;
       const rows = [
         ...series.map((s, si) => ({
-          label: s.label,
-          color: SERIES_COLORS[si],
+          html: labelHtml(s),
+          color: colors[si],
           val: isCost ? (b.costUsd?.[s.key] || 0) : (b.tokens?.[s.key] || 0),
         })),
-        ...(hasOther ? [{ label: "Other", color: OTHER_COLOR, val: isCost ? b.otherCostUsd : b.otherTokens }] : []),
+        ...(hasOther ? [{ html: "Other", color: OTHER_COLOR, val: isCost ? b.otherCostUsd : b.otherTokens }] : []),
       ].filter((r) => r.val > 0);
 
       tooltip.innerHTML = `
-        <div class="tooltip-title">${escapeHtml(formatBucketLabel(b.start, interval))} (${b.turns} turns)</div>
+        <div class="tooltip-title">${escapeHtml(formatBucketLabel(b.start, interval))} (${fmtExact(b.turns)} turns)</div>
         ${rows.map((r) => `
           <div class="tooltip-row">
-            <span class="legend-item"><span class="swatch" style="background:${r.color}"></span>${escapeHtml(r.label)}</span>
+            <span class="legend-item"><span class="swatch" style="background:${r.color}"></span>${r.html}</span>
             <span class="tabular">${isCost ? fmtUsd(r.val) : fmtCompact(r.val)}</span>
           </div>
         `).join("")}
@@ -1127,6 +1317,12 @@ function renderChart(periods) {
   });
 }
 
+let chartWidth = 0;
+new ResizeObserver(([entry]) => {
+  const next = Math.round(entry.contentRect.width);
+  if (next && state.dashboard && Math.abs(next - chartWidth) > 4) renderChart(state.dashboard.periods);
+}).observe(document.getElementById("chart-stage"));
+
 function positionTooltip(ev, tooltip, box) {
   const relX = ev.clientX - box.left;
   const relY = ev.clientY - box.top;
@@ -1141,13 +1337,16 @@ function positionTooltip(ev, tooltip, box) {
 // ---------------------------------------------------------------------------
 const GROUP_TITLES = {
   project: "Projects",
-  agent: "AI Agents",
+  agent: "AI agents",
   model: "Models",
   node: "Nodes (PC / VPS)",
 };
 
 function renderTable(groups, totals) {
-  document.getElementById("table-title").textContent = GROUP_TITLES[state.groupBy] || "Breakdown";
+  // Label rows by the grouping the data was fetched with
+  const groupBy = state.dashboard?.filters?.groupBy || state.groupBy;
+  const displayName = (g) => (groupBy === "model" ? modelText(g.name) : g.name);
+  document.getElementById("table-title").textContent = GROUP_TITLES[groupBy] || "Breakdown";
   document.getElementById("table-meta").textContent = `${groups.length} row${groups.length === 1 ? "" : "s"}`;
 
   const tbody = document.getElementById("breakdown-tbody");
@@ -1157,11 +1356,11 @@ function renderTable(groups, totals) {
   }
 
   // Preserve top-5 chart swatch index by server rank (default spend order)
-  const swatchMap = new Map(groups.slice(0, 5).map((g, idx) => [g.key, SERIES_COLORS[idx]]));
+  const swatchMap = new Map(groups.slice(0, 5).map((g, idx) => [g.key, seriesColor(g.key, idx, groupBy)]));
 
   const sorted = [...groups].sort((a, b) => {
     const dir = state.sortDir === "asc" ? 1 : -1;
-    if (state.sortBy === "name") return a.name.localeCompare(b.name) * dir;
+    if (state.sortBy === "name") return displayName(a).localeCompare(displayName(b), undefined, { numeric: true }) * dir;
     return ((a[state.sortBy] ?? 0) - (b[state.sortBy] ?? 0)) * dir;
   });
 
@@ -1169,37 +1368,37 @@ function renderTable(groups, totals) {
   tbody.innerHTML = sorted.map((g) => {
     const sw = swatchMap.get(g.key);
     const sharePct = wholeTokens > 0 ? `${((g.totalTokens / wholeTokens) * 100).toFixed(1)}%` : "0%";
-    const pillLabel = (a) => (a === "agy" ? "antigravity" : a);
-    const pills = [
-      ...(g.agents || []).map((a) => `<span class="badge">${escapeHtml(pillLabel(a))}</span>`),
-      ...(g.nodes || []).map((n) => `<span class="badge badge-log">${escapeHtml(n.toUpperCase())}</span>`),
-    ].join("");
+    const sources = [
+      (g.agents || []).map((a) => AGENT_NAMES[a] || a).join(", "),
+      (g.nodes || []).map((n) => n.toUpperCase()).join(", "),
+    ].filter(Boolean).join(" · ");
     const allIn = g.inputTokens + g.cacheReadTokens + g.cacheWriteTokens;
 
-    const rowSub = state.groupBy === "model"
-      ? [g.subtitle, g.avgTokensPerTurn ? `${fmtCompact(g.avgTokensPerTurn)}/turn` : ""].filter(Boolean).join(" · ")
-      : Array.isArray(g.topModels) && g.topModels.length > 0
-        ? g.topModels.join(" · ")
-        : "";
+    const topModels = Array.isArray(g.topModels) ? g.topModels : [];
+    const rowSub = groupBy === "model"
+      ? [g.subtitle ? fmtProvider(g.subtitle) : "", g.avgTokensPerTurn ? `${fmtCompact(g.avgTokensPerTurn)}/turn` : ""].filter(Boolean).join(" · ")
+      : topModels.map(modelText).join(", ");
+    const rowSubTip = groupBy === "model" ? rowSub : topModels.join(", ");
+    const rowTip = groupBy === "model" ? g.name : g.subtitle || g.name;
 
     return `
       <tr>
-        <th scope="row" title="${escapeHtml(g.subtitle || g.name)}">
+        <th scope="row" title="${escapeHtml(rowTip)}">
           <div class="row-name-wrap">
             ${sw ? `<span class="swatch" style="background:${sw}"></span>` : ""}
-            <div style="min-width:0">
-              <span class="row-name-text">${escapeHtml(g.name)}</span>
-              ${rowSub ? `<span class="row-sub" title="${escapeHtml(rowSub)}">${escapeHtml(rowSub)}</span>` : ""}
+            <div class="row-name-body">
+              <span class="row-name-text">${groupBy === "model" ? modelHtml(g.name) : escapeHtml(g.name)}</span>
+              ${rowSub ? `<span class="row-sub" title="${escapeHtml(rowSubTip)}">${escapeHtml(rowSub)}</span>` : ""}
             </div>
           </div>
         </th>
-        <td data-label="Agents / Nodes"><div class="pill-list">${pills}</div></td>
+        <td class="row-sources" data-label="Agents / Nodes">${escapeHtml(sources)}</td>
         <td class="num" data-label="Turns">${fmtExact(g.turns)}</td>
         <td class="num" data-label="Input" title="${fmtExact(allIn)} total (${fmtExact(g.inputTokens)} fresh)">${fmtCompact(allIn)}</td>
-        <td class="num" data-label="Cache Hit">${g.cacheHitPercent}%</td>
+        <td class="num" data-label="Cache hit">${Number(g.cacheHitPercent) || 0}%</td>
         <td class="num" data-label="Output" title="${fmtExact(g.outputTokens)}">${fmtCompact(g.outputTokens)}</td>
-        <td class="num" data-label="Total Tokens" title="${fmtExact(g.totalTokens)}"><strong>${fmtCompact(g.totalTokens)}</strong></td>
-        <td class="num" data-label="Est. Spend" title="Plan-equiv ${fmtUsd(g.planEquivalentUsd)} · API ${fmtUsd(g.billedCostUsd)}"><strong>${fmtUsd(g.costUsd)}</strong></td>
+        <td class="num" data-label="Total tokens" title="${fmtExact(g.totalTokens)}"><strong>${fmtCompact(g.totalTokens)}</strong></td>
+        <td class="num" data-label="Est. spend" title="Plan-equiv ${fmtUsd(g.planEquivalentUsd)} · API ${fmtUsd(g.billedCostUsd)}"><strong>${fmtUsd(g.costUsd)}</strong></td>
         <td class="num" data-label="Share">${sharePct}</td>
       </tr>
     `;
@@ -1232,7 +1431,7 @@ function renderDraftNodes() {
   list.innerHTML = state.draftNodes.map((n, idx) => `
     <div class="remote-node-row">
       <div class="remote-node-info">
-        <span><strong>${escapeHtml(n.name)}</strong> <span class="badge">${escapeHtml(n.role.toUpperCase())}</span> ${n.hasToken || n.token ? `<span class="badge badge-live">Token set</span>` : ""}</span>
+        <span><strong>${escapeHtml(n.name)}</strong> <span class="badge">${escapeHtml(n.role.toUpperCase())}</span> ${n.hasToken || n.token ? `<span class="badge">Token set</span>` : ""}</span>
         <span class="remote-node-url">${escapeHtml(n.url)}</span>
       </div>
       <button type="button" class="btn btn-sm btn-danger-ghost" data-remove-node="${idx}">Remove</button>
@@ -1388,8 +1587,8 @@ document.querySelector("#breakdown-table thead").addEventListener("click", (e) =
     state.sortBy = col;
     state.sortDir = col === "name" ? "asc" : "desc";
   }
-  document.querySelectorAll("#breakdown-table .sort-btn").forEach((b) => b.removeAttribute("aria-sort"));
-  btn.setAttribute("aria-sort", state.sortDir === "desc" ? "descending" : "ascending");
+  document.querySelectorAll("#breakdown-table th[aria-sort]").forEach((th) => th.removeAttribute("aria-sort"));
+  btn.closest("th").setAttribute("aria-sort", state.sortDir === "desc" ? "descending" : "ascending");
   if (state.dashboard) renderTable(state.dashboard.groups, state.dashboard.totals);
 });
 
@@ -1443,7 +1642,7 @@ document.getElementById("btn-add-node").addEventListener("click", () => {
   document.getElementById("new-node-name").value = "";
   document.getElementById("new-node-url").value = "";
   document.getElementById("new-node-token").value = "";
-  out.textContent = `Added "${name}" — click Save Changes to apply.`;
+  out.textContent = `Added "${name}" — click Save changes to apply.`;
   renderDraftNodes();
 });
 
