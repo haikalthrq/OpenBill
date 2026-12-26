@@ -56,6 +56,9 @@ class OpenBillConfig:
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     custom_pricing: dict[str, dict[str, float]] = field(default_factory=dict)
     cli_paths: dict[str, str] = field(default_factory=dict)
+    wsl_enabled: bool = field(default_factory=lambda: platform.system().lower() == "windows")
+    wsl_distros: list[str] = field(default_factory=list)
+    wsl_account_labels: dict[str, str] = field(default_factory=dict)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize settings safe for UI display (never returns tokens)."""
@@ -184,6 +187,23 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
     push_token = str(raw.get("push_token") or os.environ.get("OPENBILL_PUSH_TOKEN") or "")
     push_interval_sec = int(raw.get("push_interval_sec") or os.environ.get("OPENBILL_PUSH_INTERVAL") or 60)
 
+    wsl_env = os.environ.get("OPENBILL_WSL_ENABLED")
+    wsl_default = bool(raw.get("wsl_enabled", platform.system().lower() == "windows"))
+    if wsl_env is not None:
+        wsl_default = wsl_env.strip().lower() not in ("0", "false", "off", "no")
+    wsl_distros_raw = raw.get("wsl_distros")
+    if isinstance(wsl_distros_raw, list):
+        wsl_distros = [str(d).strip() for d in wsl_distros_raw if isinstance(d, str) and d.strip()]
+    else:
+        env_distros = os.environ.get("OPENBILL_WSL_DISTROS", "").strip()
+        wsl_distros = [d.strip() for d in env_distros.split(",") if d.strip()] if env_distros else []
+    wsl_labels_raw = raw.get("wsl_account_labels")
+    wsl_account_labels = (
+        {str(k): str(v) for k, v in wsl_labels_raw.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(wsl_labels_raw, dict)
+        else {}
+    )
+
     return OpenBillConfig(
         node_id=node_id,
         node_name=node_name,
@@ -207,6 +227,9 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
         budget=budget,
         custom_pricing=raw.get("custom_pricing", {}) if isinstance(raw.get("custom_pricing"), dict) else {},
         cli_paths=raw.get("cli_paths", {}) if isinstance(raw.get("cli_paths"), dict) else {},
+        wsl_enabled=wsl_default,
+        wsl_distros=wsl_distros,
+        wsl_account_labels=wsl_account_labels,
     )
 
 

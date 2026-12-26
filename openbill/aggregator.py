@@ -24,6 +24,7 @@ from openbill.config import OpenBillConfig, RemoteNodeConfig
 from openbill.parsers import sync_all_agents
 from openbill.quotas import AGENT_LABELS, QuotaManager
 from openbill.storage import UsageStore
+from openbill.wsl import sync_wsl_nodes
 
 
 DAY_MS = 86_400_000
@@ -183,12 +184,28 @@ class HubAggregator:
                     threading.Thread(target=self._bg_sync, daemon=True).start()
             return self._last_sync_stats
         self._last_sync_stats = sync_all_agents(self.store, self.cfg)
+        if self.cfg.wsl_enabled:
+            self._last_sync_stats["wsl"] = sync_wsl_nodes(
+                self.store,
+                self.cfg,
+                live_quotas=self.cfg.live_probes_enabled,
+                wake_wsl=False,
+                force_quota=force,
+            )
         self._last_local_sync_ms = int(time.time() * 1000)
         return self._last_sync_stats
 
     def _bg_sync(self) -> None:
         try:
             self._last_sync_stats = sync_all_agents(self.store, self.cfg)
+            if self.cfg.wsl_enabled:
+                self._last_sync_stats["wsl"] = sync_wsl_nodes(
+                    self.store,
+                    self.cfg,
+                    live_quotas=self.cfg.live_probes_enabled,
+                    wake_wsl=False,
+                    force_quota=False,
+                )
             self._last_local_sync_ms = int(time.time() * 1000)
         finally:
             with self._sync_flag_lock:
@@ -396,6 +413,11 @@ class HubAggregator:
                 if include_events
                 else []
             )
+            offline_msg = (
+                "WSL stopped (showing cached history)"
+                if str(pn["node_role"]).lower() == "wsl"
+                else "PC idle / offline (showing cached history)"
+            )
             nodes.append(
                 {
                     "id": nid,
@@ -407,7 +429,7 @@ class HubAggregator:
                     "latencyMs": None,
                     "lastSyncAt": datetime.fromtimestamp(last_push_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
                     "eventCount": len(pushed_evts),
-                    "error": None if is_online else "PC idle / offline (showing cached history)",
+                    "error": None if is_online else offline_msg,
                 }
             )
             if include_events:

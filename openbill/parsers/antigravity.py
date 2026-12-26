@@ -17,7 +17,7 @@ from openbill.storage import UsageStore
 
 
 _PATH_KEYS = ("Path", "path", "TargetFile", "SearchPath", "DirectoryPath", "AbsolutePath", "Cwd", "cwd", "file_path", "dir_path")
-_QUOTED_PATH_RE = re.compile(r'["\']([A-Za-z]:[\\/][^"\'\r\n]+|/(?:home|root|srv|opt|var/www|Users)/[^"\'\r\n]+)["\']')
+_QUOTED_PATH_RE = re.compile(r'["\']([A-Za-z]:[\\/][^"\'\r\n]+|/(?:mnt/[A-Za-z]|home|root|srv|opt|var/www|Users)/[^"\'\r\n]+)["\']')
 _WORKSPACE_HINT_RE = re.compile(r"(?:Command Working Directory|Active Workspaces):\s*\n?-?\s*([A-Za-z]:[\\/][^\r\n]+|/[^\s\r\n]+)")
 
 

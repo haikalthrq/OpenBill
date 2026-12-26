@@ -49,6 +49,7 @@ class TestHubAndVpsCollector(unittest.TestCase):
                 port=0,
                 collector_token="secret-vps-token",
                 live_probes_enabled=False,
+                wsl_enabled=False,
                 cache_db_path=str(Path(td) / "vps.db"),
                 config_path=str(Path(td) / "vps.json"),
             )
@@ -95,6 +96,7 @@ class TestHubAndVpsCollector(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
                 live_probes_enabled=False,
+                wsl_enabled=False,
                 cache_db_path=str(Path(td) / "pc.db"),
                 config_path=str(Path(td) / "pc.json"),
                 remote_nodes=[

@@ -65,8 +65,13 @@ def normalize_project(raw_path: str | None, fallback_label: str | None = None) -
     if not path_str:
         return ("unassigned", "Unassigned / Global")
 
-    # Normalize separators for cross-OS parsing (Windows PC & Linux VPS)
+    # Normalize separators for cross-OS parsing (Windows PC, WSL /mnt/<drive>, & Linux VPS)
     clean = path_str.replace("\\", "/").rstrip("/").strip("\"'`()[]<>.,;")
+    m_wsl = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", clean)
+    if m_wsl:
+        drive = m_wsl.group(1).upper()
+        rest = m_wsl.group(2) or ""
+        clean = f"{drive}:/{rest}".rstrip("/")
     if not clean or clean in ("/", "."):
         return ("global", "Global / Home")
 
@@ -123,7 +128,10 @@ def infer_project_from_paths(paths: list[str], known_roots: list[str] | None = N
 
     counts: dict[str, tuple[int, str]] = {}
     for raw in paths:
-        norm = raw.replace("\\", "/")
+        norm = raw.replace("\\", "/").strip().strip("\"'`")
+        m_wsl = re.match(r"^/mnt/([A-Za-z])/(.*)$", norm)
+        if m_wsl:
+            norm = f"{m_wsl.group(1).upper()}:/{m_wsl.group(2)}"
         low = norm.lower()
         # Skip internal agent/cache/system paths
         if any(skip in low for skip in ("/.gemini/", "/.claude/", "/.codex/", "/.omp/", "/appdata/", "/windows/", "/program files/", "/temp/", "/.system_generated/")):
@@ -160,7 +168,10 @@ def infer_project_from_paths(paths: list[str], known_roots: list[str] | None = N
     if not counts:
         # Fallback to first non-system directory parent
         for raw in paths:
-            norm = raw.replace("\\", "/")
+            norm = raw.replace("\\", "/").strip().strip("\"'`")
+            m_wsl = re.match(r"^/mnt/([A-Za-z])/(.*)$", norm)
+            if m_wsl:
+                norm = f"{m_wsl.group(1).upper()}:/{m_wsl.group(2)}"
             low = norm.lower()
             if any(skip in low for skip in ("/.gemini/", "/appdata/", "/temp/", "/windows/")):
                 continue

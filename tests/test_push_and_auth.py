@@ -65,6 +65,7 @@ class TestAuthAndPushIngest(unittest.TestCase):
                 dashboard_password="my-strong-test-password",
                 ingest_token="ingest-secret-123",
                 live_probes_enabled=False,
+                wsl_enabled=False,
                 cache_db_path=str(Path(td) / "vps.db"),
                 config_path=str(Path(td) / "vps.json"),
             )
@@ -146,6 +147,7 @@ class TestAuthAndPushIngest(unittest.TestCase):
                     node_name="PC (Laptop)",
                     node_role="pc",
                     live_probes_enabled=False,
+                    wsl_enabled=False,
                     cache_db_path=str(Path(td) / "pc.db"),
                     config_path=str(Path(td) / "pc.json"),
                 )

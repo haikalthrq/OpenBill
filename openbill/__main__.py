@@ -61,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     p_push.add_argument("--once", action="store_true", help="Push once and exit")
     p_push.add_argument("--full", action="store_true", help="Force full historical backfill on first push")
     p_push.add_argument("--no-live", action="store_true", help="Disable live CLI quota probes during push")
+    p_push.add_argument("--wake-wsl", action="store_true", help="Explicitly wake stopped WSL distros once to backfill agy transcripts & quotas")
 
     p_snap = sub.add_parser("snapshot", help="Print JSON usage summary to stdout and exit")
     p_snap.add_argument("--range", default="7d", choices=("24h", "7d", "30d", "90d", "all"))
@@ -114,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
             full_backfill=bool(args.full),
             live_quotas=not bool(args.no_live),
             once=bool(args.once),
+            wake_wsl=bool(args.wake_wsl),
         )
 
     store = UsageStore(cfg.cache_db_path)

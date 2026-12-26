@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
+PRAGMA busy_timeout=15000;
 
 CREATE TABLE IF NOT EXISTS indexed_files (
     source_file TEXT PRIMARY KEY,
@@ -114,7 +115,7 @@ class UsageStore:
         self._lock = threading.RLock()
         self._in_batch = False
         self._revision = 0
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
@@ -145,6 +146,25 @@ class UsageStore:
                 (agent,),
             ).fetchall()
             return {r["source_file"]: (int(r["mtime_ns"]), int(r["size_bytes"])) for r in rows}
+
+    def upsert_indexed_file(
+        self,
+        agent: str,
+        source_file: str,
+        mtime_ns: int,
+        size_bytes: int,
+        indexed_at_ms: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO indexed_files (source_file, agent, mtime_ns, size_bytes, indexed_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (source_file, agent, mtime_ns, size_bytes, indexed_at_ms),
+            )
+            if not self._in_batch:
+                self._conn.commit()
 
     def replace_file_events(
         self,
@@ -491,3 +511,50 @@ class UsageStore:
                 (agent, since_ms),
             ).fetchone()
             return dict(row) if row else {}
+
+    def pushed_window_token_summary(self, node_id: str, agent: str, since_ms: int) -> dict[str, int | float | None]:
+        """Fast rolling-window summary for a locally indexed pushed node (e.g. WSL)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS turns,
+                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                       COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                       MIN(ts_ms) AS first_ts_ms,
+                       MAX(ts_ms) AS last_ts_ms
+                FROM pushed_events
+                WHERE node_id = ? AND agent = ? AND ts_ms >= ?
+                """,
+                (node_id, agent, since_ms),
+            ).fetchone()
+            return dict(row) if row else {}
+
+    def pushed_agent_top_models(self, node_id: str, agent: str, since_ms: int, limit: int = 5) -> list[dict[str, object]]:
+        """Top models used on a locally indexed pushed node (e.g. WSL)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT model,
+                       COUNT(*) AS turns,
+                       COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0) AS tokens,
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM pushed_events
+                WHERE node_id = ? AND agent = ? AND ts_ms >= ? AND model != ''
+                GROUP BY model
+                ORDER BY tokens DESC
+                LIMIT ?
+                """,
+                (node_id, agent, since_ms, limit),
+            ).fetchall()
+            return [
+                {
+                    "model": str(r["model"]),
+                    "turns": int(r["turns"] or 0),
+                    "tokens": int(r["tokens"] or 0),
+                    "costUsd": round(float(r["cost_usd"] or 0.0), 4),
+                }
+                for r in rows
+            ]
