@@ -15,7 +15,7 @@ from openbill.pusher import push_once
 from openbill.quotas import QuotaManager
 from openbill.server import create_server
 from openbill.storage import UsageStore
-from openbill.wsl import _decode_wsl_output, _parse_distro_lines, sync_wsl_nodes
+from openbill.wsl import _decode_wsl_output, _parse_distro_lines, probe_wsl_agy_quota, sync_wsl_nodes
 
 
 class TestWslMonitoring(unittest.TestCase):
@@ -36,6 +36,42 @@ class TestWslMonitoring(unittest.TestCase):
         self.assertEqual(_parse_distro_lines(_decode_wsl_output(utf16)), ["Debian", "Ubuntu"])
         utf8 = b"Debian\ndocker-desktop\n"
         self.assertEqual(_parse_distro_lines(_decode_wsl_output(utf8)), ["Debian"])
+
+    def test_probe_wsl_agy_quota_uses_direct_exec_without_nested_quotes(self) -> None:
+        import subprocess
+
+        payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": 0.97, "reset_time": "2027-01-02T11:05:26Z"},
+                                {"window": "5h", "remaining_fraction": 0.88, "reset_time": "2026-12-26T16:05:26Z"},
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+        fake_cp = subprocess.CompletedProcess(["wsl.exe"], 0, json.dumps(payload).encode("utf-8"), b"")
+        with (
+            mock.patch("openbill.wsl.find_wsl_agy_binary", return_value="/home/dev/.local/bin/agy"),
+            mock.patch("openbill.wsl._run_wsl", return_value=fake_cp) as mock_run,
+        ):
+            parsed = probe_wsl_agy_quota("Debian", linux_user="dev")
+        mock_run.assert_called_once_with(
+            ["-d", "Debian", "--exec", "/home/dev/.local/bin/agy", "usage", "--json"],
+            timeout=16.0,
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["weekly"]["remainingPercent"], 97.0)
+        self.assertEqual(parsed["fiveHour"]["remainingPercent"], 88.0)
+        self.assertEqual(parsed["account"]["label"], "WSL Debian (dev)")
 
     def test_anti_wake_skips_stopped_distro(self) -> None:
         with tempfile.TemporaryDirectory() as td:

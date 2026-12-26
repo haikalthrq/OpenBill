@@ -189,6 +189,32 @@ def discover_wsl_brain_dirs(distro: str) -> tuple[str, list[Path]]:
     return linux_user, found
 
 
+def find_wsl_agy_binary(distro: str, linux_user: str = "") -> str | None:
+    """Locate the `agy` binary inside a running WSL distro without spawning a quoted shell loop."""
+    candidates: list[tuple[str, str]] = []
+    if linux_user:
+        candidates.extend(
+            [
+                (f"home\\{linux_user}\\.local\\bin\\agy", f"/home/{linux_user}/.local/bin/agy"),
+                (f"home\\{linux_user}\\.gemini\\bin\\agy", f"/home/{linux_user}/.gemini/bin/agy"),
+            ]
+        )
+    candidates.extend(
+        [
+            ("usr\\local\\bin\\agy", "/usr/local/bin/agy"),
+            ("usr\\bin\\agy", "/usr/bin/agy"),
+        ]
+    )
+    for root_prefix in (f"\\\\wsl.localhost\\{distro}", f"\\\\wsl$\\{distro}"):
+        for win_rel, posix_path in candidates:
+            try:
+                if Path(f"{root_prefix}\\{win_rel}").is_file():
+                    return posix_path
+            except OSError:
+                continue
+    return None
+
+
 def probe_wsl_agy_quota(
     distro: str,
     *,
@@ -197,12 +223,13 @@ def probe_wsl_agy_quota(
     timeout: float = 16.0,
 ) -> dict[str, Any] | None:
     """Run first-party `agy usage --json` inside a WSL distro (zero credential scraping)."""
-    cmd_str = (
-        'for p in "$HOME/.local/bin/agy" "$HOME/.gemini/bin/agy" "$(command -v agy 2>/dev/null)"; do '
-        'if [ -n "$p" ] && [ -x "$p" ]; then "$p" usage --json < /dev/null; exit $?; fi; '
-        'done; exit 127'
-    )
-    res = _run_wsl(["-d", distro, "--", "bash", "-lc", cmd_str], timeout=timeout)
+    agy_bin = find_wsl_agy_binary(distro, linux_user)
+    if agy_bin:
+        args = ["-d", distro, "--exec", agy_bin, "usage", "--json"]
+    else:
+        # Quote-free fallback when agy is installed in a custom PATH directory
+        args = ["-d", distro, "--exec", "/bin/bash", "-lc", "exec agy usage --json"]
+    res = _run_wsl(args, timeout=timeout)
     out = _decode_wsl_output(res.stdout).strip()
     if not out:
         return None
