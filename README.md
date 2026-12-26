@@ -98,6 +98,17 @@ python openbill.py quota
 python openbill.py quota --no-live
 ```
 
+## Key Engineering Decisions & Verification
+
+- **Zero runtime dependencies:** Built purely on Python's standard library + SQLite + vanilla ES modules/SVG to stay lightweight (`~30 MB` RSS observed locally) and easy to deploy on both Windows PCs and headless Linux VPS nodes.
+- **Streaming deduplication & cumulative token deltas:** Parsers deduplicate Claude Code JSONL streaming chunks per message ID and compute Codex cumulative session deltas safely so live refreshes never double-count token usage.
+- **First-party CLI quota probes (no credential scraping):** Live quota checks invoke each agent's official CLI (`claude`, `codex`, `agy`) behind a 5-minute cache and 30-second manual cooldown, toggleable completely OFF.
+- **Unit-tested core boundaries (`tests/`):**
+  - `tests/test_parsers.py` — multi-agent log parsing, streaming deduplication, token delta calculation, project normalization, and pricing logic
+  - `tests/test_quotas.py` — quota probing, caching, and fallback behavior
+  - `tests/test_api.py` — HTTP API aggregation and response contracts
+  - `tests/test_push_and_auth.py` — VPS hub session login, ingest isolation, and auth rate limiting
+
 ## Development & Tests
 
 ```bash
