@@ -16,9 +16,12 @@ const AGENT_NAMES = {
   ohmypi: "Oh-My-Pi",
 };
 const AGY_PROFILE_PREFIX = "agy:";
-const DONUT_SLICES = 6;
 const FAMILY_SHADES = 5;
 const OTHER_COLOR = "var(--chart-other)";
+const TOP_MODELS = 5;
+const PAGE_SIZE = 10;
+const SCHEME_KEY = "openbill.color-scheme";
+const VIEWS = ["quotas", "usage", "models", "history", "settings"];
 
 // ---------------------------------------------------------------------------
 // Model labels: raw IDs stay in data attributes, titles and CSV; UI shows these
@@ -80,16 +83,19 @@ function modelText(rawModel) {
   return [m.name, m.effort, m.isFree ? "Free" : ""].filter(Boolean).join(" · ");
 }
 
+function modelTags(m) {
+  return [m.effort, m.isFree ? "Free" : ""].filter(Boolean).map((t) => `<span class="tag">${t}</span>`).join("");
+}
+
 /** Name plus subtle effort / free tags. */
 function modelHtml(rawModel) {
   const m = formatModelLabel(rawModel);
-  const tags = [m.effort, m.isFree ? "Free" : ""].filter(Boolean);
-  return `<span class="model-name">${escapeHtml(m.name)}</span>${tags.map((t) => `<span class="tag">${t}</span>`).join("")}`;
+  return `<span class="model-name">${escapeHtml(m.name)}</span>${modelTags(m)}`;
 }
 
 /** Rewrite model slugs that arrive inside backend-provided sentences or labels. */
 function humanizeModelSlugs(text) {
-  return String(text ?? "").replace(/\b(?:claude|gpt|gemini|deepseek|mimo|muse)-[\w.:-]*\w/gi, (slug) => modelText(slug));
+  return String(text ?? "").replace(/\b(?:claude|gpt|gemini|deepseek|mimo|muse|glm|kimi|qwen|grok|llama)-[\w.:-]*\w/gi, (slug) => modelText(slug));
 }
 
 function modelFamily(model) {
@@ -99,11 +105,6 @@ function modelFamily(model) {
   if (/gemini|gemma|antigravity/.test(id)) return "google";
   if (id.includes("deepseek")) return "deepseek";
   return "other";
-}
-
-function providerFamily(provider) {
-  const p = String(provider ?? "").toLowerCase();
-  return ["anthropic", "openai", "google", "deepseek"].find((f) => p.startsWith(f)) || "other";
 }
 
 /** Assign one shade per item inside its family, in the order given. */
@@ -128,13 +129,13 @@ let profileColorMap = new Map();
 function agentLabel(ag) {
   if (typeof ag !== "string") return "";
   if (ag.startsWith(AGY_PROFILE_PREFIX)) return `${AGENT_NAMES.agy} (${ag.slice(AGY_PROFILE_PREFIX.length)})`;
-  return AGENT_NAMES[ag] || ag;
+  return Object.hasOwn(AGENT_NAMES, ag) ? AGENT_NAMES[ag] : ag;
 }
 
 function agentColor(ag) {
   if (typeof ag !== "string") return undefined;
   if (ag.startsWith(AGY_PROFILE_PREFIX)) return profileColorMap.get(ag) ?? "var(--fam-google-2)";
-  return AGENT_COLORS[ag];
+  return Object.hasOwn(AGENT_COLORS, ag) ? AGENT_COLORS[ag] : undefined;
 }
 
 function seriesColor(key, idx, groupBy) {
@@ -149,16 +150,27 @@ const state = {
   interval: "auto",
   groupBy: "project",
   agent: "all",
-  model: "all",
+  model: "all", // global filter
+  selectedModel: null, // Models view detail panel only
   metric: "tokens", // "tokens" | "cost"
+  chartStyle: "single", // "single" | "stacked"
   showAllModels: false,
-  search: "",
+  search: "", // table rows only
   sortBy: "costUsd",
   sortDir: "desc",
+  page: 1,
+  openQuotas: new Set(),
+  openRows: new Set(),
   dashboard: null,
   quotas: null,
-  quotaLoading: false,
   draftNodes: [],
+  savedNodeIds: [],
+  retiredNodes: new Map(), // id -> URL of remote nodes removed in this session
+  committedSettings: null, // last settings known to be on the server
+  settingsDraftRev: 0,
+  settingsSaving: false,
+  settingsLoaded: false,
+  settingsDirty: false,
   requestSeq: 0,
   latestDashboardSeq: 0,
   latestQuotasSeq: 0,
@@ -167,26 +179,54 @@ const state = {
 };
 
 // Formatters
-const compactFmt = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
-const exactFmt = new Intl.NumberFormat();
+const compactFmt = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const exactFmt = new Intl.NumberFormat("en-US");
 const usdFmt = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const usdSmallFmt = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 4 });
-const durationFmt = typeof Intl.DurationFormat === "function"
-  ? new Intl.DurationFormat(undefined, { style: "narrow" })
-  : null;
+const usdAxisFmt = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", notation: "compact", minimumFractionDigits: 0, maximumFractionDigits: 2 });
+
+/** Only real finite numbers pass: strings, booleans, arrays, NaN and Infinity fall back. */
+function finiteNum(val, fallback = 0) {
+  return typeof val === "number" && Number.isFinite(val) ? val : fallback;
+}
+
+function clampPct(val) {
+  return Math.min(100, Math.max(0, finiteNum(val)));
+}
+
+function asList(val) {
+  return Array.isArray(val) ? val : [];
+}
 
 function fmtCompact(n) {
-  return compactFmt.format(Number(n) || 0);
+  return compactFmt.format(finiteNum(n));
 }
 
 function fmtExact(n) {
-  return exactFmt.format(Number(n) || 0);
+  return exactFmt.format(finiteNum(n));
 }
 
 function fmtUsd(n) {
-  const v = Number(n) || 0;
+  const v = finiteNum(n);
   if (v > 0 && v < 0.05) return usdSmallFmt.format(v);
   return usdFmt.format(v);
+}
+
+/** One decimal at most; never shows a non-zero share as 0%. */
+function fmtShare(pct) {
+  const v = finiteNum(pct);
+  if (v > 0 && v < 0.1) return "<0.1%";
+  return `${Math.round(v * 10) / 10}%`;
+}
+
+function fmtWholeShare(pct) {
+  const v = finiteNum(pct);
+  if (v > 0 && v < 0.5) return "<1%";
+  return `${Math.round(v)}%`;
+}
+
+function plural(n, word) {
+  return `${fmtExact(n)} ${word}${n === 1 ? "" : "s"}`;
 }
 
 const PROVIDER_LABELS = {
@@ -204,9 +244,13 @@ const PROVIDER_LABELS = {
   meta: "Meta",
 };
 
+function own(map, key, fallback) {
+  return Object.hasOwn(map, key) ? map[key] : fallback;
+}
+
 function fmtProvider(p) {
   const k = String(p || "other").trim().toLowerCase();
-  return PROVIDER_LABELS[k] || (k ? k[0].toUpperCase() + k.slice(1) : "Other");
+  return own(PROVIDER_LABELS, k, k ? k[0].toUpperCase() + k.slice(1) : "Other");
 }
 
 function escapeHtml(s) {
@@ -217,48 +261,34 @@ function escapeHtml(s) {
     .replaceAll('"', "&quot;");
 }
 
-/** Format time remaining until ISO reset timestamp using Temporal + Intl.DurationFormat when available. */
+function formatLocalStamp(isoStr, withZone = false) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(withZone ? { timeZoneName: "short" } : {}) });
+}
+
+function formatClock(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" });
+}
+
+/** Time remaining until an ISO reset timestamp, as its two largest units: "1d 4h", "2h 14m". */
 function formatResetCountdown(isoStr) {
   if (!isoStr) return null;
   const targetMs = Date.parse(isoStr);
   if (!Number.isFinite(targetMs)) return null;
-  const nowMs = Date.now();
-  if (targetMs <= nowMs) return { due: true, text: "Reset due", localTime: formatLocalStamp(isoStr) };
-
-  let text;
-  if (typeof globalThis.Temporal !== "undefined" && typeof Temporal.Instant?.from === "function") {
-    try {
-      const nowZdt = Temporal.Now.zonedDateTimeISO();
-      const targetZdt = Temporal.Instant.from(isoStr).toZonedDateTimeISO(nowZdt.timeZoneId);
-      const diff = nowZdt.until(targetZdt, { largestUnit: "day", smallestUnit: "minute" });
-      text = durationFmt ? durationFmt.format(diff) : diff.toLocaleString(undefined, { style: "narrow" });
-    } catch {
-      text = null;
-    }
-  }
-  if (!text) {
-    const minsTotal = Math.max(1, Math.floor((targetMs - nowMs) / 60_000));
-    const days = Math.floor(minsTotal / 1440);
-    const hours = Math.floor((minsTotal % 1440) / 60);
-    const minutes = minsTotal % 60;
-    const parts = {};
-    if (days > 0) parts.days = days;
-    if (hours > 0) parts.hours = hours;
-    if (minutes > 0 || (!days && !hours)) parts.minutes = minutes;
-    if (durationFmt) {
-      text = durationFmt.format(parts);
-    } else {
-      text = [days ? `${days}d` : "", hours ? `${hours}h` : "", minutes ? `${minutes}m` : ""].filter(Boolean).join(" ");
-    }
-  }
-  return { due: false, text, localTime: formatLocalStamp(isoStr) };
-}
-
-function formatLocalStamp(isoStr) {
-  if (!isoStr) return "";
-  const d = new Date(isoStr);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const left = targetMs - Date.now();
+  if (left <= 0) return { due: true, text: "Reset due" };
+  const mins = Math.max(1, Math.floor(left / 60_000));
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor((mins % 1440) / 60);
+  const parts = days > 0
+    ? [`${days}d`, hours ? `${hours}h` : ""]
+    : [hours ? `${hours}h` : "", mins % 60 ? `${mins % 60}m` : ""];
+  return { due: false, text: parts.filter(Boolean).join(" ") };
 }
 
 function formatBucketLabel(start, interval) {
@@ -266,14 +296,14 @@ function formatBucketLabel(start, interval) {
   if (interval === "hour") return start.slice(11, 16);
   const d = new Date(`${start.slice(0, 10)}T00:00:00Z`);
   if (Number.isNaN(d.getTime())) return start;
-  if (interval === "month") return d.toLocaleDateString(undefined, { month: "short", year: "numeric", timeZone: "UTC" });
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  if (interval === "month") return d.toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 }
 
 function allowanceLeft(win) {
   if (!win || !win.available) return null;
-  if (typeof win.remainingPercent === "number") return Math.min(100, Math.max(0, win.remainingPercent));
-  if (typeof win.usedPercent === "number") return Math.min(100, Math.max(0, 100 - win.usedPercent));
+  if (Number.isFinite(win.remainingPercent)) return clampPct(win.remainingPercent);
+  if (Number.isFinite(win.usedPercent)) return clampPct(100 - win.usedPercent);
   return null;
 }
 
@@ -284,8 +314,23 @@ function toneForLeft(left) {
   return "tone-danger";
 }
 
+/** Proportional fill for a bar track; non-zero values stay visible. */
+function barFill(pct) {
+  const width = clampPct(pct);
+  return width > 0 ? `<i style="width:${width}%;min-width:4px"></i>` : "";
+}
+
+/** Replace a region's markup only when it changed, keeping keyboard focus on the same control. */
+function swapHtml(el, html) {
+  if (el.dataset.rendered === html) return;
+  const focusKey = el.contains(document.activeElement) ? document.activeElement.dataset.fk : null;
+  el.innerHTML = html;
+  el.dataset.rendered = html;
+  if (focusKey) el.querySelector(`[data-fk="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
+}
+
 // ---------------------------------------------------------------------------
-// Theme toggle (MWG dark-mode-toggle two-state override reverting to system)
+// Theme: topbar two-state override (reverting to system) + 3-state Settings choice
 // ---------------------------------------------------------------------------
 const metaScheme = document.querySelector('meta[name="color-scheme"]');
 
@@ -294,16 +339,18 @@ function systemPrefersDark() {
 }
 
 function toggleTheme() {
-  let stored = null;
-  try { stored = localStorage.getItem("openbill.color-scheme"); } catch {}
-  const currentRenderedDark = stored ? stored === "dark" : systemPrefersDark();
+  const forced = metaScheme.content === "light" || metaScheme.content === "dark" ? metaScheme.content : null;
+  const currentRenderedDark = forced ? forced === "dark" : systemPrefersDark();
   const target = currentRenderedDark ? "light" : "dark";
-  const matchesSystem = (target === "dark") === systemPrefersDark();
+  setScheme((target === "dark") === systemPrefersDark() ? "system" : target);
+}
+
+function setScheme(choice) {
   try {
-    if (matchesSystem) localStorage.removeItem("openbill.color-scheme");
-    else localStorage.setItem("openbill.color-scheme", target);
+    if (choice === "system") localStorage.removeItem(SCHEME_KEY);
+    else localStorage.setItem(SCHEME_KEY, choice);
   } catch {}
-  applyScheme(matchesSystem ? "light dark" : target);
+  applyScheme(choice === "system" ? "light dark" : choice);
 }
 
 /** Swap palettes with transitions off, so no control is caught half-way between them. */
@@ -313,10 +360,16 @@ function applyScheme(content) {
   metaScheme.content = content;
   void getComputedStyle(root).color; // flush the new palette while transitions are off
   requestAnimationFrame(() => root.classList.remove("theme-switching"));
+  syncAppearance();
+}
+
+function syncAppearance() {
+  const choice = metaScheme.content === "light" || metaScheme.content === "dark" ? metaScheme.content : "system";
+  document.querySelectorAll('input[name="appearance"]').forEach((r) => { r.checked = r.value === choice; });
 }
 
 window.addEventListener("storage", (e) => {
-  if (e.key === "openbill.color-scheme") {
+  if (e.key === SCHEME_KEY) {
     applyScheme(e.newValue === "light" || e.newValue === "dark" ? e.newValue : "light dark");
   }
 });
@@ -400,7 +453,6 @@ async function loadDashboard({ refresh = false } = {}) {
     groupBy: state.groupBy,
     agent: state.agent,
     model: state.model,
-    q: state.search,
     tz: String(tzOffset),
     refresh: refresh ? "1" : "0",
   });
@@ -435,8 +487,8 @@ let quotaPollTimer = null;
 
 async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
   clearTimeout(quotaPollTimer);
-  state.quotaLoading = true;
   const btn = document.getElementById("btn-refresh-quotas");
+  const label = document.getElementById("refresh-quotas-label");
   const seq = ++state.requestSeq;
   state.latestQuotasSeq = seq;
   try {
@@ -456,781 +508,516 @@ async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
     const active = data.refreshing || [];
     if (active.length > 0) {
       btn.disabled = true;
-      btn.textContent = `Checking (${active.length})…`;
+      label.textContent = `Checking (${active.length})…`;
       quotaPollTimer = setTimeout(() => {
         void loadQuotas({ refresh: false, liveOverride });
       }, 650);
     } else {
-      state.quotaLoading = false;
       btn.disabled = false;
-      btn.textContent = "Check Quotas";
+      label.textContent = "Refresh";
     }
   } catch (err) {
     if (seq < state.latestQuotasSeq) return;
-    state.quotaLoading = false;
     btn.disabled = false;
-    btn.textContent = "Check Quotas";
+    label.textContent = "Refresh";
     showError(`Failed to load quota data: ${err.message}`);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Rendering: Header & Nodes
+// Rendering: Sync status, node selectors, connected nodes
 // ---------------------------------------------------------------------------
-function renderSyncStatus(data) {
+function renderSynced() {
   const el = document.getElementById("sync-status");
+  const stamp = state.quotas?.fetchedAt || state.dashboard?.generatedAt;
+  const clock = formatClock(stamp);
+  el.textContent = clock ? `Synced ${clock}` : "";
+}
+
+function renderSyncStatus(data) {
+  renderSynced();
   const ms = data.syncStats?.elapsedMs;
-  const turns = data.totals?.turns ?? 0;
   const nodes = (data.nodes || []).length;
-  el.innerHTML = `<span class="sync-full">${fmtExact(turns)}</span><span class="sync-short">${fmtCompact(turns)}</span> turns · ${nodes} node${nodes === 1 ? "" : "s"}${ms != null ? `<span class="sync-ms"> · synced ${Number(ms) || 0}ms</span>` : ""}`;
+  document.getElementById("sync-status").title = `${plural(data.totals?.turns ?? 0, "turn")} · ${plural(nodes, "node")}${ms != null ? ` · indexed in ${finiteNum(ms)}ms` : ""}`;
 }
 
+/** A lone WSL node reads as "WSL"; its distro name only matters when there are several. */
+function shortNodeName(name, role, roles) {
+  const isOnlyWsl = String(role).toLowerCase() === "wsl"
+    && roles.filter((r) => String(r).toLowerCase() === "wsl").length <= 1;
+  return isOnlyWsl ? "WSL" : String(name || role || "Local");
+}
+
+/** Populate every node selector. */
 function renderNodeTabs(nodes) {
-  const tablist = document.getElementById("node-tablist");
-  const roles = new Set(nodes.map((n) => n.role));
-  const tabs = [{ id: "all", label: "All Nodes", online: true }];
-
-  // Offer dedicated PC and VPS tabs when roles exist, plus individual remote nodes
-  for (const n of nodes) {
-    tabs.push({ id: n.id, label: n.name, role: n.role, online: n.online });
+  const roles = nodes.map((n) => n.role);
+  const options = nodes.map((n) => ({ id: String(n.id), name: shortNodeName(n.name, n.role, roles) }));
+  if (state.node !== "all" && !options.some((o) => o.id === state.node)) {
+    options.push({ id: state.node, name: state.node });
   }
-  const hostRole = state.dashboard?.settings?.nodeRole;
-  if (hostRole !== "vps" && !roles.has("vps")) {
-    tabs.push({ id: "__add_vps__", label: "+ Connect VPS", isAction: true });
-  }
-
-  tablist.innerHTML = tabs.map((t) => {
-    if (t.isAction) {
-      return `<button type="button" class="btn btn-sm btn-ghost" data-open-settings="1">${escapeHtml(t.label)}</button>`;
-    }
-    const sel = state.node === t.id;
-    const dot = t.id === "all" ? "" : `<span class="dot ${t.online ? "dot-ok" : "dot-off"}" aria-hidden="true"></span>`;
-    return `<button type="button" role="tab" data-node="${escapeHtml(t.id)}" aria-selected="${sel}">${dot}${escapeHtml(t.label)}</button>`;
-  }).join("");
+  const html = [
+    `<option value="all">All nodes</option>`,
+    ...options.map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.name)}</option>`),
+  ].join("");
+  document.querySelectorAll("select.select-node").forEach((sel) => {
+    swapHtml(sel, html);
+    sel.value = state.node;
+  });
 }
 
+const NODE_ICONS = {
+  pc: `<path d="M3.5 4.5h17v11h-17zM9 20h6M12 15.5V20"/>`,
+  vps: `<path d="M4 4.5h16v6H4zM4 13.5h16v6H4zM7.5 7.5h.01M7.5 16.5h.01M11 7.5h2M11 16.5h2"/>`,
+  wsl: `<path d="M12 2.8c-2.4 0-3.6 1.8-3.6 4.2v3c0 1.6-2.4 3.6-2.4 6.4 0 .9.3 1.6.8 2.1M12 2.8c2.4 0 3.6 1.8 3.6 4.2v3c0 1.6 2.4 3.6 2.4 6.4 0 .9-.3 1.6-.8 2.1M9 20.8c.8-.7 1.8-1 3-1s2.2.3 3 1M10.3 7.3h.01M13.7 7.3h.01M10 9.6l2 1.4 2-1.4M4.5 20.8h4.5M15 20.8h4.5"/>`,
+};
+
+function nodeIcon(role) {
+  return `<svg class="node-icon" viewBox="0 0 24 24" aria-hidden="true">${own(NODE_ICONS, String(role).toLowerCase(), NODE_ICONS.vps)}</svg>`;
+}
+
+/** Connected nodes list in Settings: live status merged with the unsaved remote-node draft. */
 function renderNodeStrip(nodes) {
-  const strip = document.getElementById("node-strip");
-  if (!nodes.length) {
-    strip.innerHTML = "";
+  const list = document.getElementById("remote-nodes-list");
+  if (list.querySelector(":popover-open")) return; // do not close a menu the user is reading
+  const draftIds = new Set(state.draftNodes.map((n) => n.id));
+  // A local node never stands in for a remote draft, so every draft keeps a remove control
+  const seen = new Set(nodes.filter((n) => !n.local).map((n) => n.id));
+  const rows = nodes.map((n) => ({
+    ...n,
+    removable: !n.local && draftIds.has(n.id),
+    removed: !n.local && !n.push && state.savedNodeIds.includes(n.id) && !draftIds.has(n.id),
+  }));
+  for (const d of state.draftNodes) {
+    if (!seen.has(d.id)) rows.push({ ...d, removable: true, pending: true });
+  }
+  if (!rows.length) {
+    swapHtml(list, `<li class="empty-state">No nodes reporting yet.</li>`);
     return;
   }
-  strip.innerHTML = nodes.map((n) => {
-    const statusDot = `<span class="dot ${n.online ? "dot-ok" : "dot-off"}"></span>`;
-    const meta = n.online
-      ? `${fmtExact(n.eventCount)} events${n.local ? "" : n.push ? ` · pushed ${formatLocalStamp(n.lastSyncAt)}` : n.latencyMs != null ? ` · ${n.latencyMs}ms` : ""}`
-      : n.push
-        ? `${fmtExact(n.eventCount)} events · last push ${formatLocalStamp(n.lastSyncAt)}`
-        : `offline`;
-    const err = n.error ? `<span class="node-chip-err" title="${escapeHtml(n.error)}">(${escapeHtml(n.error.slice(0, 48))})</span>` : "";
+  const roles = rows.map((n) => n.role);
+  swapHtml(list, rows.map((n, i) => {
+    const name = shortNodeName(n.name, n.role, roles);
+    const isCached = !n.online && (n.push || finiteNum(n.eventCount) > 0);
+    const status = n.removed
+      ? "Removed on save"
+      : n.enabled === false
+        ? "Disabled"
+        : n.pending
+        ? (state.savedNodeIds.includes(n.id) ? "Waiting for sync" : "Saves with your changes")
+        : n.online
+          ? "Online"
+          : isCached ? `Cached · ${formatClock(n.lastSyncAt)}` : "Offline";
+    const facts = [
+      name === n.name ? null : ["Name", n.name],
+      ["Role", String(n.role || "").toUpperCase()],
+      n.local ? ["Connection", "This machine"] : null,
+      n.url ? ["Collector", n.url] : null,
+      !n.local && n.latencyMs != null ? ["Latency", `${finiteNum(n.latencyMs)} ms`] : null,
+      n.eventCount != null ? ["Events in range", fmtExact(n.eventCount)] : null,
+      !n.local && n.lastSyncAt ? [n.push ? "Last push" : "Last sync", formatLocalStamp(n.lastSyncAt)] : null,
+      n.error ? ["Note", n.error] : null,
+    ].filter(Boolean);
     return `
-      <div class="node-chip">
-        ${statusDot}
-        <strong>${escapeHtml(n.name)}</strong>
-        ${String(n.name).toLowerCase().includes(String(n.role).toLowerCase()) ? "" : `<span class="node-chip-role">${escapeHtml(n.role)}</span>`}
-        <span class="node-chip-meta">${escapeHtml(meta)}</span>
-        ${err}
-      </div>
+      <li class="node-row">
+        ${nodeIcon(n.role)}
+        <strong class="node-name">${escapeHtml(name)}</strong>
+        <span class="pill ${n.online && !n.removed ? "pill-ok" : ""}"><span class="pill-dot" aria-hidden="true"></span>${escapeHtml(status)}</span>
+        <button type="button" class="icon-btn node-more" popovertarget="node-menu-${i}" data-fk="more:${escapeHtml(n.id)}" aria-label="Details for ${escapeHtml(name)}">···</button>
+        <div class="popover node-menu" id="node-menu-${i}" popover="auto">
+          <dl class="facts">${facts.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join("")}</dl>
+          ${n.removable ? `<button type="button" class="btn btn-danger" data-remove-node="${escapeHtml(n.id)}">Remove node</button>` : ""}
+        </div>
+      </li>
     `;
-  }).join("");
+  }).join(""));
 }
 
 // ---------------------------------------------------------------------------
-// Rendering: Quotas (Dual-Ring Concentric Gauge + Reset Timers)
+// Rendering: Quotas
 // ---------------------------------------------------------------------------
-function renderDualRingSvg(weekly, fiveHour, expired = false) {
-  const wLeft = allowanceLeft(weekly);
-  const fLeft = allowanceLeft(fiveHour);
-  if (expired || (wLeft === null && fLeft === null)) {
-    const code = expired ? "Old" : "Est";
-    return `
-      <svg class="quota-ring tone-muted" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-        <circle cx="32" cy="32" r="26" stroke="currentColor" stroke-width="5.5" opacity="0.18"/>
-        <circle cx="32" cy="32" r="17" stroke="currentColor" stroke-width="5.5" opacity="0.18"/>
-        <text x="32" y="36" text-anchor="middle" fill="currentColor" font-size="11" font-weight="600">${code}</text>
-      </svg>
-    `;
-  }
-  const ringMarkup = [
-    { left: wLeft, r: 26 },
-    { left: fLeft, r: 17 },
-  ].map(({ left, r }) => {
-    if (left === null) return "";
-    const tone = toneForLeft(left);
-    return `
-      <g class="${tone}" stroke="currentColor" stroke-width="5.5" stroke-linecap="round">
-        <circle cx="32" cy="32" r="${r}" opacity="0.16"/>
-        ${left > 0 ? `<circle cx="32" cy="32" r="${r}" pathLength="100" stroke-dasharray="${left} 100" transform="rotate(-90 32 32)"/>` : ""}
-      </g>
-    `;
-  }).join("");
-  return `<svg class="quota-ring" viewBox="0 0 64 64" fill="none" aria-hidden="true">${ringMarkup}</svg>`;
+const BRAND_ICONS = {
+  claude: `<svg class="brand-icon brand-claude" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3v10M16 19v10M3 16h10M19 16h10M6.8 6.8l7 7M18.2 18.2l7 7M25.2 6.8l-7 7M13.8 18.2l-7 7" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/></svg>`,
+  codex: `<svg class="brand-icon brand-codex" viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round">${[0, 60, 120, 180, 240, 300].map((a) => `<path d="M11.5 14V7.8a4.5 4.5 0 0 1 9 0v4.7L16 15.2" transform="rotate(${a} 16 16)"/>`).join("")}</g></svg>`,
+  agy: `<svg class="brand-icon brand-agy" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 27 13.4 7.4a2.9 2.9 0 0 1 5.2 0L28 27" fill="none" stroke="currentColor" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 22.5q4.5-4.5 9 0" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></svg>`,
+  opencode: `<svg class="brand-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="m12 8-8 8 8 8M20 8l8 8-8 8" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  ohmypi: `<svg class="brand-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M5 11c2-3 3-3 7-3h15M12 9c0 8-1 12-4 16M21 9c0 10 0 16 5 14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>`,
+};
+const WARN_ICON = `<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2 14.5 13.5h-13ZM8 6.5v3.2M8 11.6v.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const CHEVRON = `<svg class="chevron" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m6 3.5 5 4.5-5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const ROLE_ORDER = ["pc", "vps", "wsl"];
+
+function brandIcon(agent) {
+  return own(BRAND_ICONS, String(agent).split(":")[0], BRAND_ICONS.opencode);
 }
 
-function renderAccountBar(account, billingKind) {
-  const icon = billingKind === "api"
-    ? `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M9.5 2.5a3.5 3.5 0 1 0 2.48 5.98L14 10.5v2h-2v2h-2v-1.5l-1.5-1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9.5" cy="5.5" r="1" fill="currentColor"/></svg>`
-    : `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="5.5" r="2.75" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 13.5c.6-2.2 2.5-3.5 5-3.5s4.4 1.3 5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
-
-  if (!account || !account.label) {
-    return `
-      <div class="quota-account-bar" title="Account identity will appear once checked by CLI">
-        ${icon}
-        <span class="meta-text">Account not detected yet</span>
-      </div>
-    `;
-  }
-  // "API / BYOK (...)" labels only repeat the badge and the provider stat below
-  if (billingKind === "api" && account.label.startsWith("API / BYOK")) return "";
-  const emailsTip = Array.isArray(account.emails) && account.emails.length ? account.emails.join(", ") : account.email;
-  const fullTip = [emailsTip, account.org, account.authMode].filter(Boolean).join(" · ");
-  const rawMode = account.org || account.authMode || "";
-  const mode = billingKind === "api" && /^api/i.test(rawMode) ? "" : rawMode;
-  return `
-    <div class="quota-account-bar" title="${escapeHtml(fullTip || account.label)}">
-      ${icon}
-      <span class="quota-account-label">${escapeHtml(account.label)}</span>
-      ${mode ? `<span class="quota-account-mode">${escapeHtml(mode)}</span>` : ""}
-    </div>
-  `;
+function quotaOrder(p) {
+  const agent = String(p.agent);
+  const order = ["claude", "codex", "agy", "agy:", "opencode", "ohmypi"];
+  const at = order.indexOf(agent.startsWith(AGY_PROFILE_PREFIX) ? "agy:" : agent);
+  const role = ROLE_ORDER.indexOf(String(p.nodeRole).toLowerCase());
+  return (at < 0 ? order.length : at) * 10 + (role < 0 ? ROLE_ORDER.length : role);
 }
 
-function renderApiHarnessBody(p) {
-  const ws = p.windowStats || {};
-  const scopeLabel = ws.apiScope === "all" ? "All-time" : "30d";
-  const provs = (ws.activeProviders || []).length ? ws.activeProviders.map(fmtProvider).join(", ") : "None recorded";
-  return `
-    <div class="api-card-metrics">
-      <div class="api-stat">
-        <span class="api-stat-label">${scopeLabel} spend (est.)</span>
-        <span class="api-stat-val">${fmtUsd(ws.last30dCostUsd)}</span>
-        <span class="api-stat-sub tabular">${fmtExact(ws.last30dTurns)} turns</span>
-      </div>
-      <div class="api-stat">
-        <span class="api-stat-label">${scopeLabel} tokens</span>
-        <span class="api-stat-val">${fmtCompact(ws.last30dTokens)}</span>
-        <span class="api-stat-sub" title="${escapeHtml(provs)}">${escapeHtml(provs)}</span>
-      </div>
-    </div>
-  `;
+function quotaTitle(p) {
+  const name = agentLabel(p.agent) || String(p.name ?? "");
+  const plan = String(p.plan ?? "").replaceAll("_", " ").trim();
+  const redundant = !plan || name.toLowerCase().includes(plan.toLowerCase()) || /^(api|omp cache)/i.test(plan);
+  return redundant ? name : `${name} ${plan}`;
 }
 
-function renderWindowLine(label, win, ringType, muted = false, grouped = false) {
+/** Short freshness tag: empty when the reading is live. */
+function quotaFreshness(p, nodes) {
+  if (p.billingKind === "api") return "";
+  if (p.refreshing) return "Checking…";
+  if (p.source === "local_log") return "Local log";
+  if (p.source === "local-est" || p.source === "estimated") return "No live reading";
+  const offline = nodes.some((n) => n.id === p.nodeId && n.online === false);
+  const oldReading = p.fetchedAt && Date.now() - Date.parse(p.fetchedAt) > 600_000;
+  return p.source === "cached_cli" || offline || oldReading ? "Cached" : "";
+}
+
+function accountLabel(p) {
+  const label = p.account?.label;
+  if (typeof label !== "string" || !label || (p.billingKind === "api" && label.startsWith("API / BYOK"))) return "";
+  return label;
+}
+
+function accountTip(p) {
+  const a = p.account || {};
+  const emails = Array.isArray(a.emails) && a.emails.length ? a.emails.join(", ") : a.email;
+  return [emails || a.label, a.org, a.authMode].filter(Boolean).join(" · ");
+}
+
+function meterHtml(left, label, muted = false) {
+  const rounded = left === null ? null : Math.round(left);
+  const tone = muted ? "tone-muted" : toneForLeft(rounded);
+  return `<div class="meter ${tone}" role="meter" aria-label="${escapeHtml(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${rounded ?? 0}" aria-valuetext="${rounded === null ? "Not reported" : `${rounded}% left`}"><i style="width:${rounded ?? 0}%"></i></div>`;
+}
+
+function quotaCell(label, win, title) {
   const left = allowanceLeft(win);
-  // Complement of the rounded value, so the pair always totals 100%
-  const leftRounded = left === null ? null : Math.round(left);
-  const used = left === null ? null : 100 - leftRounded;
-  const tone = muted ? "tone-muted" : toneForLeft(left);
   const cd = formatResetCountdown(win?.resetsAt);
-  const resetHtml = cd
-    ? cd.due
-      ? `<div class="win-reset ${muted ? "" : "win-reset-due"}">${muted ? "Last reset" : "Window elapsed · ready to refresh"} (<time datetime="${escapeHtml(win.resetsAt)}">${escapeHtml(cd.localTime)}</time>)</div>`
-      : grouped
-        ? `<div class="win-reset" title="${escapeHtml(cd.localTime)}">Resets in <strong>${escapeHtml(cd.text)}</strong></div>`
-        : `<div class="win-reset">Resets in <strong>${escapeHtml(cd.text)}</strong> · <time datetime="${escapeHtml(win.resetsAt)}">${escapeHtml(cd.localTime)}</time></div>`
+  let reset = "Not reported";
+  if (cd) reset = cd.due ? "Reset due" : `${left === null ? "Est. resets" : "Resets"} in ${cd.text}`;
+  else if (left !== null) reset = "No reset time";
+  return `
+    <td data-label="${label}">
+      <span class="quota-pct">${left === null ? "—" : `${Math.round(left)}%`}</span>
+      ${meterHtml(left, `${title} ${label}`)}
+      <span class="quota-reset">${escapeHtml(reset)}</span>
+    </td>
+  `;
+}
+
+function quotaDetailHtml(p, fiveHour) {
+  const ws = p.windowStats || {};
+  const windows = [["5h", fiveHour], ["Weekly", p.weekly]];
+  const groupList = asList(p.groups).filter(Boolean);
+  const extraList = asList(p.extra).filter(Boolean);
+
+  const facts = windows.flatMap(([label, win]) => {
+    const left = allowanceLeft(win);
+    const scope = win?.meter && groupList.length ? ` (${humanizeModelSlugs(win.meter)})` : "";
+    const out = [];
+    if (left !== null) out.push([`${label} window${scope}`, `${Math.round(left)}% left · ${100 - Math.round(left)}% used`]);
+    if (win?.resetsAt) out.push([`${label} ${left === null ? "estimated reset" : "resets"}`, formatLocalStamp(win.resetsAt, true)]);
+    return out;
+  });
+  facts.push(["5h burn", `${fmtCompact(ws.last5hTokens)} · ${fmtUsd(ws.last5hCostUsd)}`]);
+  facts.push(["7d burn", `${fmtCompact(ws.last7dTokens)} · ${fmtUsd(ws.last7dCostUsd)}`]);
+  if (accountTip(p)) facts.push(["Account", accountTip(p)]);
+
+  const groups = groupList.map((g) => `
+    <div class="quota-group">
+      <h3>${escapeHtml(humanizeModelSlugs(g.name))}${g.account ? ` <span>${escapeHtml(g.account)}</span>` : ""}</h3>
+      ${[["5h", g.fiveHour], ["7d", g.weekly]].filter(([, w]) => w?.available).map(([label, w]) => {
+        const left = allowanceLeft(w);
+        const cd = formatResetCountdown(w.resetsAt);
+        return `
+          <div class="mini-meter">
+            <span>${label}</span>
+            ${meterHtml(left, `${g.name} ${label}`)}
+            <span class="tabular">${left === null ? "—" : `${Math.round(left)}%`}</span>
+            <span class="muted">${cd ? escapeHtml(cd.due ? "Reset due" : `resets in ${cd.text}`) : ""}</span>
+          </div>
+        `;
+      }).join("")}
+      ${asList(g.extra).filter(Boolean).slice(0, 3).map(extraRow).join("")}
+    </div>
+  `).join("");
+  const extras = !groupList.length && extraList.length
+    ? `<div class="quota-group"><h3>Other limits</h3>${extraList.slice(0, 4).map(extraRow).join("")}</div>`
     : "";
-  // With several groups, each main ring shows the tightest one: name it beside the window label
-  const scope = grouped && win?.meter ? `<span class="win-scope">· ${escapeHtml(humanizeModelSlugs(win.meter))}</span>` : "";
-  const meterHtml = !grouped && win?.meter ? `<div class="win-meter">${escapeHtml(win.meter)}</div>` : "";
+
+  const models = (Array.isArray(ws.topModels) ? ws.topModels.slice(0, 4) : []).map((m) => `
+    <button type="button" class="chip" data-jump-model="${escapeHtml(String(m.model).toLowerCase())}" data-fk="chip:${escapeHtml(`${p.id}:${m.model}`)}" title="${escapeHtml(`${m.model} — ${fmtCompact(m.tokens)} tokens · ${fmtExact(m.turns)} turns`)}">${modelHtml(m.model)}</button>
+  `).join("");
+
+  const warnings = [p.staleError, p.error].filter(Boolean)
+    .map((w) => `<p class="warn-line">${WARN_ICON}<span>${escapeHtml(humanizeModelSlugs(w))}</span></p>`).join("");
+  const note = typeof p.note === "string" && p.note && !p.note.startsWith("API-based usage") ? `<p class="quiet-note">${escapeHtml(humanizeModelSlugs(p.note))}</p>` : "";
+  const credits = p.codexCredits ? `<p class="quiet-note">Extra credits available</p>` : "";
 
   return `
-    <div class="win-row">
-      <div class="win-top">
-        <span class="win-label">
-          <span class="ring-key ${ringType === "outer" ? "ring-key-outer" : "ring-key-inner"} ${tone}"></span>
-          ${escapeHtml(label)}
-          ${scope}
-        </span>
-        <span class="win-pct">
-          ${used !== null ? `${leftRounded}% left · ${used}% used` : "Not reported"}
-        </span>
-      </div>
-      ${meterHtml}
-      ${resetHtml}
+    ${warnings}
+    <dl class="facts facts-grid">${facts.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join("")}</dl>
+    ${groups || extras ? `<div class="quota-groups">${groups}${extras}</div>` : ""}
+    ${models ? `<div class="chips" role="group" aria-label="Active models">${models}</div>` : ""}
+    ${note}${credits}
+  `;
+}
+
+function extraRow(ex) {
+  const left = Number.isFinite(ex.usedPercent) ? clampPct(100 - ex.usedPercent) : null;
+  return `
+    <div class="mini-meter">
+      <span title="${escapeHtml(ex.label)}">${escapeHtml(humanizeModelSlugs(ex.label))}</span>
+      ${meterHtml(left, String(ex.label ?? "Limit"))}
+      <span class="tabular">${left === null ? "—" : `${Math.round(left)}%`}</span>
+      <span class="muted"></span>
     </div>
   `;
 }
 
-function renderExtraRow(ex, expired) {
-  const left = typeof ex.usedPercent === "number" ? Math.round(Math.min(100, Math.max(0, 100 - ex.usedPercent))) : null;
-  const tone = expired ? "tone-muted" : toneForLeft(left);
-  return `
-    <div class="mini-bar-row">
-      <span title="${escapeHtml(ex.label)}">${escapeHtml(humanizeModelSlugs(ex.label).slice(0, 18))}</span>
-      <div class="meter-track ${tone}"><div class="meter-fill" style="width:${left ?? 0}%"></div></div>
-      <span class="tabular">${left === null ? "Not reported" : `${left}% left`}</span>
-    </div>
-  `;
+/** A row with no reading, no account and no recorded usage is an agent that node does not run. */
+function isIdleRow(p) {
+  const ws = p.windowStats || {};
+  if (p.billingKind === "api") return !finiteNum(ws.last30dTurns) && !p.refreshing;
+  return !String(p.agent).startsWith(AGY_PROFILE_PREFIX)
+    && !p.fiveHour?.available && !p.weekly?.available
+    && !p.account && !p.staleError && !p.refreshing
+    && !finiteNum(ws.last30dTurns) && !finiteNum(ws.last7dTurns);
 }
 
 function renderQuotas(payload) {
   const grid = document.getElementById("quota-grid");
+  const apiWrap = document.getElementById("quota-api");
   const sub = document.getElementById("quota-subtitle");
-  const fetchedEl = document.getElementById("quota-fetched-at");
+  sub.hidden = Boolean(payload.liveProbesEnabled);
+  sub.textContent = payload.liveProbesEnabled ? "" : "Live checks are off. Showing local log estimates only.";
+  renderSynced();
 
-  sub.textContent = payload.liveProbesEnabled
-    ? "Live CLI limits with local log fallback"
-    : "Local log estimates only · live checks are off";
-  fetchedEl.textContent = payload.fetchedAt ? `Updated ${formatLocalStamp(payload.fetchedAt)}` : "";
+  const nodes = payload.nodes || [];
+  const roles = nodes.map((n) => n.role);
+  const nodeName = (p) => shortNodeName(p.nodeName, p.nodeRole, roles);
+  const providers = asList(payload.providers).filter(Boolean).sort((a, b) => quotaOrder(a) - quotaOrder(b));
+  // Idle rows collapse into one note, unless that would leave nothing at all to show
+  let idle = providers.filter(isIdleRow);
+  if (idle.length === providers.length) idle = [];
+  const api = providers.filter((p) => p.billingKind === "api" && !idle.includes(p));
+  const plans = providers.filter((p) => p.billingKind !== "api" && !idle.includes(p));
 
-  const providers = payload.providers || [];
-  if (!providers.length) {
-    grid.innerHTML = `<div class="card empty-state">No agents detected on this node filter.</div>`;
-    return;
-  }
-
-  const showNodeBadge = state.node === "all" && (payload.nodes?.length || 0) > 1;
-
-  grid.innerHTML = providers.map((p) => {
-    const isApiCard = p.billingKind === "api";
-    const sourceText = p.source === "live_cli"
-      ? "Live CLI"
-      : p.source === "cached_cli"
-        ? "Cached CLI"
-        : isApiCard
-          ? ""
-          : p.source === "local_log" ? "Local log" : "Local est.";
-    const srcBadge = sourceText ? `<span class="meta-text">${sourceText}</span>` : "";
-    // API / BYOK cards carry exactly one billing label
-    const byokBadge = isApiCard ? `<span class="badge">API / BYOK</span>` : "";
-    const checkingBadge = p.refreshing ? `<span class="badge badge-checking">Checking…</span>` : "";
-    const showPlan = p.plan
-      && p.plan.toLowerCase() !== p.name.toLowerCase()
-      && !(isApiCard && /^(api|omp cache)/i.test(p.plan));
-    const planBadge = showPlan ? `<span class="quota-plan">${escapeHtml(p.plan)}</span>` : "";
-    const nodeBadge = showNodeBadge ? `<span class="badge">${escapeHtml(p.nodeRole.toUpperCase())}</span>` : "";
-
-    const weeklyLeft = allowanceLeft(p.weekly);
-    const fiveHourShown = weeklyLeft === 0 && p.fiveHour?.available
+  const rows = plans.map((p, i) => {
+    const id = String(p.id);
+    const open = state.openQuotas.has(id);
+    const title = quotaTitle(p);
+    const fresh = quotaFreshness(p, nodes);
+    const subline = [nodeName(p), fresh, accountLabel(p)].filter(Boolean).join(" · ");
+    // An exhausted week blocks the short window too
+    const fiveHour = allowanceLeft(p.weekly) === 0 && p.fiveHour?.available
       ? { ...p.fiveHour, usedPercent: 100, remainingPercent: 0 }
       : p.fiveHour;
+    return `
+      <tbody class="quota-item${open ? " is-open" : ""}">
+        <tr class="quota-row" data-quota="${escapeHtml(id)}">
+          <th scope="row">
+            <button type="button" class="quota-toggle" aria-expanded="${open}" aria-controls="quota-detail-${i}" data-fk="quota:${escapeHtml(id)}">
+              ${brandIcon(p.agent)}
+              <span class="quota-id">
+                <span class="quota-title">${escapeHtml(title)}</span>
+                <span class="quota-sub" title="${escapeHtml(accountTip(p))}">${escapeHtml(subline)}${p.staleError || p.error ? `<span class="quota-flag" title="Probe warning, expand for details">${WARN_ICON}<span class="sr-only">Has a probe warning</span></span>` : ""}</span>
+              </span>
+              ${CHEVRON}
+            </button>
+          </th>
+          ${quotaCell("5h left", fiveHour, title)}
+          ${quotaCell("Weekly left", p.weekly, title)}
+        </tr>
+        <tr class="quota-detail" id="quota-detail-${i}"${open ? "" : " hidden"}>
+          <td colspan="3">${open ? quotaDetailHtml(p, fiveHour) : ""}</td>
+        </tr>
+      </tbody>
+    `;
+  }).join("");
 
-    const isExpired = Boolean(p.expiredSnapshot);
-    const mainBodyHtml = isApiCard
-      ? renderApiHarnessBody(p)
-      : `
-        <div class="quota-body">
-          ${renderDualRingSvg(p.weekly, fiveHourShown, isExpired)}
-          <div class="quota-windows">
-            ${renderWindowLine("Weekly", p.weekly, "outer", isExpired, p.groups?.length > 0)}
-            ${renderWindowLine("5-hour", fiveHourShown, "inner", isExpired, p.groups?.length > 0)}
-          </div>
-        </div>
-      `;
+  const idleNote = idle.length
+    ? `<p class="quiet-note">No account or activity yet: ${escapeHtml(idle.map((p) => `${agentLabel(p.agent)} on ${nodeName(p)}`).join(", "))}.</p>`
+    : "";
+  swapHtml(grid, plans.length
+    ? `<div class="panel">
+        <table class="quota-table">
+          <caption class="sr-only">Subscription quota remaining per account</caption>
+          <thead><tr><th scope="col">Account</th><th scope="col">5h left</th><th scope="col">Weekly left</th></tr></thead>
+          ${rows}
+        </table>
+      </div>${idleNote}`
+    : `<div class="panel empty-state">No subscription accounts detected on this node filter.</div>`);
 
-    const groupsHtml = (!isApiCard && p.groups && p.groups.length > 0)
-      ? `<div class="quota-groups">
-          ${p.groups.map((g) => {
-            const bars = [
-              { lbl: "5h", w: g.fiveHour },
-              { lbl: "7d", w: g.weekly },
-            ].filter((x) => x.w && x.w.available);
-            const gExtra = (g.extra || []).slice(0, 2);
-            if (!bars.length && !gExtra.length) return "";
-            const cells = [
-              { lbl: "5h", w: g.fiveHour },
-              { lbl: "7d", w: g.weekly },
-            ].map(({ lbl, w }) => {
-              if (!w?.available) return `<span></span>`;
-              const left = allowanceLeft(w);
-              const leftRounded = left === null ? null : Math.round(left);
-              const tone = isExpired ? "tone-muted" : toneForLeft(left);
-              const cd = formatResetCountdown(w.resetsAt);
-              const reset = !cd ? "" : cd.due ? " · window elapsed" : ` · resets in ${cd.text}`;
-              const value = leftRounded === null ? "n/a" : `${leftRounded}%`;
+  swapHtml(apiWrap, api.length ? apiUsageHtml(api, nodeName) : "");
+}
+
+/** API / BYOK harnesses have no quota window, so they report usage only. */
+function apiUsageHtml(api, nodeName) {
+  return `
+    <div class="api-usage">
+      <h2>API &amp; BYOK usage</h2>
+      <div class="panel">
+        <table class="api-table">
+          <thead><tr><th scope="col">Account</th><th scope="col">Spend</th><th scope="col">Tokens &amp; turns</th><th scope="col">Top models</th></tr></thead>
+          <tbody>
+            ${api.map((p) => {
+              const ws = p.windowStats || {};
+              const scope = ws.apiScope === "all" ? "All-time" : "30d";
+              const providers = asList(ws.activeProviders).map(fmtProvider).join(", ");
+              const models = (Array.isArray(ws.topModels) ? ws.topModels.slice(0, 3) : []);
+              const subline = [nodeName(p), accountLabel(p), providers].filter(Boolean).join(" · ");
               return `
-                <div class="group-meter" title="${escapeHtml(`${lbl}: ${value} left${reset}`)}">
-                  <span>${lbl}</span>
-                  <div class="meter-track ${tone}" role="meter" aria-label="${escapeHtml(g.name)} ${lbl} remaining" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${leftRounded ?? 0}" aria-valuetext="${escapeHtml(`${value} left${reset}`)}">
-                    <div class="meter-fill" style="width:${leftRounded ?? 0}%"></div>
-                  </div>
-                  <span class="tabular">${value}</span>
-                </div>
+                <tr>
+                  <th scope="row">
+                    <span class="api-account">
+                      ${brandIcon(p.agent)}
+                      <span class="quota-id">
+                        <span class="quota-title">${escapeHtml(quotaTitle(p))}</span>
+                        <span class="quota-sub" title="${escapeHtml(accountTip(p))}">${escapeHtml(subline)}</span>
+                      </span>
+                    </span>
+                  </th>
+                  <td data-label="${scope} spend"><strong>${fmtUsd(ws.last30dCostUsd)}</strong></td>
+                  <td data-label="${scope} tokens"><span class="api-metric"><strong>${fmtCompact(ws.last30dTokens)}</strong><span class="muted">${plural(ws.last30dTurns, "turn")}</span></span></td>
+                  <td data-label="Top models">
+                    <span class="chips">${models.length
+                      ? models.map((m) => `<button type="button" class="chip" data-jump-model="${escapeHtml(String(m.model).toLowerCase())}" data-fk="chip:${escapeHtml(`${p.id}:${m.model}`)}" title="${escapeHtml(m.model)}">${modelHtml(m.model)}</button>`).join("")
+                      : `<span class="muted">None recorded</span>`}</span>
+                  </td>
+                </tr>
               `;
-            }).join("");
-            return `
-              <div class="quota-group-block">
-                <div class="quota-group-line">
-                  <div class="quota-group-id">
-                    <span class="quota-group-name">${escapeHtml(humanizeModelSlugs(g.name))}</span>
-                    ${g.account ? `<span class="quota-group-acc" title="${escapeHtml(g.account)}">${escapeHtml(g.account)}</span>` : ""}
-                  </div>
-                  ${cells}
-                </div>
-                ${gExtra.map((ex) => renderExtraRow(ex, isExpired)).join("")}
-              </div>
-            `;
-          }).join("")}
-        </div>`
-      : "";
-
-    const extraHtml = (!isApiCard && !(p.groups && p.groups.length > 0) && p.extra && p.extra.length > 0)
-      ? `<div class="quota-groups">
-          ${p.extra.slice(0, 3).map((ex) => renderExtraRow(ex, isExpired)).join("")}
-        </div>`
-      : "";
-
-    const ws = p.windowStats || {};
-    const topModels = Array.isArray(ws.topModels) ? ws.topModels.slice(0, 3) : [];
-    const activeModelsHtml = topModels.length > 0
-      ? `<div class="quota-models" aria-label="Active models">
-          ${topModels.map((m) => `<button type="button" class="quota-model-chip" data-filter-model="${escapeHtml(String(m.model).toLowerCase())}" title="Filter dashboard by ${escapeHtml(m.model)} (${fmtCompact(m.tokens)} tokens · ${fmtExact(m.turns)} turns)">${modelHtml(m.model)}</button>`).join("")}
-        </div>`
-      : "";
-    const staleHtml = p.staleError ? `<div class="quota-stale-warn"><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 2 14.5 13.5h-13ZM8 6.5v3.2M8 11.6v.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>${escapeHtml(p.staleError)}</span></div>` : "";
-    // The generic "API-based usage" note repeats the badge and the model chips
-    const showNote = p.note && !(isApiCard && p.note.startsWith("API-based usage"));
-    const noteHtml = showNote ? `<div class="quota-note">${escapeHtml(humanizeModelSlugs(p.note))}</div>` : "";
-    const creditsHtml = p.codexCredits ? `<div class="quota-note">Extra credits available</div>` : "";
-
-    return `
-      <article class="card quota-card">
-        <div class="quota-card-head">
-          <div class="quota-title-wrap">
-            <span class="quota-title">${escapeHtml(p.name)}</span>
-            ${planBadge}
-            ${nodeBadge}
-          </div>
-          <div class="quota-head-right">
-            ${checkingBadge}
-            ${srcBadge}
-            ${byokBadge}
-          </div>
-        </div>
-
-        ${renderAccountBar(p.account, p.billingKind)}
-        ${mainBodyHtml}
-        ${creditsHtml}
-        ${groupsHtml}
-        ${extraHtml}
-        ${staleHtml}
-        ${noteHtml}
-        ${activeModelsHtml}
-
-        <div class="quota-foot">
-          <span>5h burn <strong class="tabular">${fmtCompact(ws.last5hTokens)}</strong> · <span class="tabular">${fmtUsd(ws.last5hCostUsd)}</span></span>
-          <span>7d <strong class="tabular">${fmtCompact(ws.last7dTokens)}</strong> · <span class="tabular">${fmtUsd(ws.last7dCostUsd)}</span></span>
-        </div>
-      </article>
-    `;
-  }).join("");
-}
-
-// ---------------------------------------------------------------------------
-// Rendering: KPI Tiles, Budget & PC/VPS Split
-// ---------------------------------------------------------------------------
-function renderKpis(totals, budget, byNode) {
-  const grid = document.getElementById("kpi-grid");
-  const allIn = totals.allInputTokens || 0;
-  const cacheWritePct = allIn > 0 ? ((totals.cacheWriteTokens / allIn) * 100).toFixed(1) : "0.0";
-  const reasonPct = totals.outputTokens > 0 ? ((totals.reasoningTokens / totals.outputTokens) * 100).toFixed(1) : "0.0";
-
-  const tiles = [
-    {
-      label: "Total tokens",
-      value: fmtCompact(totals.totalTokens),
-      title: `${fmtExact(totals.totalTokens)} tokens`,
-      notes: [
-        `${fmtExact(totals.turns)} turns · ${fmtExact(totals.sessions)} sessions`,
-        `${fmtExact(totals.projects)} active project${totals.projects === 1 ? "" : "s"}`,
-      ],
-    },
-    {
-      label: "Input tokens",
-      value: fmtCompact(allIn),
-      title: `${fmtExact(allIn)} total input (${fmtExact(totals.inputTokens)} fresh)`,
-      notes: [
-        `${totals.cacheHitPercent}% cache reads (${fmtCompact(totals.cacheReadTokens)})`,
-        totals.cacheWriteTokens > 0 ? `${cacheWritePct}% cache writes (${fmtCompact(totals.cacheWriteTokens)})` : `${fmtCompact(totals.inputTokens)} fresh uncached`,
-      ],
-    },
-    {
-      label: "Output tokens",
-      value: fmtCompact(totals.outputTokens),
-      title: `${fmtExact(totals.outputTokens)} output tokens`,
-      notes: [
-        totals.reasoningTokens > 0 ? `${reasonPct}% reasoning (${fmtCompact(totals.reasoningTokens)})` : "Standard generation",
-      ],
-    },
-    {
-      label: "Estimated spending",
-      value: fmtUsd(totals.totalCostUsd),
-      title: `API billed: ${fmtUsd(totals.billedCostUsd)} · Plan equivalent: ${fmtUsd(totals.planEquivalentUsd)}`,
-      notes: [
-        `Plan-equiv: ${fmtUsd(totals.planEquivalentUsd)} · API billed: ${fmtUsd(totals.billedCostUsd)}`,
-        totals.unpricedTurns > 0 ? `${fmtExact(totals.unpricedTurns)} unpriced turns` : "All active models priced",
-      ],
-    },
-  ];
-
-  grid.innerHTML = tiles.map((t) => `
-    <div class="kpi-tile">
-      <span class="kpi-label">${escapeHtml(t.label)}</span>
-      <span class="kpi-value" title="${escapeHtml(t.title)}">${escapeHtml(t.value)}</span>
-      <div class="kpi-notes">
-        ${t.notes.map((n) => `<span>${escapeHtml(n)}</span>`).join("")}
+            }).join("")}
+          </tbody>
+        </table>
       </div>
-    </div>
-  `).join("");
-
-  // Budget bar
-  const bWrap = document.getElementById("budget-bar-container");
-  const items = [];
-  if (budget?.monthly?.limitUsd) items.push({ title: "Monthly spend budget (month to date)", ...budget.monthly });
-  if (budget?.daily?.limitUsd) items.push({ title: "Daily spend budget (today)", ...budget.daily });
-
-  if (!items.length) {
-    bWrap.hidden = true;
-    bWrap.innerHTML = "";
-  } else {
-    bWrap.hidden = false;
-    bWrap.innerHTML = `
-      <div class="card budget-card">
-        ${items.map((b) => {
-          const cls = b.state === "reached" ? "budget-reached" : b.state === "near" ? "budget-near" : "budget-under";
-          const pct = Number(b.percent);
-          const barPct = Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
-          const rawPct = Number(b.rawPercent ?? b.percent);
-          const shownPct = Number.isFinite(rawPct) ? rawPct : 0;
-          return `
-            <div class="budget-item">
-              <div class="budget-top">
-                <span><strong>${escapeHtml(b.title)}</strong></span>
-                <span class="tabular">${fmtUsd(b.spentUsd)} of ${fmtUsd(b.limitUsd)} (${shownPct}%)</span>
-              </div>
-              <div class="budget-bar" role="meter" aria-label="${escapeHtml(b.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(barPct)}">
-                <div class="budget-fill ${cls}" style="width:${barPct}%"></div>
-              </div>
-            </div>
-          `;
-        }).join("")}
-      </div>
-    `;
-  }
-
-  // PC vs VPS comparison strip when viewing All Nodes with >= 2 nodes
-  const splitEl = document.getElementById("node-split-container");
-  if (state.node === "all" && byNode && byNode.length > 1) {
-    const grand = byNode.reduce((acc, n) => acc + n.totalTokens, 0);
-    splitEl.hidden = false;
-    splitEl.innerHTML = `
-      <div class="card node-split-card">
-        <span class="meta-text">Device split</span>
-        ${byNode.map((n, i) => {
-          const pct = grand > 0 ? ((n.totalTokens / grand) * 100).toFixed(1) : "0.0";
-          return `
-            <div class="node-split-item tabular">
-              <span class="swatch" style="background:${SERIES_COLORS[i % SERIES_COLORS.length]}"></span>
-              <strong>${escapeHtml(n.name)}</strong>
-              <span>${fmtCompact(n.totalTokens)} (${pct}%)</span>
-              <span class="meta-text">${fmtUsd(n.costUsd)}</span>
-            </div>
-          `;
-        }).join("")}
-      </div>
-    `;
-  } else {
-    splitEl.hidden = true;
-    splitEl.innerHTML = "";
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Rendering: Models Used & Distribution (Donut + Provider Mix + Composition)
-// ---------------------------------------------------------------------------
-function setModelFilter(modelKey) {
-  const next = (modelKey || "all").toLowerCase();
-  state.model = state.model === next && next !== "all" ? "all" : next;
-  const sel = document.getElementById("select-model");
-  if (sel) sel.value = state.model;
-  void loadDashboard();
-}
-
-function renderModelInsights(byModel, byProvider, availableModels) {
-  // Colours come from the unfiltered model list so click-filtering never repaints
-  modelColorMap = familyColors(availableModels, (m) => m.key, (m) => modelFamily(m.key));
-
-  // 1. Sync Model Filter dropdown & active clear chip
-  const sel = document.getElementById("select-model");
-  if (sel) {
-    const opts = [
-      `<option value="all">All models (${availableModels.length})</option>`,
-      ...availableModels.map((m) => `<option value="${escapeHtml(m.key)}" title="${escapeHtml(m.name)}">${escapeHtml(modelText(m.name))}</option>`),
-    ];
-    sel.innerHTML = opts.join("");
-    if (state.model !== "all" && !availableModels.some((m) => m.key === state.model)) {
-      state.model = "all";
-    }
-    sel.value = state.model;
-  }
-
-  const clearBtn = document.getElementById("btn-clear-model-filter");
-  const clearLbl = document.getElementById("active-model-filter-label");
-  if (state.model !== "all") {
-    const matched = availableModels.find((m) => m.key === state.model);
-    const rawName = matched ? matched.name : state.model;
-    clearLbl.textContent = `Model: ${modelText(rawName)}`;
-    clearBtn.title = `Clear filter: ${rawName}`;
-    clearBtn.hidden = false;
-  } else {
-    clearBtn.hidden = true;
-  }
-
-  const donutStage = document.getElementById("model-donut-stage");
-  const donutMeta = document.getElementById("model-donut-meta");
-  const providerStage = document.getElementById("provider-mix-stage");
-  const barsList = document.getElementById("model-bars-list");
-
-  const isCost = state.metric === "cost";
-  const valOf = (m) => (isCost ? Number(m.costUsd || 0) : Number(m.totalTokens || 0));
-  const fmtMetric = (v) => (isCost ? fmtUsd(v) : fmtCompact(v));
-
-  const ranked = [...byModel].sort((a, b) => valOf(b) - valOf(a) || b.totalTokens - a.totalTokens);
-  const totalVal = ranked.reduce((acc, m) => acc + valOf(m), 0);
-
-  donutMeta.textContent = `${ranked.length} active model${ranked.length === 1 ? "" : "s"}`;
-
-  if (!ranked.length || totalVal <= 0) {
-    donutStage.innerHTML = `<div class="empty-state" style="grid-column:1/-1;padding:28px 12px">No model activity in this window.</div>`;
-    providerStage.innerHTML = "";
-    barsList.innerHTML = `<div class="empty-state" style="padding:28px 12px">No model usage recorded for this filter.</div>`;
-    return;
-  }
-
-  // 2. Build Donut Slices (Top 6 + Other)
-  const topSix = ranked.slice(0, DONUT_SLICES);
-  const restModels = ranked.slice(DONUT_SLICES);
-  const otherVal = restModels.reduce((acc, m) => acc + valOf(m), 0);
-
-  const slices = topSix
-    .map((m) => ({
-      key: m.key,
-      label: modelText(m.name),
-      html: modelHtml(m.name),
-      raw: m.name,
-      val: valOf(m),
-      pct: totalVal > 0 ? (valOf(m) / totalVal) * 100 : 0,
-      color: modelColor(m.key),
-      isOther: false,
-    }))
-    .filter((s) => s.val > 0);
-
-  if (otherVal > 0) {
-    slices.push({
-      key: "__other__",
-      label: `Other (${restModels.length})`,
-      html: `<span class="model-name">Other (${restModels.length})</span>`,
-      raw: restModels.map((m) => m.name).join(", "),
-      val: otherVal,
-      pct: (otherVal / totalVal) * 100,
-      color: OTHER_COLOR,
-      isOther: true,
-    });
-  }
-
-  let offsetAcc = 0;
-  const radius = 68;
-  const circlesSvg = slices.map((s, idx) => {
-    // Small gap keeps neighbouring shades of one family distinct
-    const dash = Math.max(0.4, slices.length > 1 ? s.pct - 0.5 : s.pct);
-    const segOffset = -offsetAcc;
-    offsetAcc += s.pct;
-    const isSelected = state.model !== "all" && state.model === s.key;
-    const isDimmed = state.model !== "all" && state.model !== s.key;
-    return `
-      <circle
-        class="donut-slice${isSelected ? " is-active" : ""}${isDimmed ? " is-dimmed" : ""}"
-        data-slice-idx="${idx}"
-        data-model-key="${escapeHtml(s.key)}"
-        cx="92" cy="92" r="${radius}"
-        fill="none"
-        stroke="${s.color}"
-        stroke-width="19"
-        pathLength="100"
-        stroke-dasharray="${dash.toFixed(2)} 100"
-        stroke-dashoffset="${segOffset.toFixed(2)}"
-        transform="rotate(-90 92 92)"
-      ><title>${escapeHtml(s.raw)}: ${fmtMetric(s.val)} (${s.pct.toFixed(1)}%)</title></circle>
-    `;
-  }).join("");
-
-  const activeSlice = state.model !== "all" ? slices.find((s) => s.key === state.model) : null;
-  const defaultCenterVal = activeSlice ? fmtMetric(activeSlice.val) : fmtMetric(totalVal);
-  const defaultCenterLbl = activeSlice
-    ? activeSlice.label
-    : `${ranked.length} model${ranked.length === 1 ? "" : "s"}`;
-  const defaultCenterSub = activeSlice ? `${activeSlice.pct.toFixed(1)}%` : "";
-
-  donutStage.innerHTML = `
-    <div class="donut-wrap">
-      <svg class="donut-svg" viewBox="0 0 184 184" role="img" aria-label="Model share donut chart">
-        <circle cx="92" cy="92" r="${radius}" fill="none" stroke="var(--surface-subtle)" stroke-width="19"/>
-        ${circlesSvg}
-      </svg>
-      <div class="donut-center">
-        <span class="donut-center-val" id="donut-center-val">${escapeHtml(defaultCenterVal)}</span>
-        <span class="donut-center-lbl" id="donut-center-lbl">${escapeHtml(defaultCenterLbl)}</span>
-        <span class="donut-center-sub" id="donut-center-sub">${escapeHtml(defaultCenterSub)}</span>
-      </div>
-    </div>
-    <div class="donut-legend">
-      ${slices.map((s, idx) => `
-        <button
-          type="button"
-          class="donut-legend-row${s.isOther ? " is-other" : ""}"
-          data-slice-idx="${idx}"
-          data-model-key="${escapeHtml(s.key)}"
-          aria-pressed="${state.model === s.key}"
-          ${s.isOther ? "disabled" : ""}
-        >
-          <span class="swatch" style="background:${s.color}"></span>
-          <span class="donut-legend-name" title="${escapeHtml(s.raw)}">${s.html}</span>
-          <span class="donut-legend-val">${escapeHtml(fmtMetric(s.val))}</span>
-          <span class="donut-legend-pct">${s.pct.toFixed(1)}%</span>
-        </button>
-      `).join("")}
     </div>
   `;
-
-  // Dynamic hover preview inside donut center + click-to-filter
-  const cVal = document.getElementById("donut-center-val");
-  const cLbl = document.getElementById("donut-center-lbl");
-  const cSub = document.getElementById("donut-center-sub");
-  donutStage.querySelectorAll("[data-slice-idx]").forEach((el) => {
-    const s = slices[Number(el.dataset.sliceIdx)];
-    if (!s) return;
-    el.addEventListener("pointerenter", () => {
-      cVal.textContent = fmtMetric(s.val);
-      cLbl.textContent = s.label;
-      cSub.textContent = `${s.pct.toFixed(1)}%`;
-    });
-    el.addEventListener("pointerleave", () => {
-      cVal.textContent = defaultCenterVal;
-      cLbl.textContent = defaultCenterLbl;
-      cSub.textContent = defaultCenterSub;
-    });
-    if (!s.isOther) {
-      el.addEventListener("click", () => setModelFilter(s.key));
-    }
-  });
-
-  // 3. Provider Concentration Strip
-  const provVal = (p) => (isCost ? Number(p.costUsd || 0) : Number(p.totalTokens || 0));
-  const provSorted = [...byProvider].sort((a, b) => provVal(b) - provVal(a));
-  const provTotal = provSorted.reduce((acc, p) => acc + provVal(p), 0);
-  // Shade order follows provider name so it holds still when the metric changes
-  const provColors = familyColors(
-    [...provSorted].sort((a, b) => String(a.provider).localeCompare(String(b.provider))),
-    (p) => p.provider,
-    (p) => providerFamily(p.provider),
-  );
-  if (provSorted.length > 0 && provTotal > 0) {
-    providerStage.innerHTML = `
-      <div class="provider-mix-head">
-        <span><strong>Provider mix</strong> ${isCost ? "by spend" : "by tokens"}</span>
-        <span>${provSorted.length} provider${provSorted.length === 1 ? "" : "s"}</span>
-      </div>
-      <div class="provider-bar" role="img" aria-label="Provider usage distribution">
-        ${provSorted.map((p) => {
-          const pct = (provVal(p) / provTotal) * 100;
-          if (pct <= 0) return "";
-          const col = provColors.get(p.provider);
-          return `<div class="provider-bar-seg" style="width:${pct.toFixed(2)}%;background:${col}" title="${escapeHtml(fmtProvider(p.provider))}: ${fmtMetric(provVal(p))} (${pct.toFixed(1)}%)"></div>`;
-        }).join("")}
-      </div>
-      <div class="provider-legend">
-        ${provSorted.slice(0, 5).map((p) => {
-          const pct = (provVal(p) / provTotal) * 100;
-          const col = provColors.get(p.provider);
-          return `
-            <span class="provider-legend-item">
-              <span class="swatch" style="background:${col}"></span>
-              <strong>${escapeHtml(fmtProvider(p.provider))}</strong>
-              <span>${pct.toFixed(1)}% · ${fmtExact(p.modelsCount)} model${Number(p.modelsCount) === 1 ? "" : "s"}</span>
-            </span>
-          `;
-        }).join("")}
-      </div>
-    `;
-  } else {
-    providerStage.innerHTML = "";
-  }
-
-  // 4. Ranked Top Models & Token Composition Bars
-  const visibleCount = state.showAllModels ? ranked.length : Math.min(6, ranked.length);
-  const shownModels = ranked.slice(0, visibleCount);
-  const maxMetric = Math.max(...shownModels.map(valOf), 1e-6);
-
-  barsList.innerHTML = shownModels.map((m) => {
-    const primaryVal = valOf(m);
-    const sharePct = totalVal > 0 ? (primaryVal / totalVal) * 100 : 0;
-    const barScalePct = Math.max(4, (primaryVal / maxMetric) * 100);
-    const totTok = Math.max(1, m.totalTokens || 0);
-    const freshPct = (m.inputTokens / totTok) * 100;
-    const cacheReadPct = (m.cacheReadTokens / totTok) * 100;
-    const cacheWritePct = (m.cacheWriteTokens / totTok) * 100;
-    const outPct = (m.outputTokens / totTok) * 100;
-    const swatch = modelColor(m.key);
-    const compTitle = `Fresh: ${fmtExact(m.inputTokens)} · Cache read: ${fmtExact(m.cacheReadTokens)} · Cache write: ${fmtExact(m.cacheWriteTokens)} · Output: ${fmtExact(m.outputTokens)}`;
-    const primaryLabel = isCost ? fmtUsd(m.costUsd) : fmtCompact(m.totalTokens);
-    const secondaryLabel = isCost ? fmtCompact(m.totalTokens) : fmtUsd(m.costUsd);
-
-    return `
-      <button
-        type="button"
-        class="model-bar-item"
-        data-model-filter="${escapeHtml(m.key)}"
-        aria-pressed="${state.model === m.key}"
-        title="Click to filter dashboard by ${escapeHtml(m.name)}"
-      >
-        <div class="model-bar-top">
-          <div class="model-bar-label">
-            <span class="swatch" style="background:${swatch}"></span>
-            ${modelHtml(m.name)}
-            ${m.subtitle ? `<span class="model-bar-provider">${escapeHtml(fmtProvider(m.subtitle))}</span>` : ""}
-          </div>
-          <div class="model-bar-nums">
-            <strong>${escapeHtml(primaryLabel)}</strong>
-            <span class="meta-text">${escapeHtml(secondaryLabel)}</span>
-            <span class="meta-text">${sharePct.toFixed(1)}%</span>
-          </div>
-        </div>
-        <div class="model-comp-track" title="${escapeHtml(compTitle)}">
-          <div class="model-comp-fill" style="width:${barScalePct.toFixed(1)}%">
-            ${cacheReadPct > 0 ? `<div class="model-comp-seg comp-cache-read" style="width:${cacheReadPct.toFixed(2)}%"></div>` : ""}
-            ${cacheWritePct > 0 ? `<div class="model-comp-seg comp-cache-write" style="width:${cacheWritePct.toFixed(2)}%"></div>` : ""}
-            ${freshPct > 0 ? `<div class="model-comp-seg comp-fresh" style="width:${freshPct.toFixed(2)}%"></div>` : ""}
-            ${outPct > 0 ? `<div class="model-comp-seg comp-output" style="width:${outPct.toFixed(2)}%"></div>` : ""}
-          </div>
-        </div>
-        <div class="model-bar-meta">
-          <span>${fmtExact(m.turns)} turns · ${fmtCompact(m.avgTokensPerTurn || 0)}/turn</span>
-          <span>${Number(m.cacheHitPercent) || 0}% cache hit · ${fmtCompact(m.outputTokens)} out</span>
-        </div>
-      </button>
-    `;
-  }).join("") + (ranked.length > 6
-    ? `<div class="model-expand-wrap">
-        <button type="button" class="btn btn-sm btn-ghost" id="btn-toggle-all-models">
-          ${state.showAllModels ? "Show top 6" : `Show all ${ranked.length} models`}
-        </button>
-      </div>`
-    : "");
-
-  barsList.querySelectorAll("[data-model-filter]").forEach((btn) => {
-    btn.addEventListener("click", () => setModelFilter(btn.dataset.modelFilter));
-  });
-  document.getElementById("btn-toggle-all-models")?.addEventListener("click", () => {
-    state.showAllModels = !state.showAllModels;
-    if (state.dashboard) {
-      renderModelInsights(state.dashboard.byModel || [], state.dashboard.byProvider || [], state.dashboard.availableModels || []);
-    }
-  });
 }
 
 // ---------------------------------------------------------------------------
-// Rendering: Interactive Stacked SVG Bar Chart (Zero external chart library)
+// Rendering: Usage (billing split, activity, budget, device split)
 // ---------------------------------------------------------------------------
+function renderActiveFilters() {
+  const nodes = state.dashboard?.nodes || [];
+  const node = nodes.find((n) => n.id === state.node);
+  const nodeName = node ? shortNodeName(node.name, node.role, nodes.map((n) => n.role)) : state.node;
+  const chips = [
+    state.node === "all" ? null : ["node", `Node: ${nodeName}`],
+    state.agent === "all" ? null : ["agent", `Agent: ${agentLabel(state.agent)}`],
+    state.model === "all" ? null : ["model", `Model: ${modelText(state.model)}`],
+  ].filter(Boolean);
+  document.querySelectorAll("[data-active-filters]").forEach((el) => {
+    swapHtml(el, chips.map(([key, text]) => `
+      <button type="button" class="filter-chip" data-clear="${key}" data-fk="clear:${key}">${escapeHtml(text)}<span aria-hidden="true">✕</span><span class="sr-only">, remove filter</span></button>
+    `).join(""));
+  });
+  const count = chips.length
+    + (state.interval === "auto" ? 0 : 1)
+    + (state.metric === "tokens" ? 0 : 1)
+    + (state.chartStyle === "single" ? 0 : 1);
+  const badge = document.getElementById("filters-badge");
+  badge.hidden = !count;
+  badge.textContent = count ? String(count) : "";
+}
+
+function renderKpis(totals, budget, byNode) {
+  const unpriced = finiteNum(totals.unpricedTurns);
+  swapHtml(document.getElementById("kpi-grid"), `
+    <div class="hero-split">
+      <div class="hero-cell">
+        <span class="hero-label">API billed</span>
+        <span class="hero-value">${fmtUsd(totals.billedCostUsd)}</span>
+      </div>
+      <div class="hero-cell">
+        <span class="hero-label">Plan equivalent</span>
+        <span class="hero-value">${fmtUsd(totals.planEquivalentUsd)}</span>
+        <span class="hero-note">Estimated API value only</span>
+        ${unpriced > 0
+          ? `<span class="hero-warn">${WARN_ICON}${plural(unpriced, "unpriced turn")}</span>`
+          : `<span class="hero-note">All active models priced</span>`}
+      </div>
+    </div>
+    <div class="activity-row">
+      <div>
+        <span class="hero-label">Total tokens</span>
+        <span class="activity-value" title="${fmtExact(totals.totalTokens)} tokens">${fmtCompact(totals.totalTokens)}</span>
+      </div>
+      <div class="activity-facts">
+        <span>${plural(totals.turns, "turn")} · ${plural(totals.sessions, "session")}</span>
+        <span class="muted" title="${escapeHtml(`${fmtExact(totals.allInputTokens)} input (${fmtExact(totals.inputTokens)} fresh, ${fmtExact(totals.cacheReadTokens)} cache read, ${fmtExact(totals.cacheWriteTokens)} cache write) · ${fmtExact(totals.reasoningTokens)} reasoning`)}">${clampPct(totals.cacheHitPercent)}% cache hit · ${fmtCompact(totals.outputTokens)} output</span>
+      </div>
+    </div>
+  `);
+
+  // Budget meters
+  const bWrap = document.getElementById("budget-bar-container");
+  const items = [];
+  if (budget?.monthly?.limitUsd) items.push({ title: "Month to date", ...budget.monthly });
+  if (budget?.daily?.limitUsd) items.push({ title: "Today", ...budget.daily });
+  bWrap.hidden = !items.length;
+  swapHtml(bWrap, items.map((b) => {
+    const tone = b.state === "reached" ? "tone-danger" : b.state === "near" ? "tone-warn" : "tone-neutral";
+    const stateText = b.state === "reached" ? " · budget reached" : b.state === "near" ? " · near budget" : "";
+    const barPct = clampPct(b.percent);
+    const shownPct = finiteNum(b.rawPercent ?? b.percent);
+    return `
+      <div class="budget-item">
+        <div class="budget-top">
+          <span><strong>${escapeHtml(b.title)}</strong>${stateText}</span>
+          <span class="tabular">${fmtUsd(b.spentUsd)} of ${fmtUsd(b.limitUsd)} (${shownPct}%)</span>
+        </div>
+        <div class="meter ${tone}" role="meter" aria-label="${escapeHtml(b.title)} budget" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(barPct)}"><i style="width:${barPct}%"></i></div>
+      </div>
+    `;
+  }).join(""));
+
+  // Device split: always computed across every node, so it doubles as the node filter
+  const splitEl = document.getElementById("node-split-container");
+  const devices = [...(byNode || [])].sort((a, b) => finiteNum(b.totalTokens) - finiteNum(a.totalTokens));
+  const grand = devices.reduce((acc, n) => acc + finiteNum(n.totalTokens), 0);
+  const selected = devices.find((n) => n.key === state.node);
+  const roles = devices.map((n) => n.subtitle);
+  const deviceName = (n) => shortNodeName(n.name, n.subtitle, roles);
+  splitEl.hidden = !devices.length;
+  swapHtml(splitEl, devices.length ? `
+    <div class="split-head"><h2>Device split</h2><span class="muted">Share of tokens</span></div>
+    <ul class="device-list">
+      ${devices.map((n) => {
+        const pct = grand > 0 ? (finiteNum(n.totalTokens) / grand) * 100 : 0;
+        const info = `${fmtCompact(n.totalTokens)} tokens · ${fmtUsd(n.costUsd)}`;
+        return `
+          <li>
+            <button type="button" class="device-row" data-device="${escapeHtml(n.key)}" data-fk="device:${escapeHtml(n.key)}" aria-pressed="${state.node === n.key}" title="${escapeHtml(`${n.name}: ${info}`)}">
+              <span class="device-name">${escapeHtml(deviceName(n))}</span>
+              <span class="bar-track" aria-hidden="true">${barFill(pct)}</span>
+              <span class="device-pct">${fmtShare(pct)}</span>
+              <span class="sr-only">${escapeHtml(info)}</span>
+            </button>
+          </li>
+        `;
+      }).join("")}
+    </ul>
+    ${selected ? `<p class="quiet-note">Showing ${escapeHtml(deviceName(selected))} only: ${fmtCompact(selected.totalTokens)} tokens · ${fmtUsd(selected.costUsd)}. <button type="button" class="link-btn" data-device="all" data-fk="device:all">Show all nodes</button></p>` : ""}
+  ` : "");
+
+  renderActiveFilters();
+}
+
+// ---------------------------------------------------------------------------
+// Rendering: Models (ranked bars + selected model breakdown)
+// ---------------------------------------------------------------------------
+const COMPOSITION = [
+  ["Fresh input", "inputTokens", "fresh"],
+  ["Cache read", "cacheReadTokens", "read"],
+  ["Cache write", "cacheWriteTokens", "write"],
+  ["Output", "outputTokens", "output"],
+];
+
 /** Tell apart series whose raw IDs format to the same display name. */
 function seriesQualifiers(series) {
   const count = (list) => list.reduce((acc, v) => acc.set(v, (acc.get(v) || 0) + 1), new Map());
@@ -1253,267 +1040,703 @@ function seriesQualifiers(series) {
   return qualifiers;
 }
 
+function modelSeries(models) {
+  return models.map((m) => ({ key: m.key, label: m.name }));
+}
+
+function renderModelInsights(byModel, byProvider, availableModels) {
+  // Colours come from the unfiltered model list so filtering never repaints
+  modelColorMap = familyColors(availableModels, (m) => m.key, (m) => modelFamily(m.key));
+
+  const qualifiers = seriesQualifiers(modelSeries(availableModels));
+  const optionText = (m) => `${modelText(m.name)}${qualifiers.has(m.key) ? ` (${qualifiers.get(m.key)})` : ""}`;
+  const options = availableModels
+    .map((m) => `<option value="${escapeHtml(m.key)}" title="${escapeHtml(m.name)}">${escapeHtml(optionText(m))}</option>`)
+    .join("");
+
+  const filterSel = document.getElementById("select-model-filter");
+  const missing = state.model !== "all" && !availableModels.some((m) => m.key === state.model);
+  swapHtml(filterSel, `<option value="all">All models</option>${options}${missing ? `<option value="${escapeHtml(state.model)}">${escapeHtml(modelText(state.model))}</option>` : ""}`);
+  filterSel.value = state.model;
+  const detailSel = document.getElementById("select-model");
+  swapHtml(detailSel, `<option value="">Filter by model</option>${options}`);
+  detailSel.value = "";
+
+  const list = document.getElementById("model-bars-list");
+  const detail = document.getElementById("model-detail");
+  const isCost = state.metric === "cost";
+  const valOf = (m) => finiteNum(isCost ? m.costUsd : m.totalTokens);
+  const ranked = [...byModel].sort((a, b) => valOf(b) - valOf(a) || finiteNum(b.totalTokens) - finiteNum(a.totalTokens));
+  const total = ranked.reduce((acc, m) => acc + valOf(m), 0);
+
+  if (!ranked.length) {
+    swapHtml(list, `<div class="panel empty-state">No model usage recorded for this filter.</div>`);
+    detail.hidden = true;
+    return;
+  }
+
+  const has = (key) => ranked.some((m) => m.key === key);
+  const selectedKey = [state.selectedModel, state.model].find(has) ?? ranked[0].key;
+
+  // Top models + Other; a selected model from the tail keeps its own row
+  let shown = ranked;
+  let rest = [];
+  if (!state.showAllModels && ranked.length > TOP_MODELS + 1) {
+    shown = ranked.slice(0, TOP_MODELS);
+    rest = ranked.slice(TOP_MODELS);
+    const picked = rest.find((m) => m.key === selectedKey);
+    if (picked) {
+      shown = [...shown, picked];
+      rest = rest.filter((m) => m !== picked);
+    }
+  }
+  const otherVal = rest.reduce((acc, m) => acc + valOf(m), 0);
+  const row = (val, nameHtml, attrs, title) => {
+    const share = total > 0 ? (val / total) * 100 : 0;
+    return `
+      <li>
+        <button type="button" class="model-row" ${attrs} title="${escapeHtml(title)}">
+          <span class="model-label">${nameHtml}</span>
+          <span class="bar-track" aria-hidden="true">${barFill(share)}</span>
+          <span class="model-pct">${fmtWholeShare(share)}</span>
+        </button>
+      </li>
+    `;
+  };
+
+  swapHtml(list, `
+    ${isCost && total <= 0 ? `<p class="quiet-note">No priced spend in this window. Switch to Tokens to compare models.</p>` : ""}
+    <ul class="model-list">
+      ${shown.map((m) => row(
+        valOf(m),
+        `${modelHtml(m.name)}${qualifiers.has(m.key) ? `<span class="muted">${escapeHtml(qualifiers.get(m.key))}</span>` : ""}`,
+        `data-model="${escapeHtml(m.key)}" data-fk="model:${escapeHtml(m.key)}" aria-pressed="${m.key === selectedKey}"`,
+        `${m.name} — ${fmtCompact(m.totalTokens)} tokens · ${fmtUsd(m.costUsd)}`,
+      )).join("")}
+      ${rest.length ? row(otherVal, `<span class="model-name">Other</span>`, `data-model-toggle data-fk="model-toggle"`, `${rest.length} more models`) : ""}
+    </ul>
+    ${ranked.length > TOP_MODELS + 1 ? `<button type="button" class="link-btn" data-model-toggle data-fk="model-toggle-all">${state.showAllModels ? `Show top ${TOP_MODELS}` : `Show all ${ranked.length} models`}</button>` : ""}
+  `);
+
+  renderModelDetail(ranked.find((m) => m.key === selectedKey), qualifiers);
+}
+
+function renderModelDetail(m, qualifiers) {
+  const detail = document.getElementById("model-detail");
+  detail.hidden = false;
+  detail.dataset.model = m.key;
+  const label = formatModelLabel(m.name);
+  const parts = COMPOSITION.map(([name, field, cls]) => ({ name, cls, tokens: finiteNum(m[field]) }));
+  const sum = parts.reduce((acc, p) => acc + p.tokens, 0);
+  for (const p of parts) p.pct = sum > 0 ? (p.tokens / sum) * 100 : 0;
+  const unavailable = state.selectedModel && state.selectedModel !== m.key
+    ? `<p class="quiet-note">${escapeHtml(modelText(state.selectedModel))} has no usage in this range.</p>`
+    : "";
+  const meta = [
+    `${fmtUsd(m.costUsd)} est.`,
+    plural(m.turns, "turn"),
+    m.subtitle ? fmtProvider(m.subtitle) : "",
+    qualifiers.get(m.key) || "",
+  ].filter(Boolean).join(" · ");
+
+  swapHtml(document.getElementById("model-detail-title"), `
+    <h2 title="${escapeHtml(m.name)}">${escapeHtml(label.name)}${modelTags(label)}</h2>
+    <p class="quiet-note">${escapeHtml(meta)}</p>
+  `);
+  swapHtml(document.getElementById("model-detail-body"), `
+    ${unavailable}
+    <div class="comp-bar" role="img" aria-label="${escapeHtml(`Token composition: ${parts.map((p) => `${p.name} ${fmtWholeShare(p.pct)}`).join(", ")}`)}">
+      ${parts.filter((p) => p.pct > 0).map((p) => `<span class="comp-seg comp-${p.cls}${p.pct < 5 ? " seg-xs" : p.pct < 8 ? " seg-sm" : ""}" style="flex-grow:${p.pct.toFixed(3)}" title="${p.name}: ${fmtExact(p.tokens)}"><span>${fmtWholeShare(p.pct)}</span></span>`).join("")}
+    </div>
+    <table class="comp-table">
+      <caption class="sr-only">Token breakdown for ${escapeHtml(label.name)}</caption>
+      <thead><tr><th scope="col">Type</th><th scope="col">Tokens</th><th scope="col">Share</th></tr></thead>
+      <tbody>
+        ${parts.map((p) => `<tr><th scope="row"><span class="swatch comp-${p.cls}" aria-hidden="true"></span>${p.name}</th><td class="comp-tokens">${fmtExact(p.tokens)}</td><td class="comp-share">${fmtWholeShare(p.pct)}</td></tr>`).join("")}
+      </tbody>
+      <tfoot><tr><th scope="row">Total</th><td class="comp-tokens">${fmtExact(sum)}</td><td class="comp-share">${sum > 0 ? "100%" : "0%"}</td></tr></tfoot>
+    </table>
+  `);
+}
+
+// ---------------------------------------------------------------------------
+// Rendering: History chart (zero external chart library)
+// ---------------------------------------------------------------------------
+const INTERVAL_NAMES = { hour: "Hourly", day: "Daily", week: "Weekly", month: "Monthly" };
+const TICK_STRIDES = { hour: [1, 2, 3, 4, 6, 8, 12, 24], day: [1, 2, 7, 14, 28], week: [1, 2, 4, 8, 13], month: [1, 2, 3, 6, 12] };
+let chartWidth = 0;
+let chartFocus = 0;
+
+function niceStep(max, count) {
+  const raw = max / count;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const unit = raw / mag;
+  return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10) * mag;
+}
+
 function renderChart(periods) {
   const stage = document.getElementById("chart-stage");
   const legend = document.getElementById("chart-legend");
   const tooltip = document.getElementById("chart-tooltip");
+  const hadFocus = stage.contains(document.activeElement);
   tooltip.hidden = true;
 
   const series = periods?.series || [];
   const buckets = periods?.buckets || [];
   const interval = periods?.interval || "day";
   const isCost = state.metric === "cost";
+  const stacked = state.chartStyle === "stacked";
   const groupBy = state.dashboard?.filters?.groupBy || state.groupBy;
   const colors = series.map((s, idx) => seriesColor(s.key, idx, groupBy));
   const qualifiers = groupBy === "model" ? seriesQualifiers(series) : new Map();
   const labelHtml = (s) => {
     if (groupBy !== "model") return escapeHtml(s.label);
     const q = qualifiers.get(s.key);
-    return `${modelHtml(s.label)}${q ? `<span class="meta-text">${escapeHtml(q)}</span>` : ""}`;
+    return `${modelHtml(s.label)}${q ? `<span class="muted">${escapeHtml(q)}</span>` : ""}`;
   };
+  const totalOf = (b) => finiteNum(isCost ? b.totalCostUsd : b.totalTokens);
+  const partsOf = (b) => [
+    ...series.map((s, i) => ({ html: labelHtml(s), color: colors[i], val: finiteNum((isCost ? b.costUsd : b.tokens)?.[s.key]) })),
+    { html: "Other", color: OTHER_COLOR, val: finiteNum(isCost ? b.otherCostUsd : b.otherTokens) },
+  ].filter((p) => p.val > 0);
+  const fmtVal = (v) => (isCost ? fmtUsd(v) : fmtCompact(v));
+
+  document.getElementById("chart-title").textContent = `${own(INTERVAL_NAMES, interval, "Daily")} ${isCost ? "spend" : "tokens"}`;
 
   const hasOther = buckets.some((b) => (isCost ? b.otherCostUsd : b.otherTokens) > 0);
-  legend.innerHTML = [
-    ...series.map((s, idx) => `<span class="legend-item" title="${escapeHtml(s.label)}"><span class="swatch" style="background:${colors[idx]}"></span>${labelHtml(s)}</span>`),
-    ...(hasOther ? [`<span class="legend-item"><span class="swatch" style="background:${OTHER_COLOR}"></span>Other</span>`] : []),
-  ].join("");
+  legend.hidden = !stacked || !series.length;
+  legend.innerHTML = stacked
+    ? [
+      ...series.map((s, idx) => `<span class="legend-item" title="${escapeHtml(s.label)}"><span class="swatch" style="background:${colors[idx]}"></span>${labelHtml(s)}</span>`),
+      ...(hasOther ? [`<span class="legend-item"><span class="swatch" style="background:${OTHER_COLOR}"></span>Other</span>`] : []),
+    ].join("")
+    : "";
 
-  if (!buckets.length || buckets.every((b) => (isCost ? b.totalCostUsd : b.totalTokens) === 0)) {
+  // Recorded even for an empty chart, so the resize observer only reacts to real width changes
+  chartWidth = Math.round(stage.clientWidth) || 960;
+
+  if (!buckets.length || buckets.every((b) => totalOf(b) === 0)) {
     stage.innerHTML = `<div class="empty-state">No usage events in this time window.</div>`;
     return;
   }
 
   // Draw at the real pixel width so axis text is never stretched
-  chartWidth = Math.round(stage.clientWidth) || 960;
   const width = Math.max(260, chartWidth);
-  const height = 236;
-  const padL = isCost ? 68 : 48;
-  const padR = 18;
-  const padT = 12;
+  const height = width < 500 ? 196 : 280;
+  const padL = isCost ? 58 : 46;
+  const padR = 8;
+  const padT = 10;
   const padB = 28;
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 
-  const maxVal = Math.max(...buckets.map((b) => (isCost ? b.totalCostUsd : b.totalTokens)), 1e-6);
-  const yTicks = [0, 0.25, 0.5, 0.75, 1];
+  const maxVal = Math.max(...buckets.map(totalOf), 1e-6);
+  const step = niceStep(maxVal, width < 500 ? 3 : 5);
+  const tickCount = Math.ceil(maxVal / step - 1e-9);
+  const top = step * tickCount;
 
-  const barStep = plotW / buckets.length;
-  const barW = Math.max(2, Math.min(28, barStep * 0.64));
-  const labelStride = Math.max(1, Math.ceil(buckets.length / Math.max(2, Math.floor(plotW / 76))));
-  const lastIdx = buckets.length - 1;
+  const n = buckets.length;
+  const barStep = plotW / n;
+  const barW = Math.max(1.5, Math.min(40, barStep * 0.72));
+  const maxLabels = Math.max(2, Math.floor(plotW / 58));
+  // Longer daily ranges read best in whole weeks
+  const strides = interval === "day" && n > 14 ? [7, 14, 28] : own(TICK_STRIDES, interval, TICK_STRIDES.day);
+  const stride = strides.find((s) => Math.ceil(n / s) <= maxLabels) ?? Math.ceil(n / maxLabels);
+  chartFocus = Math.min(chartFocus, n - 1);
 
-  const gridLines = yTicks.map((frac) => {
-    const y = padT + plotH * (1 - frac);
-    const val = maxVal * frac;
-    const lbl = isCost ? fmtUsd(val) : fmtCompact(val);
+  const yAxis = Array.from({ length: tickCount + 1 }, (_, i) => {
+    const val = step * i;
+    const y = finiteNum(padT + plotH * (1 - val / top), padT + plotH);
+    const lbl = isCost ? usdAxisFmt.format(val) : fmtCompact(val);
     return `
       <line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" class="chart-grid-line"/>
       <text x="${padL - 8}" y="${y + 4}" text-anchor="end" class="chart-axis-text">${escapeHtml(lbl)}</text>
     `;
   }).join("");
 
-  const barsSvg = buckets.map((b, i) => {
+  const xAxis = buckets.map((b, i) => {
+    if (i % stride !== 0) return "";
     const cx = padL + i * barStep + barStep / 2;
-    const x = cx - barW / 2;
-    let yCursor = padT + plotH;
-    const rects = [];
-
-    const segs = [
-      ...series.map((s, si) => ({
-        val: isCost ? (b.costUsd?.[s.key] || 0) : (b.tokens?.[s.key] || 0),
-        color: colors[si],
-      })),
-      ...(hasOther ? [{ val: isCost ? b.otherCostUsd : b.otherTokens, color: OTHER_COLOR }] : []),
-    ];
-
-    for (const seg of segs) {
-      if (seg.val <= 0) continue;
-      const h = Math.max(1, (seg.val / maxVal) * plotH);
-      yCursor -= h;
-      rects.push(`<rect x="${x.toFixed(1)}" y="${yCursor.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${seg.color}"/>`);
-    }
-
-    // Always label the latest bucket, and drop any neighbour that would collide
-    const showLabel = i === lastIdx || (i % labelStride === 0 && lastIdx - i >= labelStride * 0.75);
-    const xLabel = showLabel
-      ? `<text x="${cx.toFixed(1)}" y="${height - 6}" text-anchor="middle" class="chart-axis-text">${escapeHtml(formatBucketLabel(b.start, interval))}</text>`
-      : "";
-
+    const anchor = cx + 26 > width ? "end" : "middle";
     return `
-      <g>
-        ${rects.join("")}
-        <rect class="chart-bar-hit" data-bidx="${i}" x="${(padL + i * barStep).toFixed(1)}" y="${padT}" width="${barStep.toFixed(1)}" height="${plotH}"/>
-        ${xLabel}
-      </g>
+      <line x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${padT + plotH}" class="chart-grid-line"/>
+      <text x="${cx.toFixed(1)}" y="${height - 8}" text-anchor="${anchor}" class="chart-axis-text">${escapeHtml(formatBucketLabel(b.start, interval))}</text>
     `;
   }).join("");
 
-  stage.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Token and spend history bar chart">${gridLines}${barsSvg}</svg>`;
+  const bars = buckets.map((b, i) => {
+    const x = padL + i * barStep + (barStep - barW) / 2;
+    let y = padT + plotH;
+    const segs = stacked ? partsOf(b) : [{ color: "var(--accent)", val: totalOf(b) }];
+    return segs.map((seg) => {
+      if (seg.val <= 0) return "";
+      const h = Math.max(1, finiteNum((seg.val / top) * plotH));
+      y = finiteNum(y - h, padT);
+      return `<rect class="chart-mark" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${seg.color}"/>`;
+    }).join("");
+  }).join("");
 
-  // Hover tooltip
-  const cardRect = () => stage.closest(".chart-card").getBoundingClientRect();
-  stage.querySelectorAll(".chart-bar-hit").forEach((rect) => {
-    rect.addEventListener("pointerenter", (ev) => {
-      const b = buckets[Number(rect.dataset.bidx)];
-      if (!b) return;
-      const rows = [
-        ...series.map((s, si) => ({
-          html: labelHtml(s),
-          color: colors[si],
-          val: isCost ? (b.costUsd?.[s.key] || 0) : (b.tokens?.[s.key] || 0),
-        })),
-        ...(hasOther ? [{ html: "Other", color: OTHER_COLOR, val: isCost ? b.otherCostUsd : b.otherTokens }] : []),
-      ].filter((r) => r.val > 0);
+  const hits = buckets.map((b, i) => `<rect class="chart-bar-hit" data-bidx="${i}" x="${(padL + i * barStep).toFixed(1)}" y="${padT}" width="${barStep.toFixed(1)}" height="${plotH}" tabindex="${i === chartFocus ? 0 : -1}" role="img" aria-label="${escapeHtml(`${formatBucketLabel(b.start, interval)}: ${fmtVal(totalOf(b))}${isCost ? "" : " tokens"}, ${plural(b.turns, "turn")}`)}"/>`).join("");
 
-      tooltip.innerHTML = `
-        <div class="tooltip-title">${escapeHtml(formatBucketLabel(b.start, interval))} (${fmtExact(b.turns)} turns)</div>
-        ${rows.map((r) => `
-          <div class="tooltip-row">
-            <span class="legend-item"><span class="swatch" style="background:${r.color}"></span>${r.html}</span>
-            <span class="tabular">${isCost ? fmtUsd(r.val) : fmtCompact(r.val)}</span>
-          </div>
-        `).join("")}
-        <div class="tooltip-row tooltip-total">
-          <span>Total</span>
-          <span class="tabular">${isCost ? fmtUsd(b.totalCostUsd) : fmtCompact(b.totalTokens)}</span>
+  stage.innerHTML = `
+    <svg class="chart-svg" viewBox="0 0 ${width} ${height}" style="height:${height}px" role="group" aria-label="Usage history bar chart. Use arrow keys to move between bars.">
+      ${yAxis}${xAxis}
+      <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" class="chart-baseline"/>
+      ${bars}
+      <line x1="${padL}" y1="${padT + plotH}" x2="${width - padR}" y2="${padT + plotH}" class="chart-baseline"/>
+      ${hits}
+    </svg>
+  `;
+
+  const block = stage.closest(".chart-block");
+  const show = (rect, point) => {
+    const b = buckets[Number(rect.dataset.bidx)];
+    const rows = partsOf(b).sort((x, y) => y.val - x.val);
+    tooltip.innerHTML = `
+      <div class="tooltip-title">${escapeHtml(formatBucketLabel(b.start, interval))} · ${plural(b.turns, "turn")}</div>
+      ${rows.map((r) => `
+        <div class="tooltip-row">
+          <span class="legend-item">${stacked ? `<span class="swatch" style="background:${r.color}"></span>` : ""}${r.html}</span>
+          <span class="tabular">${fmtVal(r.val)}</span>
         </div>
-      `;
-      tooltip.hidden = false;
-      positionTooltip(ev, tooltip, cardRect());
-    });
-    rect.addEventListener("pointermove", (ev) => positionTooltip(ev, tooltip, cardRect()));
+      `).join("")}
+      <div class="tooltip-row tooltip-total">
+        <span>Total</span>
+        <span class="tabular">${fmtVal(totalOf(b))}</span>
+      </div>
+    `;
+    tooltip.hidden = false;
+    positionTooltip(point, tooltip, block.getBoundingClientRect());
+  };
+  const rects = [...stage.querySelectorAll(".chart-bar-hit")];
+  const focusBar = (idx) => {
+    rects[chartFocus]?.setAttribute("tabindex", "-1");
+    chartFocus = Math.max(0, Math.min(rects.length - 1, idx));
+    rects[chartFocus].setAttribute("tabindex", "0");
+    rects[chartFocus].focus();
+  };
+  rects.forEach((rect, i) => {
+    rect.addEventListener("pointerenter", (ev) => show(rect, ev));
+    rect.addEventListener("pointermove", (ev) => positionTooltip(ev, tooltip, block.getBoundingClientRect()));
     rect.addEventListener("pointerleave", () => { tooltip.hidden = true; });
+    rect.addEventListener("focus", () => {
+      const box = rect.getBoundingClientRect();
+      show(rect, { clientX: box.left + box.width / 2, clientY: box.top + 20 });
+    });
+    rect.addEventListener("blur", () => { tooltip.hidden = true; });
+    rect.addEventListener("keydown", (ev) => {
+      const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: rects.length - 1 }[ev.key];
+      if (ev.key === "Escape") tooltip.hidden = true;
+      if (next === undefined) return;
+      ev.preventDefault();
+      focusBar(next);
+    });
   });
+  if (hadFocus) rects[chartFocus]?.focus({ preventScroll: true });
 }
-
-let chartWidth = 0;
-new ResizeObserver(([entry]) => {
-  const next = Math.round(entry.contentRect.width);
-  if (next && state.dashboard && Math.abs(next - chartWidth) > 4) renderChart(state.dashboard.periods);
-}).observe(document.getElementById("chart-stage"));
 
 function positionTooltip(ev, tooltip, box) {
   const relX = ev.clientX - box.left;
   const relY = ev.clientY - box.top;
-  const left = relX + 14 + tooltip.offsetWidth > box.width ? Math.max(8, relX - tooltip.offsetWidth - 14) : relX + 14;
-  const top = Math.max(8, Math.min(box.height - tooltip.offsetHeight - 8, relY - 12));
+  const left = relX + 14 + tooltip.offsetWidth > box.width ? Math.max(0, relX - tooltip.offsetWidth - 14) : relX + 14;
+  const top = Math.max(0, Math.min(box.height - tooltip.offsetHeight - 8, relY - 12));
   tooltip.style.left = `${left}px`;
   tooltip.style.top = `${top}px`;
 }
 
 // ---------------------------------------------------------------------------
-// Rendering: Sortable Breakdown Table
+// Rendering: Sortable, searchable, paginated breakdown
 // ---------------------------------------------------------------------------
-const GROUP_TITLES = {
-  project: "Projects",
-  agent: "AI agents",
-  model: "Models",
-  node: "Nodes (PC / VPS)",
+const GROUP_NOUNS = {
+  project: ["Project", "Projects"],
+  agent: ["Agent", "Agents"],
+  model: ["Model", "Models"],
+  node: ["Node", "Nodes"],
 };
 
-function renderTable(groups, totals) {
+function pageList(page, pages) {
+  if (pages <= 7) return Array.from({ length: pages }, (_, i) => i + 1);
+  if (page <= 4) return [1, 2, 3, 4, 5, "…", pages];
+  if (page >= pages - 3) return [1, "…", pages - 4, pages - 3, pages - 2, pages - 1, pages];
+  return [1, "…", page - 1, page, page + 1, "…", pages];
+}
+
+function rowDetailHtml(g, groupBy, wholeTokens) {
+  const allIn = finiteNum(g.inputTokens) + finiteNum(g.cacheReadTokens) + finiteNum(g.cacheWriteTokens);
+  const topModels = asList(g.topModels);
+  const facts = [
+    ["Agents", asList(g.agents).map(agentLabel).join(", ")],
+    ["Nodes", asList(g.nodes).map((x) => String(x).toUpperCase()).join(", ")],
+    ["Cache hit", `${clampPct(g.cacheHitPercent)}%`],
+    ["Input", `${fmtCompact(allIn)} (${fmtCompact(g.inputTokens)} fresh)`],
+    ["Output", fmtCompact(g.outputTokens)],
+    ["Share of tokens", fmtShare(wholeTokens > 0 ? (finiteNum(g.totalTokens) / wholeTokens) * 100 : 0)],
+    ["API billed", fmtUsd(g.billedCostUsd)],
+    ["Plan equivalent", fmtUsd(g.planEquivalentUsd)],
+    groupBy === "model"
+      ? ["Average per turn", fmtCompact(g.avgTokensPerTurn)]
+      : ["Top models", topModels.map(modelText).join(", ") || "None recorded"],
+  ];
+  return `<dl class="facts facts-grid">${facts.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join("")}</dl>`;
+}
+
+function renderTable(groups = [], totals = {}) {
   // Label rows by the grouping the data was fetched with
   const groupBy = state.dashboard?.filters?.groupBy || state.groupBy;
+  const [noun, nouns] = own(GROUP_NOUNS, groupBy, GROUP_NOUNS.project);
   const displayName = (g) => (groupBy === "model" ? modelText(g.name) : g.name);
-  document.getElementById("table-title").textContent = GROUP_TITLES[groupBy] || "Breakdown";
-  document.getElementById("table-meta").textContent = `${groups.length} row${groups.length === 1 ? "" : "s"}`;
+  const query = state.search.trim().toLowerCase();
+  const matches = query
+    ? groups.filter((g) => [displayName(g), g.name, ...asList(g.agents).map(agentLabel), ...asList(g.topModels).map(modelText)]
+      .some((v) => String(v).toLowerCase().includes(query)))
+    : groups;
 
-  const tbody = document.getElementById("breakdown-tbody");
-  if (!groups.length) {
-    tbody.innerHTML = `<tr><td colspan="9"><div class="empty-state">No matching records for the current filter.</div></td></tr>`;
-    return;
-  }
+  document.getElementById("table-title").textContent = `${nouns} (${fmtExact(matches.length)})`;
+  document.getElementById("col-name").textContent = noun;
+  document.getElementById("search-label").textContent = `Search ${nouns.toLowerCase()}`;
+  document.getElementById("input-search").placeholder = `Search ${nouns.toLowerCase()}…`;
 
-  // Preserve top-5 chart swatch index by server rank (default spend order)
-  const swatchMap = new Map(groups.slice(0, 5).map((g, idx) => [g.key, seriesColor(g.key, idx, groupBy)]));
-
-  const sorted = [...groups].sort((a, b) => {
+  const sorted = [...matches].sort((a, b) => {
     const dir = state.sortDir === "asc" ? 1 : -1;
     if (state.sortBy === "name") return displayName(a).localeCompare(displayName(b), undefined, { numeric: true }) * dir;
-    return ((a[state.sortBy] ?? 0) - (b[state.sortBy] ?? 0)) * dir;
+    return (finiteNum(a[state.sortBy]) - finiteNum(b[state.sortBy])) * dir;
   });
+  const pages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
+  state.page = Math.min(Math.max(1, state.page), pages);
+  const start = (state.page - 1) * PAGE_SIZE;
+  const visible = sorted.slice(start, start + PAGE_SIZE);
 
-  const wholeTokens = totals.totalTokens || 0;
-  tbody.innerHTML = sorted.map((g) => {
-    const sw = swatchMap.get(g.key);
-    const sharePct = wholeTokens > 0 ? `${((g.totalTokens / wholeTokens) * 100).toFixed(1)}%` : "0%";
-    const sources = [
-      (g.agents || []).map(agentLabel).join(", "),
-      (g.nodes || []).map((n) => n.toUpperCase()).join(", "),
-    ].filter(Boolean).join(" · ");
-    const allIn = g.inputTokens + g.cacheReadTokens + g.cacheWriteTokens;
+  // Stacked chart swatches follow server rank (default spend order)
+  const swatches = state.chartStyle === "stacked"
+    ? new Map(groups.slice(0, 5).map((g, idx) => [g.key, seriesColor(g.key, idx, groupBy)]))
+    : new Map();
+  const qualifiers = groupBy === "model" ? seriesQualifiers(modelSeries(groups)) : new Map();
+  const wholeTokens = finiteNum(totals.totalTokens);
+  // Phones have no column headers: the sorted metric leads each row (Est. value when sorted by name)
+  const primary = state.sortBy === "name" ? "costUsd" : state.sortBy;
+  const secondary = ["turns", "totalTokens", "costUsd"].filter((k) => k !== primary);
+  const metricClass = (k) => (k === primary ? "m-primary" : `m-sec${secondary.indexOf(k) + 1}`);
 
-    const topModels = Array.isArray(g.topModels) ? g.topModels : [];
-    const rowSub = groupBy === "model"
-      ? [g.subtitle ? fmtProvider(g.subtitle) : "", g.avgTokensPerTurn ? `${fmtCompact(g.avgTokensPerTurn)}/turn` : ""].filter(Boolean).join(" · ")
-      : topModels.map(modelText).join(", ");
-    const rowSubTip = groupBy === "model" ? rowSub : topModels.join(", ");
-    const rowTip = groupBy === "model" ? g.name : g.subtitle || g.name;
-
+  swapHtml(document.getElementById("breakdown-tbody"), visible.length ? visible.map((g, i) => {
+    const key = `${groupBy}:${g.key}`;
+    const open = state.openRows.has(key);
+    const sw = swatches.get(g.key);
+    const tip = groupBy === "model" ? g.name : g.subtitle || g.name;
     return `
-      <tr>
-        <th scope="row" title="${escapeHtml(rowTip)}">
-          <div class="row-name-wrap">
+      <tr class="data-row${open ? " is-open" : ""}" data-row="${escapeHtml(key)}">
+        <th scope="row" title="${escapeHtml(tip)}">
+          <button type="button" class="row-toggle" aria-expanded="${open}" aria-controls="row-detail-${i}" data-fk="row:${escapeHtml(key)}">
             ${sw ? `<span class="swatch" style="background:${sw}"></span>` : ""}
-            <div class="row-name-body">
-              <span class="row-name-text">${groupBy === "model" ? modelHtml(g.name) : escapeHtml(g.name)}</span>
-              ${rowSub ? `<span class="row-sub" title="${escapeHtml(rowSubTip)}">${escapeHtml(rowSub)}</span>` : ""}
-            </div>
-          </div>
+            <span class="row-name">${groupBy === "model" ? modelHtml(g.name) : escapeHtml(g.name)}</span>
+            ${qualifiers.has(g.key) ? `<span class="muted">${escapeHtml(qualifiers.get(g.key))}</span>` : ""}
+          </button>
         </th>
-        <td class="row-sources" data-label="Agents / Nodes">${escapeHtml(sources)}</td>
-        <td class="num" data-label="Turns">${fmtExact(g.turns)}</td>
-        <td class="num" data-label="Input" title="${fmtExact(allIn)} total (${fmtExact(g.inputTokens)} fresh)">${fmtCompact(allIn)}</td>
-        <td class="num" data-label="Cache hit">${Number(g.cacheHitPercent) || 0}%</td>
-        <td class="num" data-label="Output" title="${fmtExact(g.outputTokens)}">${fmtCompact(g.outputTokens)}</td>
-        <td class="num" data-label="Total tokens" title="${fmtExact(g.totalTokens)}"><strong>${fmtCompact(g.totalTokens)}</strong></td>
-        <td class="num" data-label="Est. spend" title="Plan-equiv ${fmtUsd(g.planEquivalentUsd)} · API ${fmtUsd(g.billedCostUsd)}"><strong>${fmtUsd(g.costUsd)}</strong></td>
-        <td class="num" data-label="Share">${sharePct}</td>
+        <td class="num cell-turns ${metricClass("turns")}">${fmtExact(g.turns)}</td>
+        <td class="num cell-tokens ${metricClass("totalTokens")}" title="${fmtExact(g.totalTokens)}">${fmtCompact(g.totalTokens)}</td>
+        <td class="num cell-value ${metricClass("costUsd")}" title="Plan-equiv ${fmtUsd(g.planEquivalentUsd)} · API ${fmtUsd(g.billedCostUsd)}">${fmtUsd(g.costUsd)}</td>
+      </tr>
+      <tr class="row-detail" id="row-detail-${i}"${open ? "" : " hidden"}>
+        <td colspan="4">${open ? rowDetailHtml(g, groupBy, wholeTokens) : ""}</td>
       </tr>
     `;
-  }).join("");
+  }).join("") : `<tr class="row-empty"><td colspan="4"><div class="empty-state">No matching ${nouns.toLowerCase()} for the current filter.</div></td></tr>`);
+
+  const pageBtn = (target, text, label, extra = "") => `<button type="button" class="page-btn" data-page="${target}" data-fk="page:${label}" aria-label="${label}" ${extra}>${text}</button>`;
+  swapHtml(document.getElementById("pagination"), sorted.length ? `
+    <span class="page-range" role="status">${fmtExact(start + 1)}–${fmtExact(start + visible.length)} of ${fmtExact(sorted.length)}</span>
+    ${pages > 1 ? `
+      <nav class="page-buttons" aria-label="Table pages">
+        ${pageBtn(state.page - 1, "‹", "Previous page", state.page === 1 ? "disabled" : "")}
+        ${pageList(state.page, pages).map((p) => (p === "…"
+          ? `<span class="page-gap" aria-hidden="true">…</span>`
+          : pageBtn(p, p, `Page ${p}`, p === state.page ? 'aria-current="page"' : ""))).join("")}
+        ${pageBtn(state.page + 1, "›", "Next page", state.page === pages ? "disabled" : "")}
+      </nav>
+    ` : ""}
+  ` : "");
+}
+
+const SORT_LABELS = { costUsd: "Est. value", totalTokens: "Tokens", turns: "Turns", name: "Name" };
+
+/** Keep the column headers (desktop) and the sort select (phones) on the same state. */
+function syncSortControls() {
+  document.querySelectorAll("#breakdown-table th[aria-sort]").forEach((th) => th.removeAttribute("aria-sort"));
+  document.querySelector(`#breakdown-table [data-sort="${state.sortBy}"]`)?.closest("th")
+    .setAttribute("aria-sort", state.sortDir === "desc" ? "descending" : "ascending");
+  const sel = document.getElementById("select-sort");
+  swapHtml(sel, Object.entries(SORT_LABELS).map(([key, label]) => {
+    const dir = key === state.sortBy ? state.sortDir : key === "name" ? "asc" : "desc";
+    const order = key === "name" ? (dir === "asc" ? "A–Z" : "Z–A") : (dir === "asc" ? "low–high" : "high–low");
+    return `<option value="${key}:${dir}">Sort: ${label} (${order})</option>`;
+  }).join(""));
+  sel.value = `${state.sortBy}:${state.sortDir}`;
+}
+
+function rerenderTable() {
+  if (state.dashboard) renderTable(state.dashboard.groups, state.dashboard.totals);
 }
 
 // ---------------------------------------------------------------------------
-// Settings Dialog (Budget + Remote VPS Nodes)
+// Settings (Budget + Remote nodes), persisted through /api/settings
 // ---------------------------------------------------------------------------
-const dialog = document.getElementById("settings-dialog");
+const settingsForm = document.getElementById("settings-form");
+let settingsSeq = 0;
 
-async function openSettings() {
-  const cfg = await apiJson("/api/settings");
+function setSettingsStatus(text) {
+  document.getElementById("settings-save-status").textContent = text;
+}
+
+function markDirty() {
+  state.settingsDirty = true;
+  state.settingsDraftRev += 1;
+  setSettingsStatus("Unsaved changes");
+}
+
+/** Put the editable fields back to the last committed snapshot. Works offline. */
+function restoreDraft() {
+  const cfg = structuredClone(state.committedSettings);
   document.getElementById("cfg-monthly-usd").value = cfg.budget?.monthlyUsd ?? "";
   document.getElementById("cfg-daily-usd").value = cfg.budget?.dailyUsd ?? "";
   document.getElementById("cfg-warn-pct").value = cfg.budget?.warnAtPercent ?? 80;
-  state.draftNodes = (cfg.remoteNodes || []).map((n) => ({ ...n, token: "" }));
-  document.getElementById("node-test-result").textContent = "";
-  document.getElementById("settings-save-status").textContent = "";
-  renderDraftNodes();
-  dialog.showModal();
+  state.draftNodes = asList(cfg.remoteNodes).map((n) => ({ ...n, token: "" }));
+  state.savedNodeIds = state.draftNodes.map((n) => n.id);
+  renderNodeStrip(state.dashboard?.nodes || []);
 }
 
-function renderDraftNodes() {
-  const list = document.getElementById("remote-nodes-list");
-  if (!state.draftNodes.length) {
-    list.innerHTML = `<div class="meta-text">No remote VPS collectors configured yet. Add one below to monitor PC and VPS separately.</div>`;
+function applySettings(cfg) {
+  state.committedSettings = structuredClone(cfg);
+  state.settingsLoaded = true;
+  document.getElementById("live-probes-switch").checked = Boolean(cfg.liveProbesEnabled);
+  document.getElementById("btn-logout").hidden = !cfg.authEnabled;
+  for (const id of ["cfg-monthly-usd", "cfg-daily-usd", "cfg-warn-pct", "btn-save-settings"]) {
+    document.getElementById(id).disabled = false;
+  }
+  restoreDraft();
+}
+
+/** Resolves true when the server's settings were applied to the form. */
+async function loadSettingsDraft() {
+  const seq = ++settingsSeq;
+  const rev = state.settingsDraftRev;
+  try {
+    const cfg = await apiJson("/api/settings");
+    // never overwrite typed input or race an in-flight save
+    const unsaved = state.settingsDirty && state.settingsLoaded;
+    if (seq !== settingsSeq || rev !== state.settingsDraftRev || state.settingsSaving || unsaved) return false;
+    state.settingsDirty = false;
+    applySettings(cfg);
+    return true;
+  } catch (err) {
+    setSettingsStatus(`Could not load settings: ${err.message}`);
+    return false;
+  }
+}
+
+function clearAddNodeForm() {
+  for (const id of ["new-node-name", "new-node-url", "new-node-token"]) document.getElementById(id).value = "";
+  document.getElementById("node-test-result").textContent = "";
+}
+
+function showAddNodeForm(open) {
+  document.getElementById("add-node-form").hidden = !open;
+  document.getElementById("btn-show-add-node").setAttribute("aria-expanded", String(open));
+}
+
+function selectSettingsTab(tab) {
+  const tabs = [...document.querySelectorAll('#settings-tabs [role="tab"]')];
+  for (const t of tabs) {
+    const active = t === tab;
+    t.setAttribute("aria-selected", String(active));
+    t.tabIndex = active ? 0 : -1;
+    document.getElementById(t.getAttribute("aria-controls")).hidden = !active;
+  }
+  // Live quota settings apply immediately, so that tab has nothing to save or cancel
+  document.getElementById("settings-actions").hidden = tab.id === "tab-live";
+}
+
+/** A new remote node never shares an ID with a local node, nor inherits a token saved for another URL. */
+function uniqueNodeId(base, url) {
+  const trim = (u) => String(u || "").replace(/\/+$/, "");
+  const committed = asList(state.committedSettings?.remoteNodes);
+  const taken = (id) => {
+    if (id === "all" || id === state.committedSettings?.nodeId) return true;
+    if (state.draftNodes.some((n) => n.id === id)) return true;
+    const oldUrl = committed.find((n) => n.id === id)?.url ?? state.retiredNodes.get(id);
+    if (oldUrl !== undefined && trim(oldUrl) !== trim(url)) return true;
+    // Re-adding a removed remote node at the same URL may keep its ID
+    return (state.dashboard?.nodes || []).some((n) => n.id === id && (n.local || n.push || oldUrl === undefined));
+  };
+  let id = base;
+  for (let i = 2; taken(id); i += 1) id = `${base}-${i}`;
+  return id;
+}
+
+function addDraftNode() {
+  const name = document.getElementById("new-node-name").value.trim() || "VPS";
+  const role = document.getElementById("new-node-role").value;
+  const url = document.getElementById("new-node-url").value.trim().replace(/\/+$/, "");
+  const token = document.getElementById("new-node-token").value.trim();
+  const out = document.getElementById("node-test-result");
+  if (!state.settingsLoaded) return;
+  if (!url.startsWith("http://") && !url.startsWith("https://")) {
+    out.textContent = "URL must start with http:// or https://";
     return;
   }
-  list.innerHTML = state.draftNodes.map((n, idx) => `
-    <div class="remote-node-row">
-      <div class="remote-node-info">
-        <span><strong>${escapeHtml(n.name)}</strong> <span class="badge">${escapeHtml(n.role.toUpperCase())}</span> ${n.hasToken || n.token ? `<span class="badge">Token set</span>` : ""}</span>
-        <span class="remote-node-url">${escapeHtml(n.url)}</span>
-      </div>
-      <button type="button" class="btn btn-sm btn-danger-ghost" data-remove-node="${idx}">Remove</button>
-    </div>
-  `).join("");
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `node-${Date.now()}`;
+  const id = uniqueNodeId(slug, url);
+  state.draftNodes.push({ id, name, role, url, token, enabled: true, hasToken: Boolean(token) });
+  clearAddNodeForm();
+  out.textContent = `Added "${name}"${id === slug ? "" : ` as ${id}`}. Click Save changes to apply.`;
+  markDirty();
+  renderNodeStrip(state.dashboard?.nodes || []);
+}
+
+async function saveSettings() {
+  if (!state.settingsLoaded || state.settingsSaving) return;
+  const inputs = ["cfg-monthly-usd", "cfg-daily-usd", "cfg-warn-pct"].map((id) => document.getElementById(id));
+  const invalid = inputs.find((el) => !el.validity.valid);
+  if (invalid) {
+    selectSettingsTab(document.getElementById("tab-budget"));
+    setSettingsStatus("Check the highlighted budget value.");
+    invalid.focus();
+    return;
+  }
+  const [monthly, daily, warn] = inputs.map((el) => el.value);
+  const payload = {
+    budget: {
+      monthlyUsd: monthly || null,
+      dailyUsd: daily || null,
+      warnAtPercent: Number(warn) || 80,
+    },
+    remoteNodes: state.draftNodes.map((n) => ({
+      id: n.id,
+      name: n.name,
+      role: n.role,
+      url: n.url,
+      token: n.token || "",
+      enabled: n.enabled !== false,
+    })),
+  };
+  const fieldset = document.getElementById("settings-fieldset");
+  const rev = state.settingsDraftRev;
+  let res;
+  state.settingsSaving = true;
+  fieldset.disabled = true; // nothing can be edited while the request is in flight
+  setSettingsStatus("Saving…");
+  try {
+    res = await apiJson("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    setSettingsStatus(`Save failed: ${err.message}`);
+    return;
+  } finally {
+    state.settingsSaving = false;
+    fieldset.disabled = false;
+    // Disabling the fieldset drops keyboard focus: hand it back
+    if (document.activeElement === document.body) document.getElementById("btn-save-settings").focus({ preventScroll: true });
+  }
+  settingsSeq += 1; // loads started before this save are stale
+  if (rev === state.settingsDraftRev) {
+    state.settingsDirty = false;
+    if (res.settings) applySettings(res.settings);
+    else await loadSettingsDraft();
+    setSettingsStatus("Saved.");
+  }
+  await loadDashboard({ refresh: true });
+  await loadQuotas({ refresh: false });
+}
+
+// ---------------------------------------------------------------------------
+// Hash routing
+// ---------------------------------------------------------------------------
+function currentView() {
+  const view = location.hash.slice(1);
+  return VIEWS.includes(view) ? view : "quotas";
+}
+
+function applyRoute({ navigated = false } = {}) {
+  const view = currentView();
+  document.querySelectorAll(".view").forEach((s) => { s.hidden = s.id !== `view-${view}`; });
+  document.querySelectorAll("#primary-nav a, #nav-settings").forEach((a) => {
+    if (a.getAttribute("href") === `#${view}`) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  const section = document.getElementById(`view-${view}`);
+  document.title = `${section.dataset.title} — OpenBill`;
+  document.getElementById("chart-tooltip").hidden = true;
+  document.querySelectorAll("[popover]:popover-open").forEach((p) => p.hidePopover());
+  if (view === "settings" && !(state.settingsDirty && state.settingsLoaded)) void loadSettingsDraft();
+  if (navigated) {
+    window.scrollTo(0, 0);
+    section.querySelector("h1").focus({ preventScroll: true });
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Event Wiring
 // ---------------------------------------------------------------------------
-document.getElementById("btn-theme").addEventListener("click", toggleTheme);
+function syncPressed(containerId, attr, value) {
+  document.querySelectorAll(`#${containerId} button`).forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset[attr] === value));
+  });
+}
 
-document.getElementById("btn-logout")?.addEventListener("click", async () => {
+function setNode(node) {
+  state.node = node;
+  state.page = 1;
+  document.querySelectorAll("select.select-node").forEach((sel) => { sel.value = node; });
+  renderActiveFilters();
+  void loadDashboard();
+  void loadQuotas();
+}
+
+function setFilter(key, value) {
+  state[key] = value;
+  state.page = 1;
+  renderActiveFilters();
+  void loadDashboard();
+  void loadQuotas();
+}
+
+function redrawMetric() {
+  syncPressed("metric-group", "metric", state.metric);
+  syncPressed("model-metric-group", "metric", state.metric);
+  renderActiveFilters();
+  if (state.dashboard) {
+    renderModelInsights(state.dashboard.byModel || [], state.dashboard.byProvider || [], state.dashboard.availableModels || []);
+    renderChart(state.dashboard.periods);
+  }
+}
+
+function setChartStyle(style) {
+  state.chartStyle = style;
+  syncPressed("chart-style-group", "style", style);
+  renderActiveFilters();
+  if (state.dashboard) renderChart(state.dashboard.periods);
+  rerenderTable();
+}
+
+function rerenderModels() {
+  const d = state.dashboard;
+  if (d) renderModelInsights(d.byModel || [], d.byProvider || [], d.availableModels || []);
+}
+
+window.addEventListener("hashchange", () => applyRoute({ navigated: true }));
+
+document.getElementById("skip-link").addEventListener("click", (e) => {
+  e.preventDefault();
+  document.getElementById("main").focus();
+});
+
+document.getElementById("btn-theme").addEventListener("click", toggleTheme);
+document.querySelectorAll('input[name="appearance"]').forEach((radio) => {
+  radio.addEventListener("change", () => setScheme(radio.value));
+});
+
+document.getElementById("btn-logout").addEventListener("click", async () => {
   try {
     await fetch("/api/auth/logout", { method: "POST" });
   } finally {
@@ -1521,129 +1744,126 @@ document.getElementById("btn-logout")?.addEventListener("click", async () => {
   }
 });
 
-document.getElementById("node-tablist").addEventListener("click", (e) => {
-  const settingsBtn = e.target.closest("[data-open-settings]");
-  if (settingsBtn) {
-    void openSettings();
-    return;
-  }
-  const tab = e.target.closest('[role="tab"]');
-  if (!tab) return;
-  state.node = tab.dataset.node;
-  void loadDashboard();
-  void loadQuotas();
+document.querySelectorAll("select.select-node").forEach((sel) => {
+  sel.addEventListener("change", () => setNode(sel.value));
 });
 
-document.getElementById("live-probes-switch").addEventListener("change", async (e) => {
-  const enabled = e.target.checked;
-  try {
-    await apiJson("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ liveProbesEnabled: enabled }),
-    });
-    await loadQuotas({ refresh: enabled, liveOverride: enabled });
-  } catch (err) {
-    showError(`Could not update live quota mode: ${err.message}`);
-  }
-});
-
-document.getElementById("btn-refresh").addEventListener("click", async () => {
-  const btn = document.getElementById("btn-refresh");
-  const svg = btn.querySelector(".icon-spin-target");
-  btn.disabled = true;
-  svg?.classList.add("spinning");
-  try {
-    await Promise.all([loadDashboard({ refresh: true }), loadQuotas({ refresh: true })]);
-  } finally {
-    btn.disabled = false;
-    svg?.classList.remove("spinning");
-  }
+document.querySelectorAll("select.js-range").forEach((sel) => {
+  sel.addEventListener("change", () => {
+    document.querySelectorAll("select.js-range").forEach((other) => { other.value = sel.value; });
+    document.getElementById("select-interval").value = "auto";
+    state.interval = "auto";
+    setFilter("range", sel.value);
+  });
 });
 
 document.getElementById("btn-refresh-quotas").addEventListener("click", () => {
+  // Dashboard first: quota cards older than it are ignored by the agent filter
+  void loadDashboard({ refresh: true });
   void loadQuotas({ refresh: true });
 });
 
-document.getElementById("select-range").addEventListener("change", (e) => {
-  state.range = e.target.value;
-  state.interval = "auto";
-  syncSegmented("interval-group", "interval", "auto");
-  void loadDashboard();
+document.getElementById("view-quotas").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-jump-model]");
+  if (chip) {
+    state.selectedModel = chip.dataset.jumpModel;
+    rerenderModels();
+    location.hash = "#models";
+    return;
+  }
+  const row = e.target.closest("tr.quota-row");
+  if (!row) return;
+  const id = row.dataset.quota;
+  if (!state.openQuotas.delete(id)) state.openQuotas.add(id);
+  if (state.quotas) renderQuotas(state.quotas);
 });
 
-document.getElementById("select-agent").addEventListener("change", (e) => {
-  state.agent = e.target.value;
-  void loadDashboard();
+document.getElementById("main").addEventListener("click", (e) => {
+  const clear = e.target.closest("[data-clear]");
+  if (clear) {
+    if (clear.dataset.clear === "node") setNode("all");
+    else setFilter(clear.dataset.clear, "all");
+    if (clear.dataset.clear === "agent") document.getElementById("select-agent").value = "all";
+    if (clear.dataset.clear === "model") document.getElementById("select-model-filter").value = "all";
+    return;
+  }
+  const device = e.target.closest("[data-device]");
+  if (device) {
+    setNode(state.node === device.dataset.device ? "all" : device.dataset.device);
+  }
+});
+
+document.getElementById("model-bars-list").addEventListener("click", (e) => {
+  if (e.target.closest("[data-model-toggle]")) {
+    state.showAllModels = !state.showAllModels;
+  } else {
+    const row = e.target.closest("[data-model]");
+    if (!row) return;
+    state.selectedModel = row.dataset.model;
+  }
+  rerenderModels();
 });
 
 document.getElementById("select-model").addEventListener("change", (e) => {
-  state.model = e.target.value;
-  void loadDashboard();
+  if (!e.target.value) return;
+  state.selectedModel = e.target.value;
+  rerenderModels();
 });
 
-document.getElementById("btn-clear-model-filter").addEventListener("click", () => {
-  state.model = "all";
-  document.getElementById("select-model").value = "all";
-  void loadDashboard();
+document.getElementById("btn-view-history").addEventListener("click", () => {
+  const model = document.getElementById("model-detail").dataset.model;
+  if (!model) return;
+  setFilter("model", model);
+  document.getElementById("select-model-filter").value = model;
+  location.hash = "#history";
 });
-
-document.getElementById("quota-grid").addEventListener("click", (e) => {
-  const chip = e.target.closest("[data-filter-model]");
-  if (!chip) return;
-  setModelFilter(chip.dataset.filterModel);
-  document.getElementById("models-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
-});
-
-function setChartMetric(metric) {
-  state.metric = metric;
-  syncSegmented("metric-group", "metric", state.metric);
-  syncSegmented("model-metric-group", "metric", state.metric);
-  if (state.dashboard) {
-    renderModelInsights(state.dashboard.byModel || [], state.dashboard.byProvider || [], state.dashboard.availableModels || []);
-    renderChart(state.dashboard.periods);
-  }
-}
 
 document.getElementById("model-metric-group").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-metric]");
   if (!btn) return;
-  setChartMetric(btn.dataset.metric);
-});
-
-let searchTimer = null;
-document.getElementById("input-search").addEventListener("input", (e) => {
-  state.search = e.target.value;
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => void loadDashboard(), 180);
-});
-
-function syncSegmented(containerId, attr, value) {
-  document.querySelectorAll(`#${containerId} button`).forEach((b) => {
-    b.setAttribute("aria-pressed", String(b.dataset[attr] === value));
-  });
-}
-
-document.getElementById("interval-group").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-interval]");
-  if (!btn) return;
-  state.interval = btn.dataset.interval;
-  syncSegmented("interval-group", "interval", state.interval);
-  void loadDashboard();
-});
-
-document.getElementById("groupby-group").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-groupby]");
-  if (!btn) return;
-  state.groupBy = btn.dataset.groupby;
-  syncSegmented("groupby-group", "groupby", state.groupBy);
-  void loadDashboard();
+  state.metric = btn.dataset.metric;
+  redrawMetric();
 });
 
 document.getElementById("metric-group").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-metric]");
   if (!btn) return;
-  setChartMetric(btn.dataset.metric);
+  state.metric = btn.dataset.metric;
+  redrawMetric();
+});
+
+document.getElementById("chart-style-group").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-style]");
+  if (btn) setChartStyle(btn.dataset.style);
+});
+
+document.getElementById("select-agent").addEventListener("change", (e) => setFilter("agent", e.target.value));
+document.getElementById("select-model-filter").addEventListener("change", (e) => setFilter("model", e.target.value));
+document.getElementById("select-interval").addEventListener("change", (e) => setFilter("interval", e.target.value));
+
+document.getElementById("btn-reset-filters").addEventListener("click", () => {
+  Object.assign(state, { agent: "all", model: "all", interval: "auto", metric: "tokens" });
+  document.getElementById("select-agent").value = "all";
+  document.getElementById("select-model-filter").value = "all";
+  document.getElementById("select-interval").value = "auto";
+  setChartStyle("single");
+  redrawMetric();
+  setNode("all");
+});
+
+document.getElementById("groupby-group").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-groupby]");
+  if (!btn) return;
+  state.search = "";
+  document.getElementById("input-search").value = "";
+  syncPressed("groupby-group", "groupby", btn.dataset.groupby);
+  setFilter("groupBy", btn.dataset.groupby);
+});
+
+document.getElementById("input-search").addEventListener("input", (e) => {
+  state.search = e.target.value;
+  state.page = 1;
+  rerenderTable();
 });
 
 document.querySelector("#breakdown-table thead").addEventListener("click", (e) => {
@@ -1656,22 +1876,86 @@ document.querySelector("#breakdown-table thead").addEventListener("click", (e) =
     state.sortBy = col;
     state.sortDir = col === "name" ? "asc" : "desc";
   }
-  document.querySelectorAll("#breakdown-table th[aria-sort]").forEach((th) => th.removeAttribute("aria-sort"));
-  btn.closest("th").setAttribute("aria-sort", state.sortDir === "desc" ? "descending" : "ascending");
-  if (state.dashboard) renderTable(state.dashboard.groups, state.dashboard.totals);
+  state.page = 1;
+  syncSortControls();
+  rerenderTable();
 });
 
-// Settings dialog events
-document.getElementById("btn-settings").addEventListener("click", () => void openSettings());
-document.getElementById("btn-close-dialog").addEventListener("click", () => dialog.close());
-document.getElementById("btn-cancel-dialog").addEventListener("click", () => dialog.close());
-
-document.getElementById("remote-nodes-list").addEventListener("click", (e) => {
-  const btn = e.target.closest("[data-remove-node]");
-  if (!btn) return;
-  state.draftNodes.splice(Number(btn.dataset.removeNode), 1);
-  renderDraftNodes();
+document.getElementById("select-sort").addEventListener("change", (e) => {
+  [state.sortBy, state.sortDir] = e.target.value.split(":");
+  state.page = 1;
+  syncSortControls();
+  rerenderTable();
 });
+
+document.getElementById("breakdown-tbody").addEventListener("click", (e) => {
+  const row = e.target.closest("tr.data-row");
+  if (!row) return;
+  const key = row.dataset.row;
+  if (!state.openRows.delete(key)) state.openRows.add(key);
+  rerenderTable();
+});
+
+document.getElementById("pagination").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-page]");
+  if (!btn || btn.disabled) return;
+  state.page = Number(btn.dataset.page);
+  rerenderTable();
+  // Arrows disable at either end: keep keyboard focus inside the pager
+  if (document.activeElement === document.body) {
+    document.querySelector('#pagination [aria-current="page"]')?.focus({ preventScroll: true });
+  }
+});
+
+document.getElementById("settings-tabs").addEventListener("click", (e) => {
+  const tab = e.target.closest('[role="tab"]');
+  if (tab) selectSettingsTab(tab);
+});
+
+document.getElementById("settings-tabs").addEventListener("keydown", (e) => {
+  const tabs = [...e.currentTarget.querySelectorAll('[role="tab"]')];
+  const at = tabs.indexOf(e.target);
+  const next = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: tabs.length - 1 }[e.key];
+  if (at < 0 || next === undefined) return;
+  e.preventDefault();
+  const tab = tabs[(next + tabs.length) % tabs.length];
+  selectSettingsTab(tab);
+  tab.focus();
+});
+
+document.getElementById("live-probes-switch").addEventListener("change", async (e) => {
+  const enabled = e.target.checked;
+  try {
+    await apiJson("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ liveProbesEnabled: enabled }),
+    });
+    if (state.committedSettings) state.committedSettings.liveProbesEnabled = enabled;
+    await loadQuotas({ refresh: enabled, liveOverride: enabled });
+  } catch (err) {
+    e.target.checked = !enabled;
+    showError(`Could not update live quota mode: ${err.message}`);
+  }
+});
+
+for (const id of ["cfg-monthly-usd", "cfg-daily-usd", "cfg-warn-pct"]) {
+  document.getElementById(id).addEventListener("input", markDirty);
+}
+
+document.getElementById("btn-show-add-node").addEventListener("click", () => {
+  showAddNodeForm(true);
+  document.getElementById("new-node-name").focus();
+});
+
+// Enter inside the add-node fields adds the node rather than saving the whole form
+document.getElementById("add-node-form").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.target.tagName !== "INPUT") return;
+  e.preventDefault();
+  addDraftNode();
+});
+
+document.getElementById("btn-add-node").addEventListener("click", addDraftNode);
 
 document.getElementById("btn-test-node").addEventListener("click", async () => {
   const url = document.getElementById("new-node-url").value.trim();
@@ -1696,56 +1980,63 @@ document.getElementById("btn-test-node").addEventListener("click", async () => {
   }
 });
 
-document.getElementById("btn-add-node").addEventListener("click", () => {
-  const name = document.getElementById("new-node-name").value.trim() || "VPS";
-  const role = document.getElementById("new-node-role").value;
-  const url = document.getElementById("new-node-url").value.trim().replace(/\/+$/, "");
-  const token = document.getElementById("new-node-token").value.trim();
-  const out = document.getElementById("node-test-result");
-  if (!url.startsWith("http://") && !url.startsWith("https://")) {
-    out.textContent = "URL must start with http:// or https://";
-    return;
-  }
-  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `node-${Date.now()}`;
-  state.draftNodes.push({ id, name, role, url, token, enabled: true, hasToken: Boolean(token) });
-  document.getElementById("new-node-name").value = "";
-  document.getElementById("new-node-url").value = "";
-  document.getElementById("new-node-token").value = "";
-  out.textContent = `Added "${name}" — click Save changes to apply.`;
-  renderDraftNodes();
+document.getElementById("remote-nodes-list").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-remove-node]");
+  if (!btn || !state.settingsLoaded) return;
+  btn.closest("[popover]")?.hidePopover();
+  const gone = state.draftNodes.find((n) => n.id === btn.dataset.removeNode);
+  if (gone) state.retiredNodes.set(gone.id, gone.url);
+  state.draftNodes = state.draftNodes.filter((n) => n.id !== btn.dataset.removeNode);
+  markDirty();
+  renderNodeStrip(state.dashboard?.nodes || []);
 });
 
-document.getElementById("settings-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const statusEl = document.getElementById("settings-save-status");
-  statusEl.textContent = "Saving…";
-  const payload = {
-    budget: {
-      monthlyUsd: document.getElementById("cfg-monthly-usd").value || null,
-      dailyUsd: document.getElementById("cfg-daily-usd").value || null,
-      warnAtPercent: Number(document.getElementById("cfg-warn-pct").value) || 80,
-    },
-    remoteNodes: state.draftNodes.map((n) => ({
-      id: n.id,
-      name: n.name,
-      role: n.role,
-      url: n.url,
-      token: n.token || "",
-      enabled: n.enabled !== false,
-    })),
-  };
-  try {
-    await apiJson("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    dialog.close();
-    await Promise.all([loadDashboard({ refresh: true }), loadQuotas({ refresh: false })]);
-  } catch (err) {
-    statusEl.textContent = `Save failed: ${err.message}`;
+document.getElementById("btn-cancel-settings").addEventListener("click", async () => {
+  clearAddNodeForm();
+  showAddNodeForm(false);
+  state.settingsDraftRev += 1;
+  if (state.committedSettings) {
+    restoreDraft();
+    state.settingsDirty = false;
+    setSettingsStatus("Changes discarded.");
+    return;
   }
+  // No snapshot yet: the server is the only source, and a failed reload keeps the draft dirty
+  state.settingsDirty = true;
+  if (await loadSettingsDraft()) setSettingsStatus("Changes discarded.");
 });
+
+settingsForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void saveSettings();
+});
+
+// Popovers sit in the top layer: place each one under the button that opened it
+document.addEventListener("toggle", (e) => {
+  const pop = e.target;
+  if (!(pop instanceof HTMLElement) || !pop.classList.contains("popover") || e.newState !== "open") return;
+  pop.style.top = "";
+  pop.style.left = "";
+  if (pop.classList.contains("filters-popover") && window.matchMedia("(max-width: 768px)").matches) return; // bottom sheet
+  const invoker = document.querySelector(`[popovertarget="${CSS.escape(pop.id)}"]`);
+  if (!invoker) return;
+  const box = invoker.getBoundingClientRect();
+  const below = box.bottom + 8;
+  const fits = below + pop.offsetHeight <= window.innerHeight - 8;
+  pop.style.top = `${fits ? below : Math.max(8, box.top - pop.offsetHeight - 8)}px`;
+  pop.style.left = `${Math.max(8, Math.min(box.right - pop.offsetWidth, window.innerWidth - pop.offsetWidth - 8))}px`;
+}, true);
+
+// Redraw on the next frame: resizing inside the observer callback triggers its loop warning
+let resizeFrame = 0;
+new ResizeObserver(() => {
+  if (resizeFrame) return;
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    const next = Math.round(document.getElementById("chart-stage").clientWidth);
+    if (next && state.dashboard && Math.abs(next - chartWidth) > 4) renderChart(state.dashboard.periods);
+  });
+}).observe(document.getElementById("chart-stage"));
 
 // Live countdown tick every 30s + quiet periodic refresh every 60s
 setInterval(() => {
@@ -1756,8 +2047,12 @@ setInterval(() => {
 setInterval(() => {
   if (document.visibilityState === "hidden") return;
   void loadDashboard();
+  void loadQuotas();
 }, 60_000);
 
 // Initial parallel boot: fast usage first, live quotas asynchronously
+syncAppearance();
+syncSortControls();
+applyRoute();
 void loadDashboard();
 void loadQuotas();

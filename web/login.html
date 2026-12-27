@@ -17,27 +17,37 @@
 </head>
 <body>
   <main class="login-wrap">
-    <section class="card login-card" aria-labelledby="login-title">
-      <div>
-        <div class="login-head">
-          <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
-            <rect x="2" y="2" width="20" height="20" rx="5" fill="currentColor" opacity="0.14"/>
-            <path d="M7 15.5V11m5 4.5V7.5m5 8V10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-          </svg>
-          <h1 id="login-title">OpenBill</h1>
-        </div>
-        <p class="login-sub">Enter your dashboard password to view PC &amp; VPS AI usage. Your session stays signed in for 30 days.</p>
+    <section class="login-card" aria-labelledby="login-title">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+          <path d="M1.5 12h5v10h-5zM9.5 7h5v15h-5zM17.5 2h5v20h-5z" fill="currentColor"/>
+        </svg>
+        <span class="brand-name">OpenBill</span>
       </div>
+      <h1 id="login-title">Sign in</h1>
+      <p class="login-sub">Monitor AI usage across your devices.</p>
 
       <form id="login-form" class="login-form">
         <input type="text" name="username" value="openbill" autocomplete="username" class="sr-only" tabindex="-1" aria-hidden="true">
-        <label class="field">
-          <span>Password</span>
-          <input id="login-password" name="password" type="password" class="input" autocomplete="current-password" required autofocus placeholder="Dashboard password">
-        </label>
+        <label for="login-password">Password</label>
+        <div class="password-wrap">
+          <input id="login-password" name="password" type="password" class="input" autocomplete="current-password" required autofocus>
+          <button type="button" class="icon-btn" id="toggle-password" aria-pressed="false" aria-label="Show password" aria-controls="login-password">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/>
+              <circle cx="12" cy="12" r="2.8"/>
+              <path class="eye-slash" d="M4 20 20 4"/>
+            </svg>
+          </button>
+        </div>
         <div id="login-error" class="login-err" role="alert" hidden></div>
         <button id="login-submit" type="submit" class="btn btn-primary">Sign in</button>
       </form>
+
+      <p class="login-foot">
+        <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3.5 7h9v7h-9zM5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>
+        You’ll stay signed in for 30 days.
+      </p>
     </section>
   </main>
 
@@ -46,6 +56,14 @@
     const pwInput = document.getElementById("login-password");
     const errEl = document.getElementById("login-error");
     const btn = document.getElementById("login-submit");
+    const reveal = document.getElementById("toggle-password");
+
+    // The label stays "Show password"; aria-pressed carries the state
+    reveal.addEventListener("click", () => {
+      const show = pwInput.type === "password";
+      pwInput.type = show ? "text" : "password";
+      reveal.setAttribute("aria-pressed", String(show));
+    });
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
