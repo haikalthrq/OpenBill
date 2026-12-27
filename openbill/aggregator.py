@@ -21,6 +21,19 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from openbill.config import SUPPORTED_AGENTS, OpenBillConfig, RemoteNodeConfig
+from openbill.pacing import (
+    FIVE_HOUR_SEC,
+    MAX_FUTURE_SKEW_MS,
+    QUOTA_WINDOWS,
+    RECENT_LOOKBACK_MS,
+    WEEKLY_SEC,
+    _valid_ts_ms,
+    compute_recent_burn,
+    extract_history_samples,
+    is_account_key,
+    is_utf8_text,
+    valid_window_duration_sec,
+)
 from openbill.parsers import sync_all_agents
 from openbill.parsers.antigravity import (
     agy_profile_agent_id,
@@ -28,7 +41,7 @@ from openbill.parsers.antigravity import (
     format_agent_label,
     is_agy_profile_agent,
 )
-from openbill.quotas import QuotaManager
+from openbill.quotas import QuotaManager, _iso_from_ms
 from openbill.storage import UsageStore
 from openbill.wsl import sync_wsl_nodes
 
@@ -164,7 +177,7 @@ def _providers_of(report: Any) -> list[dict[str, Any]]:
     providers = report.get("providers") if isinstance(report, dict) else None
     if not isinstance(providers, list):
         return []
-    return [p for p in providers if isinstance(p, dict) and isinstance(p.get("agent"), str) and p["agent"]]
+    return [p for p in providers if isinstance(p, dict) and is_utf8_text(p.get("agent"), non_empty=True)]
 
 
 def _sanitize_quota_report(report: dict[str, Any]) -> None:
@@ -511,7 +524,10 @@ class HubAggregator:
                     qp["nodeRole"] = pn["node_role"]
                     qp["refreshing"] = []
                     _sanitize_quota_report(qp)
+                    quotas_ms = _valid_ts_ms(pn.get("quotas_pushed_ms"))
                     for p in qp["providers"]:
+                        if quotas_ms is not None and not p.get("windowStatsAt"):
+                            p["windowStatsAt"] = _iso_from_ms(quotas_ms)
                         p["nodeId"] = nid
                         p["nodeName"] = pn["node_name"]
                         p["nodeRole"] = pn["node_role"]
@@ -573,15 +589,34 @@ class HubAggregator:
         )
         return agents
 
-    def _filter_by_node(self, events: list[dict[str, Any]], node_filter: str) -> list[dict[str, Any]]:
-        nf = (node_filter or "all").strip().lower()
+    def _filter_by_node(
+        self,
+        items: list[dict[str, Any]],
+        node_filter: str,
+        nodes: list[dict[str, Any]],
+        *,
+        id_key: str = "node_id",
+        role_key: str = "node_role",
+    ) -> list[dict[str, Any]]:
+        """Select by exact node id first, then unambiguous case-insensitive id, then role fallback."""
+        raw = (node_filter or "all").strip()
+        nf = raw.lower()
         if nf == "all":
-            return events
-        return [
-            e
-            for e in events
-            if str(e.get("node_id", "")).lower() == nf or str(e.get("node_role", "")).lower() == nf
-        ]
+            return items
+        exact_items = [x for x in items if str(x.get(id_key, "")) == raw]
+        if exact_items or any(str(n.get("id", "")) == raw for n in nodes):
+            return exact_items
+        ci_ids = {
+            str(n.get("id", "")) for n in nodes if str(n.get("id", "")).lower() == nf
+        } | {
+            str(x.get(id_key, "")) for x in items if str(x.get(id_key, "")).lower() == nf
+        }
+        if len(ci_ids) == 1:
+            target = next(iter(ci_ids))
+            return [x for x in items if str(x.get(id_key, "")) == target]
+        if len(ci_ids) > 1:
+            return []
+        return [x for x in items if str(x.get(role_key, "")).lower() == nf]
 
     def build_dashboard(
         self,
@@ -653,7 +688,7 @@ class HubAggregator:
         # One snapshot for both the dropdown and the cache key, so the two can never diverge
         members = membership()
 
-        node_events = self._filter_by_node(all_events, node_filter)
+        node_events = self._filter_by_node(all_events, node_filter, nodes)
 
         # Compute budget spend (MTD & today) for selected node scope BEFORE range/agent filters
         mtd_usd = 0.0
@@ -706,16 +741,17 @@ class HubAggregator:
         totals = _aggregate_totals(scoped)
         groups = _aggregate_groups(scoped, group_by)
         by_agent = _aggregate_groups(scoped, "agent")
-        by_node = _aggregate_groups(self._filter_by_node(all_events, "all"), "node", since_ms=since_ms)
+        by_node = _aggregate_groups(all_events, "node", since_ms=since_ms)
         periods = _aggregate_periods(scoped, groups[:5], group_by, since_ms, until_ms, resolved_interval, tz_offset_min)
 
         # Filter quota rows to match node_filter when requested
-        filtered_quotas: list[dict[str, Any]] = []
-        nf = (node_filter or "all").strip().lower()
-        for qr in quota_reports:
-            for p in qr.get("providers") or []:
-                if nf == "all" or str(p.get("nodeId", "")).lower() == nf or str(p.get("nodeRole", "")).lower() == nf:
-                    filtered_quotas.append(p)
+        filtered_quotas = self._filter_by_node(
+            [p for qr in quota_reports for p in qr.get("providers") or []],
+            node_filter,
+            nodes,
+            id_key="nodeId",
+            role_key="nodeRole",
+        )
 
         result = {
             "generatedAt": datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -770,14 +806,22 @@ class HubAggregator:
             include_events=False,
         )
         nf = (node_filter or "all").strip().lower()
-        providers: list[dict[str, Any]] = []
         refreshing: list[str] = []
+        all_providers = [p for qr in quota_reports for p in qr.get("providers") or []]
+        # History covers every node, whatever the filter; repeated polls are deduplicated by the store
+        # A poll is not an acquisition time, so cards without a reading time are not recorded
+        try:
+            self.store.record_quota_samples(
+                extract_history_samples(all_providers, fallback_observed_ms=None),
+                now_ms=now_ms,
+            )
+        except Exception:
+            pass
         for qr in quota_reports:
             for r_ag in qr.get("refreshing") or []:
                 refreshing.append(f"{qr.get('nodeId', 'local')}:{r_ag}")
-            for p in qr.get("providers") or []:
-                if nf == "all" or str(p.get("nodeId", "")).lower() == nf or str(p.get("nodeRole", "")).lower() == nf:
-                    providers.append(p)
+        selected = self._filter_by_node(all_providers, node_filter, nodes, id_key="nodeId", role_key="nodeRole")
+        providers = [self._with_recent_burn(p, merged=nf == "all", now_ms=now_ms) for p in selected]
         return {
             "fetchedAt": datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
             "liveProbesEnabled": self.cfg.live_probes_enabled if live_override is None else live_override,
@@ -786,11 +830,53 @@ class HubAggregator:
             "providers": providers,
         }
 
+    def _with_recent_burn(self, provider: dict[str, Any], *, merged: bool, now_ms: int) -> dict[str, Any]:
+        """Copy of a provider card with pacing fields; the source card may be cached, so it is not mutated."""
+        out = dict(provider)
+        current = {s["window_kind"]: s for s in extract_history_samples([provider])}
+        for field, window_kind in QUOTA_WINDOWS:
+            win = provider.get(field)
+            if not isinstance(win, dict):
+                continue
+            default_dur = FIVE_HOUR_SEC if window_kind == "5h" else WEEKLY_SEC
+            duration = valid_window_duration_sec(win.get("windowDurationSec"), default_dur) or default_dur
+            burn = None
+            now = current.get(window_kind)
+            if now and _valid_ts_ms(now["observed_ms"], max_ms=now_ms + MAX_FUTURE_SKEW_MS) is not None:
+                key = now["account_key"]
+                by_account = merged and is_account_key(key)
+                identity = (
+                    {"account_key": key} if by_account else {"node_id": now["node_id"], "agent": now["agent"]}
+                )
+                try:
+                    history = self.store.query_quota_history(
+                        **identity,
+                        window_kind=window_kind,
+                        since_ms=now["observed_ms"] - RECENT_LOOKBACK_MS[window_kind],
+                        until_ms=now["observed_ms"],
+                        limit=20_000,
+                    )
+                    burn = compute_recent_burn(
+                        # A node may have been signed in to another account earlier
+                        [s for s in history if s["account_key"] == key],
+                        window_kind=window_kind,
+                        current_used_percent=now["used_percent"],
+                        current_observed_ms=now["observed_ms"],
+                        current_resets_at_ms=now["resets_at_ms"],
+                        scope="account" if by_account else "node",
+                    )
+                except Exception:
+                    burn = None
+            out[field] = {**win, "windowDurationSec": duration, "recentBurn": burn}
+        return out
+
     def build_csv(self, node_filter: str = "all", rng: str = "30d", agent_filter: str = "all", model_filter: str = "all") -> str:
         now_ms = int(time.time() * 1000)
         since_ms, until_ms = range_bounds_ms(rng if rng in RANGE_DAYS else "30d", now_ms)
-        _, all_events, _ = self.collect_all_nodes(since_ms=since_ms, until_ms=until_ms, force=False, include_quotas=False)
-        scoped = self._filter_by_node(all_events, node_filter)
+        nodes, all_events, _ = self.collect_all_nodes(
+            since_ms=since_ms, until_ms=until_ms, force=False, include_quotas=False
+        )
+        scoped = self._filter_by_node(all_events, node_filter, nodes)
         af = (agent_filter or "all").strip().lower()
         mf = (model_filter or "all").strip().lower()
 

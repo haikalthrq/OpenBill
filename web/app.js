@@ -317,7 +317,7 @@ function escapeHtml(s) {
 
 function formatLocalStamp(isoStr, withZone = false) {
   if (!isoStr) return "";
-  const d = new Date(isoStr);
+  const d = new Date(typeof isoStr === "number" ? parseTimestampMs(isoStr) : isoStr);
   if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(withZone ? { timeZoneName: "short" } : {}) });
 }
@@ -329,10 +329,22 @@ function formatClock(isoStr) {
   return d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" });
 }
 
+// Same epoch bounds as openbill/pacing.py
+const MIN_VALID_TS_MS = 1_577_836_800_000; // 2020-01-01 UTC
+const MAX_VALID_TS_MS = 4_102_444_800_000; // 2100-01-01 UTC
+
+/** ISO string or numeric epoch (seconds or ms) to epoch ms; NaN when malformed or out of bounds. */
 function parseTimestampMs(raw) {
-  if (!raw || typeof raw !== "string") return NaN;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? ms : NaN;
+  let ms = NaN;
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (typeof raw === "number" || /^\d+$/.test(text)) {
+    const num = Number(raw);
+    ms = num >= 1e9 && num < 1e11 ? num * 1000 : num;
+  } else if (text) {
+    // A stamp without a zone is UTC, as on the server
+    ms = Date.parse(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(text) ? `${text}Z` : text);
+  }
+  return ms >= MIN_VALID_TS_MS && ms <= MAX_VALID_TS_MS ? ms : NaN;
 }
 
 /** Time remaining until an ISO reset timestamp, as its two largest units: "1d 4h", "2h 14m". */
@@ -341,13 +353,18 @@ function formatResetCountdown(isoStr, now = Date.now()) {
   if (!Number.isFinite(targetMs)) return null;
   const left = targetMs - now;
   if (left <= 0) return { due: true, text: "Reset due", targetMs };
+  return { due: false, text: formatDuration(left), targetMs };
+}
+
+/** A positive number of milliseconds as its two largest units. */
+function formatDuration(left) {
   const mins = Math.max(1, Math.floor(left / 60_000));
   const days = Math.floor(mins / 1440);
   const hours = Math.floor((mins % 1440) / 60);
   const parts = days > 0
     ? [`${days}d`, hours ? `${hours}h` : ""]
     : [hours ? `${hours}h` : "", mins % 60 ? `${mins % 60}m` : ""];
-  return { due: false, text: parts.filter(Boolean).join(" "), targetMs };
+  return parts.filter(Boolean).join(" ");
 }
 
 function formatRelativeAge(isoStr, now = Date.now()) {
@@ -545,8 +562,6 @@ function knownNodes() {
 function renderQuotaPlaceholder(text) {
   const verdict = document.getElementById("quota-verdict");
   if (verdict) { verdict.hidden = true; swapHtml(verdict, ""); }
-  const mobileReset = document.getElementById("quota-next-reset-mobile");
-  if (mobileReset) { mobileReset.hidden = true; swapHtml(mobileReset, ""); }
   const grid = document.getElementById("quota-grid");
   if (grid) swapHtml(grid, `<div class="panel empty-state">${escapeHtml(text)}</div>`);
   const apiWrap = document.getElementById("quota-api");
@@ -972,10 +987,9 @@ function memberSnapshotMs(p, nodeById) {
   const explicit = parseTimestampMs(p?.windowStatsAt ?? p?.windowStats?.computedAt);
   if (Number.isFinite(explicit)) return explicit;
   const node = nodeById?.get(String(p?.nodeId));
-  // Pushed nodes only refresh quotas_json on full pushes (events-only chunks leave observedAt/fetchedAt old),
-  // so prefer observedAt/fetchedAt when present on pushed nodes and fall back to lastSyncAt for estimated rows.
+  // Events-only pushes advance lastSyncAt without refreshing quotas, so it never dates a pushed snapshot
   if (node?.push) {
-    for (const candidate of [p?.observedAt, p?.fetchedAt, node?.lastSyncAt]) {
+    for (const candidate of [p?.windowStatsAt, p?.windowStats?.computedAt, p?.observedAt, p?.fetchedAt]) {
       const ms = parseTimestampMs(candidate);
       if (Number.isFinite(ms)) return ms;
     }
@@ -1059,29 +1073,42 @@ function accountTip(p) {
 function effectiveFiveHour(p, now = Date.now()) {
   // Weekly exhaustion only blocks the 5h window when the weekly window itself is actionable and <= 0
   return actionableLeft(p.weekly, now) === 0 && p.fiveHour?.available
-    ? { ...p.fiveHour, usedPercent: 100, remainingPercent: 0 }
+    ? { ...p.fiveHour, usedPercent: 100, remainingPercent: 0, blockedByWeekly: true }
     : p.fiveHour;
 }
 
-function quotaUrgencyTuple(p, now = Date.now()) {
-  const fh = effectiveFiveHour(p, now);
-  const lefts = [actionableLeft(fh, now), actionableLeft(p.weekly, now)].filter((v) => v !== null);
-  const minLeft = lefts.length ? Math.min(...lefts) : Infinity;
-  const resets = [fh, p.weekly]
-    .filter((w) => w?.available && !w?.resetDue)
-    .map((w) => parseTimestampMs(w.resetsAt))
+function quotaUrgencySummary(p, now = Date.now()) {
+  const windows = accountWindows(p, now);
+  const rated = windows.filter((w) => w.pacing).sort((a, b) => compareWindows(a, b, now));
+  const rank = rated.length ? TIER_RANK[rated[0].pacing.tier] : UNREPORTED_RANK;
+  const worst = rated.filter((w) => TIER_RANK[w.pacing.tier] === rank);
+  const lowest = (list, pick) => Math.min(Infinity, ...list.map(pick));
+  const resets = windows
+    .filter((w) => w.win?.available && !w.win?.resetDue)
+    .map((w) => parseTimestampMs(w.win.resetsAt))
     .filter((ms) => Number.isFinite(ms) && ms > now);
-  const nextReset = resets.length ? Math.min(...resets) : Infinity;
-  return [minLeft, nextReset, quotaOrder(p)];
+  return {
+    rank,
+    worst: rated[0] ?? null,
+    runway: lowest(worst, (w) => windowRunway(w, now)),
+    coverage: lowest(worst, windowCoverage),
+    projected: lowest(worst, (w) => w.pacing.projectedLeftAtReset ?? Infinity),
+    minLeft: lowest(rated, (w) => w.pacing.left),
+    nextReset: resets.length ? Math.min(...resets) : Infinity,
+  };
 }
 
 function compareUrgency(a, b, now = Date.now()) {
-  const [aMin, aRes, aOrd] = quotaUrgencyTuple(a, now);
-  const [bMin, bRes, bOrd] = quotaUrgencyTuple(b, now);
-  if (aMin !== bMin) return aMin - bMin;
-  if (aRes !== bRes) return aRes - bRes;
-  if (aOrd !== bOrd) return aOrd - bOrd;
-  return String(a.id).localeCompare(String(b.id));
+  const x = quotaUrgencySummary(a, now);
+  const y = quotaUrgencySummary(b, now);
+  const keys = x.rank <= TIER_RANK.low
+    ? ["rank", "runway", "coverage", "minLeft"]
+    : ["rank", "projected", "minLeft", "nextReset"];
+  for (const key of keys) {
+    const diff = compareNum(x[key], y[key]);
+    if (diff) return diff;
+  }
+  return quotaOrder(a) - quotaOrder(b) || String(a.id).localeCompare(String(b.id));
 }
 
 function isLiveSource(source) {
@@ -1163,6 +1190,273 @@ const FIVE_HOUR_MS = 5 * 3600_000;
 const SEVEN_DAY_MS = 7 * 86400_000;
 const THIRTY_DAY_MS = 30 * 86400_000;
 
+// ---------------------------------------------------------------------------
+// Quota pacing: mirrors evaluate_window_pacing in openbill/pacing.py
+// ---------------------------------------------------------------------------
+const MAX_WINDOW_DURATION_SEC = 366 * 86400;
+const RECENT_LOOKBACK_MS = { "5h": 90 * 60_000, weekly: 24 * 3600_000 };
+const HYBRID_MAX_WEIGHT = { "5h": 0.55, weekly: 0.40 };
+const WARMUP_MS = { "5h": 15 * 60_000, weekly: 2 * 3600_000 };
+const TIER_RANK = { critical: 0, low: 1, normal: 2, safe: 3 };
+const UNREPORTED_RANK = 4;
+const TIER_INFO = {
+  critical: { label: "Critical", cls: "sev-danger", tone: "tone-danger" },
+  low: { label: "Low", cls: "sev-warn", tone: "tone-warn" },
+  normal: { label: "Normal", cls: "sev-normal", tone: "tone-normal" },
+  safe: { label: "Safe", cls: "sev-ok", tone: "tone-ok" },
+};
+
+function staticTier(left) {
+  if (left < 20) return "critical";
+  if (left < 50) return "low";
+  if (left < 75) return "normal";
+  return "safe";
+}
+
+/** Full-window runway verdict for one actionable window; rates are percent of the window per hour. */
+function evaluateWindowPacing(win, kind, observedIso, now = Date.now()) {
+  const status = windowStatus(win, now);
+  if (status.state !== "actionable") return null;
+  const left = status.left;
+  const used = 100 - left;
+  const result = {
+    tier: "critical", method: "static", left, used, blocked: false, idealLeftPct: null, pace: null,
+    avgRate: null, recentRate: null, recent: null, effectiveRate: null, budgetRatePerHour: null,
+    projectedLeftAtReset: null, willLastFull: null, runwayMs: null, coverageRatio: null,
+    emptyAtMs: null, resetsAtMs: null, elapsedMs: null,
+  };
+  if (win.blockedByWeekly) return { ...result, blocked: true };
+
+  const durationSec = win.windowDurationSec;
+  const wholeSec = Number.isFinite(durationSec) && durationSec > 0 && durationSec <= MAX_WINDOW_DURATION_SEC
+    ? Math.trunc(durationSec)
+    : 0;
+  const durationMs = wholeSec ? wholeSec * 1000 : kind === "5h" ? FIVE_HOUR_MS : SEVEN_DAY_MS;
+  const resetsAtMs = parseTimestampMs(win.resetsAt);
+  const obsMs = parseTimestampMs(observedIso);
+  // Anchor at the reading time: a cached snapshot says nothing about consumption since then
+  const refMs = Number.isFinite(obsMs) ? Math.min(now, obsMs) : now;
+
+  let remainingMs = null;
+  let remAtRefMs = null;
+  if (Number.isFinite(resetsAtMs) && resetsAtMs > now) {
+    remainingMs = resetsAtMs - now;
+    remAtRefMs = resetsAtMs - refMs;
+    result.resetsAtMs = resetsAtMs;
+    result.elapsedMs = Math.min(durationMs, Math.max(0, refMs - (resetsAtMs - durationMs)));
+    result.idealLeftPct = clampPct((remAtRefMs / durationMs) * 100);
+    if (result.elapsedMs > 0 && (result.elapsedMs >= WARMUP_MS[kind] || used >= 15)) {
+      result.avgRate = used / (result.elapsedMs / 3_600_000);
+    }
+  }
+
+  let weight = 0;
+  const burn = win.recentBurn;
+  if (burn && Number.isFinite(burn.ratePerHour) && burn.ratePerHour >= 0
+    && Number.isFinite(burn.spanMs) && burn.spanMs > 0
+    && Number.isFinite(burn.toMs) && now - burn.toMs <= 2 * RECENT_LOOKBACK_MS[kind]) {
+    weight = Math.min(HYBRID_MAX_WEIGHT[kind], (burn.spanMs / RECENT_LOOKBACK_MS[kind]) * HYBRID_MAX_WEIGHT[kind]);
+    result.recentRate = burn.ratePerHour;
+    result.recent = burn;
+  }
+
+  const { avgRate, recentRate, elapsedMs } = result;
+  if (remAtRefMs !== null) {
+    if (recentRate !== null && avgRate !== null) {
+      result.effectiveRate = weight * recentRate + (1 - weight) * avgRate;
+      result.method = "hybrid";
+    } else if (recentRate !== null) {
+      result.effectiveRate = recentRate;
+      result.method = "recent";
+    } else if (avgRate !== null) {
+      result.effectiveRate = avgRate;
+      result.method = "window";
+    }
+    const remAtRefHours = remAtRefMs / 3_600_000;
+    result.budgetRatePerHour = left / remAtRefHours;
+    const rate = result.effectiveRate;
+    if (rate !== null) {
+      result.pace = rate / (100 / (durationMs / 3_600_000));
+      result.projectedLeftAtReset = left - rate * remAtRefHours;
+      result.willLastFull = result.projectedLeftAtReset >= 0;
+      result.runwayMs = rate > 0 ? (left / rate) * 3_600_000 : Infinity;
+      result.coverageRatio = rate > 0 ? result.runwayMs / remAtRefMs : Infinity;
+      if (rate > 0 && !result.willLastFull) result.emptyAtMs = refMs + result.runwayMs;
+    }
+  }
+
+  const { pace, projectedLeftAtReset: projected, runwayMs, coverageRatio } = result;
+  if (left <= 0 || (left <= 5 && remainingMs !== null && remainingMs > 15 * 60_000)) {
+    result.tier = "critical";
+  } else if (used === 0) {
+    result.tier = "safe";
+    result.method = "early";
+  } else if (elapsedMs !== null && elapsedMs < WARMUP_MS[kind] && used < 15 && recentRate === null) {
+    result.tier = left >= 70 ? "safe" : left >= 50 ? "normal" : staticTier(left);
+    result.method = "early";
+  } else if (result.effectiveRate === null) {
+    result.tier = staticTier(left);
+    result.method = "static";
+  } else if (projected >= 0) {
+    if (left <= 10 && projected < 5) result.tier = "low";
+    else result.tier = projected >= 20 && pace <= 0.85 ? "safe" : "normal";
+  } else {
+    const shortRunway = runwayMs < (kind === "5h" ? 45 * 60_000 : 12 * 3600_000);
+    result.tier = coverageRatio < 0.60 || pace > 1.50 || shortRunway ? "critical" : "low";
+  }
+  return result;
+}
+
+/** Each window is evaluated against the reading time of the node that contributed it. */
+function windowObservedAt(p, kind) {
+  return readingTimestamp((kind === "5h" ? p._fhMember : p._wkMember) || p);
+}
+
+function accountWindows(p, now = Date.now()) {
+  return [["5h", "5h", effectiveFiveHour(p, now)], ["Weekly", "weekly", p.weekly]].map(([name, kind, win]) => (
+    { name, kind, win, pacing: evaluateWindowPacing(win, kind, windowObservedAt(p, kind), now) }
+  ));
+}
+
+function compareNum(a, b) {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+const isExhausted = (w) => w.pacing.blocked || w.pacing.left <= 0;
+/** Runway left as of `now`; a cached reading's depletion time keeps counting down. */
+const windowRunway = (w, now) => {
+  if (isExhausted(w)) return 0;
+  const emptyAt = w.pacing.emptyAtMs;
+  if (Number.isFinite(emptyAt)) return Math.max(0, emptyAt - now);
+  return w.pacing.runwayMs ?? Infinity;
+};
+const windowCoverage = (w) => (isExhausted(w) ? 0 : w.pacing.coverageRatio ?? Infinity);
+
+/** Riskiest window first. On a tie the later reset wins, so a weekly block outranks the 5h it blocks. */
+function compareWindows(a, b, now = Date.now()) {
+  const rank = TIER_RANK[a.pacing.tier] - TIER_RANK[b.pacing.tier];
+  if (rank) return rank;
+  const atRisk = TIER_RANK[a.pacing.tier] <= TIER_RANK.low;
+  const diff = atRisk
+    ? compareNum(windowRunway(a, now), windowRunway(b, now)) || compareNum(windowCoverage(a), windowCoverage(b))
+    : compareNum(a.pacing.projectedLeftAtReset ?? Infinity, b.pacing.projectedLeftAtReset ?? Infinity);
+  return diff
+    || compareNum(a.pacing.left, b.pacing.left)
+    // The exhausted source window outranks the one it blocks
+    || compareNum(Number(a.pacing.blocked), Number(b.pacing.blocked))
+    || compareNum(parseTimestampMs(b.win.resetsAt) || 0, parseTimestampMs(a.win.resetsAt) || 0);
+}
+
+/** Duration as its two largest units; callers pass a positive number of milliseconds. */
+function fmtSpan(ms) {
+  return ms > 0 ? formatDuration(ms) : "1m";
+}
+
+function fmtRateNum(v) {
+  if (v > 0 && v < 0.1) return "<0.1";
+  return v >= 100 ? fmtExact(Math.round(v)) : v.toFixed(1).replace(/\.0$/, "");
+}
+
+/** 5h windows read per hour; weekly reads per day unless that would exceed 100%. */
+function fmtBurnRate(perHour, kind) {
+  if (kind === "weekly" && perHour * 24 < 100) return `${fmtRateNum(perHour * 24)}%/d`;
+  return `${fmtRateNum(perHour)}%/h`;
+}
+
+function fmtPace(pace) {
+  return `${pace.toFixed(pace >= 10 ? 1 : 2)}×`;
+}
+
+function fmtEstClock(ms, now) {
+  const stamp = formatLocalStamp(new Date(ms).toISOString());
+  return new Date(ms).toDateString() === new Date(now).toDateString() ? stamp.split(", ").at(-1) : stamp;
+}
+
+/** Compact burn and full-window prediction shown under a quota meter. */
+function burnPrediction(pacing, win, kind, now) {
+  const { left, used, method, effectiveRate, emptyAtMs, elapsedMs } = pacing;
+  const riskCls = pacing.tier === "critical" ? "pred-danger" : "pred-warn";
+  if (pacing.blocked) return { rate: "", outlook: "Blocked by weekly limit", cls: "pred-danger pred-wrap", tip: "The weekly limit is used up, so this window cannot be spent" };
+  if (left <= 0) {
+    const cd = formatResetCountdown(win?.resetsAt, now);
+    return { rate: "", outlook: "Exhausted", tail: cd && !cd.due ? `resets in ${cd.text}` : "", cls: "pred-danger", tip: "Allowance used up for this window" };
+  }
+
+  const tips = [];
+  if (method === "hybrid") tips.push(`Hybrid: recent ${fmtBurnRate(pacing.recentRate, kind)} · window avg ${fmtBurnRate(pacing.avgRate, kind)}`);
+  else if (method === "recent") tips.push(`Recent burn ${fmtBurnRate(effectiveRate, kind)}`);
+  else if (method === "window") tips.push(`Window average ${fmtBurnRate(effectiveRate, kind)}`);
+  else if (method === "early") tips.push("Early window: too little history to project");
+  else tips.push("No burn data: severity follows the remaining allowance");
+  if (pacing.budgetRatePerHour !== null) tips.push(`Budget ${fmtBurnRate(pacing.budgetRatePerHour, kind)} to last until reset`);
+
+  let rate = "";
+  let outlook;
+  let tail = "";
+  let cls = "";
+  let spare = null;
+  if (used === 0) {
+    rate = fmtBurnRate(0, kind);
+    outlook = "Idle";
+    tail = pacing.resetsAtMs === null ? "" : "lasts to reset";
+  } else if (method === "early") {
+    rate = elapsedMs > 0 ? fmtBurnRate(used / (elapsedMs / 3_600_000), kind) : "";
+    outlook = "Early window";
+  } else if (pacing.willLastFull === true) {
+    rate = fmtBurnRate(effectiveRate, kind);
+    outlook = "Lasts to reset";
+    spare = Math.floor(pacing.projectedLeftAtReset);
+    tips.push(`~${spare}% spare at reset`);
+  } else if (pacing.willLastFull === false) {
+    rate = fmtBurnRate(effectiveRate, kind);
+    outlook = emptyAtMs > now ? `Empty ~${fmtSpan(emptyAtMs - now)}` : "Empty by now";
+    cls = riskCls;
+    tips.push(`Estimated empty ${fmtEstClock(emptyAtMs, now)}`);
+  } else {
+    outlook = "No pace data";
+  }
+  return { rate, outlook, tail, cls, spare, tip: tips.join(" · ") };
+}
+
+/** Full pacing breakdown lines for the expanded window card. */
+function pacingDetailLines(pacing, kind, now) {
+  const { left, used, method, effectiveRate, budgetRatePerHour, emptyAtMs, recent } = pacing;
+  if (pacing.blocked) return [{ text: "Blocked by weekly limit", cls: "pred-danger" }];
+  const lines = [];
+  if (left <= 0) lines.push({ text: "Exhausted until reset", cls: "pred-danger" });
+  else if (used === 0) lines.push({ text: pacing.resetsAtMs === null ? "Idle" : "Idle · lasts full window" });
+  else if (method === "early") lines.push({ text: "Early window — collecting baseline" });
+  else if (pacing.willLastFull === true) lines.push({ text: `Lasts full window (~${Math.floor(pacing.projectedLeftAtReset)}% spare at reset)` });
+  else if (pacing.willLastFull === false) {
+    const lead = emptyAtMs > now ? `Runs out in ~${fmtSpan(emptyAtMs - now)}` : "Likely empty by now";
+    lines.push({
+      text: `${lead} (est. ${fmtEstClock(emptyAtMs, now)} · ${fmtSpan(pacing.resetsAtMs - emptyAtMs)} before reset)`,
+      cls: pacing.tier === "critical" ? "pred-danger" : "pred-warn",
+    });
+  } else lines.push({ text: "Not enough data to project" });
+
+  const budget = budgetRatePerHour === null || left <= 0 ? "" : `budget ${fmtBurnRate(budgetRatePerHour, kind)}`;
+  if (effectiveRate !== null) {
+    const facts = [pacing.pace > 0 ? `${fmtPace(pacing.pace)} pace` : "", budget].filter(Boolean).join(" · ");
+    lines.push({ text: `Burn: ${fmtBurnRate(effectiveRate, kind)}${facts ? ` (${facts})` : ""}` });
+  } else if (budget && left > 0) {
+    lines.push({ text: `To last until reset: ${budget}` });
+  }
+
+  if (method === "hybrid" || method === "recent") {
+    const span = [
+      fmtSpan(recent.spanMs),
+      Number.isFinite(recent.sampleCount) ? `${recent.sampleCount} pts` : "",
+    ].filter(Boolean).join(", ");
+    const scope = recent.scope === "account" || recent.scope === "node" ? ` · ${recent.scope} history` : "";
+    const avg = method === "hybrid" ? ` · avg ${fmtBurnRate(pacing.avgRate, kind)}` : "";
+    lines.push({ text: `${method === "hybrid" ? "Hybrid: recent" : "Recent:"} ${fmtBurnRate(pacing.recentRate, kind)} (${span})${avg}${scope}`, cls: "muted" });
+  } else if (method === "window") {
+    lines.push({ text: "Window avg (collecting recent history…)", cls: "muted" });
+  }
+  return lines;
+}
+
 function mergeTopModels(members) {
   const map = new Map();
   for (const m of members) {
@@ -1184,7 +1478,8 @@ function mergeTopModels(members) {
 function isSnapshotStale(m, nodeById, maxAgeMs, now) {
   const snapMs = memberSnapshotMs(m, nodeById);
   if (Number.isFinite(snapMs)) return now - snapMs > maxAgeMs;
-  return nodeById.get(String(m.nodeId))?.online === false;
+  const node = nodeById.get(String(m.nodeId));
+  return Boolean(node?.push) || node?.online === false;
 }
 
 /** Order-independent, conflict-proof dedupe of subscription rows sharing (agent, email) in All nodes view. */
@@ -1332,10 +1627,16 @@ function dedupeQuotaRows(plans, nodes, nodeNameFn, now = Date.now()) {
   });
 }
 
-function meterHtml(left, label, muted = false) {
+function meterHtml(left, label, muted = false, toneOverride = "", idealLeftPct = null, pace = null) {
   const rounded = quotaPct(left);
-  const tone = muted ? "tone-muted" : toneForLeft(rounded);
-  return `<div class="meter ${tone}" role="meter" aria-label="${escapeHtml(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${rounded ?? 0}" aria-valuetext="${rounded === null ? "Not reported" : `${rounded}% left`}"><i style="width:${rounded ?? 0}%"></i></div>`;
+  const tone = muted ? "tone-muted" : toneOverride || toneForLeft(rounded);
+  const mark = !muted && Number.isFinite(idealLeftPct) && idealLeftPct >= 5 && idealLeftPct <= 95
+    ? `<span class="meter-pace-mark" style="left:${idealLeftPct.toFixed(1)}%" aria-hidden="true"></span>`
+    : "";
+  const tip = mark && rounded !== null
+    ? ` title="${rounded}% remaining vs ${Math.round(idealLeftPct)}% expected at even pace${pace > 0 ? ` (${fmtPace(pace)})` : ""}"`
+    : "";
+  return `<div class="meter ${tone}${mark ? " has-pace" : ""}"${tip} role="meter" aria-label="${escapeHtml(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${rounded ?? 0}" aria-valuetext="${rounded === null ? "Not reported" : `${rounded}% left`}"><i style="width:${rounded ?? 0}%"></i>${mark}</div>`;
 }
 
 /** Trailing 5h / 7d usage; snapshot freshness is judged before any token count. */
@@ -1344,26 +1645,47 @@ function windowUsage(p, nodeById, now = Date.now()) {
   const members = asList(p._members);
   return [["5h", "last5h", FIVE_HOUR_MS], ["7d", "last7d", SEVEN_DAY_MS]].map(([label, key, maxAge]) => {
     const fresh = members.filter((m) => !isSnapshotStale(m, nodeById, maxAge, now));
+    const reporting = fresh.filter((m) => Number.isFinite(m.windowStats?.[`${key}Tokens`]) && m.windowStats[`${key}Tokens`] >= 0);
     const tok = finiteNum(ws[`${key}Tokens`]);
     let status = "zero";
     if (!fresh.length) status = "stale";
-    else if (!fresh.some((m) => Number.isFinite(m.windowStats?.[`${key}Tokens`]))) status = "missing";
+    else if (!reporting.length) status = "missing";
     else if (tok > 0) status = "value";
-    return { label, status, tok, cost: ws[`${key}CostUsd`], partial: fresh.length > 0 && fresh.length < members.length };
+    return {
+      label, status, tok, cost: ws[`${key}CostUsd`],
+      partial: reporting.length > 0 && reporting.length < members.length,
+      hasStale: fresh.length < members.length,
+      hasMissing: reporting.length < fresh.length,
+    };
   });
+}
+
+/** Why a merged total is incomplete, or "" when every node contributed. */
+function partialNote(windows) {
+  const partial = windows.filter((w) => w.partial);
+  if (!partial.length) return "";
+  const stale = partial.some((w) => w.hasStale);
+  const missing = partial.some((w) => w.hasMissing);
+  if (stale && missing) return "Partial: incomplete node data";
+  return stale ? "Partial: stale node data excluded" : "Partial: missing node data";
+}
+
+/** Trailing-window average: tokens per hour over 5h, per day over 7d. */
+function fmtTokenRate(w) {
+  return w.label === "5h" ? `${fmtCompact(w.tok / 5)}/h` : `${fmtCompact(w.tok / 7)}/d`;
 }
 
 function quotaBurnLine(p, nodeById, now = Date.now()) {
   const windows = windowUsage(p, nodeById, now);
   const parts = windows
     .filter((w) => w.status === "value")
-    .map((w) => `${w.label}: ${fmtCompact(w.tok)} tok`);
+    .map((w) => `${w.label}: ${fmtCompact(w.tok)} tok · ${fmtTokenRate(w)}`);
   if (!parts.length) {
     if (windows.every((w) => w.status === "stale")) parts.push("Usage unavailable · stale");
     else if (windows.some((w) => w.status !== "zero")) parts.push("Usage unavailable");
-  } else if (windows.some((w) => w.partial)) {
-    parts.push("partial");
   }
+  const partial = partialNote(windows);
+  if (partial) parts.push(partial);
   const poolCount = asList(p.groups).filter(Boolean).length;
   if (poolCount > 1) parts.push(`${poolCount} pools`);
   return parts.join(" · ");
@@ -1377,7 +1699,7 @@ function quotaUsageCell(p, nodeById, now = Date.now()) {
   let lines;
   if (windows.some((w) => w.status === "value")) {
     lines = windows.filter((w) => w.status !== "zero").map((w) => (w.status === "value"
-      ? `<span class="use-line"><span class="use-key">${w.label}:</span> <strong>${fmtCompact(w.tok)}</strong> tok${Number.isFinite(w.cost) && w.cost > 0 ? ` <span class="muted">(~${fmtUsdShort(w.cost)} equiv.)</span>` : ""}</span>`
+      ? `<span class="use-line"><span class="use-key">${w.label}:</span> <strong>${fmtCompact(w.tok)}</strong> tok <span class="use-rate">· ${fmtTokenRate(w)}</span>${Number.isFinite(w.cost) && w.cost > 0 ? ` <span class="use-equiv">(~${fmtUsdShort(w.cost)} equiv.)</span>` : ""}</span>`
       : note(`${w.label}: ${gapText(w.status)}`)));
   } else if (windows.every((w) => w.status === "stale")) {
     lines = [note("Usage unavailable · stale")];
@@ -1386,7 +1708,8 @@ function quotaUsageCell(p, nodeById, now = Date.now()) {
   } else {
     lines = [note("No usage recorded")];
   }
-  if (windows.some((w) => w.partial)) lines.push(note("Partial: stale node data excluded"));
+  const partial = partialNote(windows);
+  if (partial) lines.push(note(partial));
   const pools = asList(p.groups).filter(Boolean).length;
   if (pools > 1) lines.push(note(`${pools} pools`));
   return `<td class="quota-usage-cell" data-label="Window usage">${lines.join("")}</td>`;
@@ -1411,8 +1734,19 @@ function quotaNodeBadges(p, nodeById, nodeNameFn) {
   }).map((m) => `<span class="node-token">${statusDot(nodeById.get(String(m.nodeId)))}${escapeHtml(nodeNameFn(m))}</span>`).join("");
 }
 
-function quotaCell(label, win, title, now = Date.now()) {
+function quotaCell(label, win, title, now, kind, observedIso) {
   const st = windowStatus(win, now);
+  const pacing = evaluateWindowPacing(win, kind, observedIso, now);
+  const tier = pacing ? TIER_INFO[pacing.tier] : null;
+  let burnHtml = "";
+  if (pacing) {
+    const pred = burnPrediction(pacing, win, kind, now);
+    const rate = pred.rate ? `<span class="pred-rate">${escapeHtml(pred.rate)} ·</span> ` : "";
+    const outlook = `<span class="pred-runway${pred.cls ? ` ${pred.cls}` : ""}">${escapeHtml(pred.outlook)}</span>`;
+    const tail = pred.tail ? ` <span class="pred-tail">· ${escapeHtml(pred.tail)}</span>` : "";
+    const spare = pred.spare === null || pred.spare === undefined ? "" : ` <span class="pred-spare">· ~${pred.spare}% spare</span>`;
+    burnHtml = `<span class="quota-burn-pred" title="${escapeHtml(pred.tip)}">${rate}${outlook}${tail}${spare}</span>`;
+  }
   let resetHtml = `<span class="status-pill status-muted" title="Provider or node did not report this window">Not reported</span>`;
   if (st.state === "elapsed") {
     resetHtml = `<span class="status-pill status-warn" title="Reset window elapsed; awaiting next live check">Reset due</span>`;
@@ -1427,16 +1761,29 @@ function quotaCell(label, win, title, now = Date.now()) {
     <td class="quota-window-cell" data-label="${label}">
       <span class="quota-pct-row">
         <span class="quota-pct">${st.pct === null ? "—" : `${st.pct}%`}</span>
-        ${st.sev ? `<span class="sev-badge ${st.sev.cls}">${st.sev.label}</span>` : ""}
+        ${tier ? `<span class="sev-badge ${tier.cls}">${tier.label}</span>` : ""}
+        ${pacing?.pace > 0 ? `<span class="quota-pace-tag" title="Burn pace: 1× spends the window evenly">${fmtPace(pacing.pace)}</span>` : ""}
       </span>
-      ${meterHtml(st.left, `${title} ${label}`, st.state !== "actionable")}
+      ${meterHtml(st.left, `${title} ${label}`, st.state !== "actionable", tier?.tone, pacing?.idealLeftPct, pacing?.pace)}
       <span class="quota-reset">${resetHtml}</span>
+      ${burnHtml}
     </td>
   `;
 }
 
-function quotaWindowCardHtml(title, win, usage, staleNodes, groupList, now) {
+function quotaWindowCardHtml(title, win, usage, staleNodes, groupList, now, kind, observedIso) {
   const st = windowStatus(win, now);
+  const pacing = evaluateWindowPacing(win, kind, observedIso, now);
+  const tier = pacing ? TIER_INFO[pacing.tier] : null;
+  const paceLines = pacing
+    ? pacingDetailLines(pacing, kind, now).map((l) => `<span class="${l.cls || ""}">${escapeHtml(l.text)}</span>`).join("")
+    : "";
+  const usageFacts = usage.status === "value"
+    ? [
+      `${fmtTokenRate(usage)} trailing ${usage.label}`,
+      Number.isFinite(usage.cost) && usage.cost > 0 ? `~${fmtUsd(usage.cost)} equiv.` : "",
+    ].filter(Boolean).join(" · ")
+    : "";
   const scope = win?.meter && groupList.length ? humanizeModelSlugs(win.meter) : "";
   const resetText = st.state === "elapsed"
     ? "Reset due (awaiting live check)"
@@ -1449,12 +1796,13 @@ function quotaWindowCardHtml(title, win, usage, staleNodes, groupList, now) {
       ? "Unavailable"
       : usage.status === "zero"
         ? "No usage recorded"
-        : `${fmtCompact(usage.tok)} tok${Number.isFinite(usage.cost) && usage.cost > 0 ? ` (~${fmtUsd(usage.cost)} equiv.)` : ""}`;
-  const staleNote = usage.partial && asList(staleNodes).length
-    ? `Excludes stale snapshot from ${staleNodes.join(", ")}`
-    : "";
-  const badgeHtml = st.sev
-    ? `<span class="sev-badge ${st.sev.cls}">${st.sev.label}</span>`
+        : `${fmtCompact(usage.tok)} tok (${usageFacts})`;
+  const staleNote = [
+    usage.partial && asList(staleNodes).length ? `Excludes stale snapshot from ${staleNodes.join(", ")}` : "",
+    usage.partial && usage.hasMissing ? "Some nodes did not report usage" : "",
+  ].filter(Boolean).join(" · ");
+  const badgeHtml = tier
+    ? `<span class="sev-badge ${tier.cls}">${tier.label}</span>`
     : st.state === "elapsed"
       ? `<span class="status-pill status-warn">Reset due</span>`
       : `<span class="status-pill status-muted">Not reported</span>`;
@@ -1468,8 +1816,9 @@ function quotaWindowCardHtml(title, win, usage, staleNodes, groupList, now) {
         <strong>${st.pct === null ? "—" : `${st.pct}%`}</strong>
         <span class="muted">${st.state === "elapsed" ? "window elapsed · awaiting refresh" : st.pct === null ? "remaining unavailable" : `left · ${100 - st.pct}% used`}</span>
       </div>
-      ${meterHtml(st.left, title, st.state !== "actionable")}
+      ${meterHtml(st.left, title, st.state !== "actionable", tier?.tone, pacing?.idealLeftPct, pacing?.pace)}
       <div class="quota-window-meta">
+        ${paceLines}
         <span>${escapeHtml(resetText)}</span>
         <span>Usage: ${escapeHtml(usageText)}</span>
         ${staleNote ? `<span class="muted">${escapeHtml(staleNote)}</span>` : ""}
@@ -1487,8 +1836,8 @@ function quotaDetailHtml(p, fiveHour, nodeNameFn, nodeById, now = Date.now()) {
 
   const windowCards = `
     <div class="quota-window-cards">
-      ${quotaWindowCardHtml("5-hour window", fiveHour, usage5h, p._stale5hNodes, groupList, now)}
-      ${quotaWindowCardHtml("Weekly window", p.weekly, usage7d, p._stale7dNodes, groupList, now)}
+      ${quotaWindowCardHtml("5-hour window", fiveHour, usage5h, p._stale5hNodes, groupList, now, "5h", windowObservedAt(p, "5h"))}
+      ${quotaWindowCardHtml("Weekly window", p.weekly, usage7d, p._stale7dNodes, groupList, now, "weekly", windowObservedAt(p, "weekly"))}
     </div>
   `;
 
@@ -1636,7 +1985,6 @@ function verdictShortName(p) {
 
 function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
   const el = document.getElementById("quota-verdict");
-  const mobileResetEl = document.getElementById("quota-next-reset-mobile");
   if (!el) return;
   const active = plans.map((p) => {
     const fh = effectiveFiveHour(p, now);
@@ -1644,20 +1992,13 @@ function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
     const wkSt = windowStatus(p.weekly, now);
     const fhAct = fhSt.state === "actionable" ? fhSt.left : null;
     const wkAct = wkSt.state === "actionable" ? wkSt.left : null;
-    const actWindows = [
-      fhAct !== null ? { name: "5h", left: fhAct, resetsAt: fh?.resetsAt } : null,
-      wkAct !== null ? { name: "Weekly", left: wkAct, resetsAt: p.weekly?.resetsAt } : null,
-    ].filter(Boolean);
-    const constrainedWin = actWindows.length
-      ? [...actWindows].sort((a, b) => {
-        if (a.left !== b.left) return a.left - b.left;
-        const ta = parseTimestampMs(a.resetsAt) || 0;
-        const tb = parseTimestampMs(b.resetsAt) || 0;
-        return tb - ta;
-      })[0]
-      : null;
-    const minLeft = constrainedWin ? constrainedWin.left : null;
-    const avgLeft = actWindows.length ? actWindows.reduce((a, w) => a + w.left, 0) / actWindows.length : null;
+    const rated = accountWindows(p, now).filter((w) => w.pacing);
+    const lefts = rated.map((w) => w.pacing.left);
+    const minLeft = lefts.length ? Math.min(...lefts) : null;
+    const avgLeft = lefts.length ? lefts.reduce((a, v) => a + v, 0) / lefts.length : null;
+    const worstRank = rated.length ? Math.min(...rated.map((w) => TIER_RANK[w.pacing.tier])) : UNREPORTED_RANK;
+    // Without a projection (early or static reading) the remaining allowance is the only headroom known
+    const headroom = rated.length ? Math.min(...rated.map((w) => w.pacing.projectedLeftAtReset ?? w.pacing.left)) : null;
     const freshRank = quotaFreshnessRank(p, nodeById, now);
     const bothKnown = fhAct !== null && wkAct !== null;
 
@@ -1667,7 +2008,8 @@ function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
       resetCandidates.push({ windowName: winName, cd: st.cd, estimated: st.estimatedReset, p });
     }
     const anyDue = fhSt.state === "elapsed" || wkSt.state === "elapsed";
-    return { p, fhAct, wkAct, bothKnown, constrainedWin, minLeft, avgLeft, freshRank, resetCandidates, anyDue };
+    const onTrack = rated.length === 2 && rated.every((w) => w.pacing.willLastFull === true);
+    return { p, onTrack, fhAct, wkAct, bothKnown, minLeft, avgLeft, worstRank, headroom, freshRank, resetCandidates, anyDue };
   });
 
   // Include ALL subscription rows with actionable readings for constraint detection (matches Urgency table)
@@ -1677,15 +2019,15 @@ function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
   if (!withAnyPct.length && !allResets.length && !active.some((x) => x.anyDue)) {
     el.hidden = true;
     swapHtml(el, "");
-    if (mobileResetEl) { mobileResetEl.hidden = true; swapHtml(mobileResetEl, ""); }
     return;
   }
 
   const byId = (a, b) => String(a.p.id).localeCompare(String(b.p.id));
   // Share exact urgency tie-breaker with Urgency sort
   const lowest = [...withAnyPct].sort((a, b) => compareUrgency(a.p, b.p, now))[0];
-  const constrained = lowest && quotaPct(lowest.minLeft) < 50 ? lowest : null;
-  const sev = constrained ? severityInfo(constrained.minLeft) : null;
+  const constrained = lowest && lowest.worstRank <= TIER_RANK.low ? lowest : null;
+  const worstWin = constrained ? quotaUrgencySummary(constrained.p, now).worst : null;
+  const sev = worstWin ? TIER_INFO[worstWin.pacing.tier] : null;
   const incompleteCount = active.filter((x) => !x.bothKnown).length;
   const anyCachedOrLocal = withAnyPct.some((x) => x.freshRank < 2);
 
@@ -1700,6 +2042,8 @@ function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
   const best = [...availableBest].sort((a, b) => {
     if (b.freshRank !== a.freshRank) return b.freshRank - a.freshRank;
     if (b.bothKnown !== a.bothKnown) return b.bothKnown ? 1 : -1;
+    if (b.worstRank !== a.worstRank) return b.worstRank - a.worstRank;
+    if (b.headroom !== a.headroom) return b.headroom - a.headroom;
     if (b.minLeft !== a.minLeft) return b.minLeft - a.minLeft;
     if ((b.avgLeft ?? 0) !== (a.avgLeft ?? 0)) return (b.avgLeft ?? 0) - (a.avgLeft ?? 0);
     return byId(a, b);
@@ -1715,21 +2059,23 @@ function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
         <span class="verdict-value">${valueHtml}</span>
       </div>`;
 
-  const constrainedResetCd = constrained?.constrainedWin?.resetsAt
-    ? formatResetCountdown(constrained.constrainedWin.resetsAt, now)
-    : null;
-  const constrainedResetInline = constrainedResetCd && !constrainedResetCd.due
-    ? ` <span class="verdict-win muted">· resets ${escapeHtml(constrainedResetCd.text)}</span>`
-    : "";
-  const constrainedTip = constrained
-    ? `${verdictShortName(constrained.p)} · ${constrained.constrainedWin.name} ${quotaPct(constrained.minLeft)}% ${sev.label}${constrainedResetCd && !constrainedResetCd.due ? ` · resets in ${constrainedResetCd.text}` : ""}`
+  let constrainedOutlook = "";
+  if (worstWin) {
+    const { left, emptyAtMs } = worstWin.pacing;
+    const cd = formatResetCountdown(worstWin.win?.resetsAt, now);
+    if (left > 0 && emptyAtMs !== null) constrainedOutlook = emptyAtMs > now ? `empty ~${fmtSpan(emptyAtMs - now)}` : "empty by now";
+    else if (cd && !cd.due) constrainedOutlook = `resets ${cd.text}`;
+  }
+  const constrainedPct = worstWin ? quotaPct(worstWin.pacing.left) : null;
+  const constrainedTip = worstWin
+    ? [`${verdictShortName(constrained.p)} · ${worstWin.name} ${constrainedPct}% ${sev.label}`, constrainedOutlook].filter(Boolean).join(" · ")
     : "";
 
   const healthyLabel = incompleteCount > 0
-    ? `Reported healthy (${incompleteCount} incomplete)`
+    ? `All on track (${incompleteCount} incomplete)`
     : anyCachedOrLocal
-      ? "Reported healthy (cached)"
-      : "All healthy";
+      ? "All on track (cached)"
+      : "All on track";
 
   const constrainedHtml = !withAnyPct.length
     ? itemBtn("Most constrained", "Constrained", `<span class="muted">No live reading</span>`, null)
@@ -1737,7 +2083,7 @@ function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
       ? itemBtn(
         "Most constrained",
         "Constrained",
-        `<span class="verdict-name">${escapeHtml(verdictShortName(constrained.p))}</span> <span class="verdict-win">· ${escapeHtml(constrained.constrainedWin.name)}</span> <strong class="tabular">${quotaPct(constrained.minLeft)}%</strong> <span class="sev-badge ${sev.cls}">${sev.label}</span>${constrainedResetInline}`,
+        `<span class="verdict-name">${escapeHtml(verdictShortName(constrained.p))}</span> <span class="verdict-win">· ${escapeHtml(worstWin.name)}</span> <strong class="tabular">${constrainedPct}%</strong> <span class="sev-badge ${sev.cls}">${sev.label}</span>${constrainedOutlook ? ` <span class="verdict-win muted">· ${escapeHtml(constrainedOutlook)}</span>` : ""}`,
         String(constrained.p.id),
         "verdict-warn",
         constrainedTip,
@@ -1766,7 +2112,7 @@ function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
   );
 
   const bestWindowsHtml = best
-    ? `<span class="verdict-windows tabular">${best.fhAct !== null ? `5h <strong>${quotaPct(best.fhAct)}%</strong>` : `5h <span class="muted">n/a</span>`} <span class="muted">·</span> ${best.wkAct !== null ? `7d <strong>${quotaPct(best.wkAct)}%</strong>` : `7d <span class="muted">n/a</span>`}</span>${best.freshRank < 2 ? ` <span class="status-pill status-cached">Cached</span>` : ""}`
+    ? `<span class="verdict-windows tabular">${best.fhAct !== null ? `5h <strong>${quotaPct(best.fhAct)}%</strong>` : `5h <span class="muted">n/a</span>`} <span class="muted">·</span> ${best.wkAct !== null ? `7d <strong>${quotaPct(best.wkAct)}%</strong>` : `7d <span class="muted">n/a</span>`}</span>${best.freshRank < 2 ? ` <span class="status-pill status-cached">Cached</span>` : ""}${best.onTrack ? ` <span class="verdict-win muted">· <span class="vl-full">lasts to reset</span><span class="vl-short">on track</span></span>` : ""}`
     : "";
   const bestTip = best
     ? `${verdictShortName(best.p)} — ${best.fhAct !== null ? `5h ${quotaPct(best.fhAct)}%` : "5h unavailable"} · ${best.wkAct !== null ? `Weekly ${quotaPct(best.wkAct)}%` : "Weekly unavailable"}${best.freshRank < 2 ? " (cached reading)" : ""}`
@@ -1787,21 +2133,6 @@ function renderQuotaVerdict(plans, nodeById, now = Date.now()) {
   const html = [constrainedHtml, nextResetHtml, bestHtml].join("");
   el.hidden = false;
   swapHtml(el, html);
-
-  if (mobileResetEl) {
-    if (soonest) {
-      mobileResetEl.hidden = false;
-      swapHtml(mobileResetEl, `
-        <button type="button" class="verdict-reset-bar" data-focus-quota="${escapeHtml(String(soonest.p.id))}" data-fk="verdict:mobile-reset" title="${escapeHtml(resetTip)}">
-          <span class="verdict-label">Earliest reset</span>
-          <span class="verdict-value">${resetValueHtml}</span>
-        </button>
-      `);
-    } else {
-      mobileResetEl.hidden = true;
-      swapHtml(mobileResetEl, "");
-    }
-  }
 }
 
 function renderQuotas(payload) {
@@ -1868,8 +2199,8 @@ function renderQuotas(payload) {
               ${CHEVRON}
             </button>
           </th>
-          ${quotaCell("5h left", fiveHour, title, now)}
-          ${quotaCell("Weekly left", p.weekly, title, now)}
+          ${quotaCell("5h left", fiveHour, title, now, "5h", windowObservedAt(p, "5h"))}
+          ${quotaCell("Weekly left", p.weekly, title, now, "weekly", windowObservedAt(p, "weekly"))}
           ${quotaUsageCell(p, nodeById, now)}
         </tr>
         <tr class="quota-detail" id="quota-detail-${i}"${open ? "" : " hidden"}>
@@ -1884,6 +2215,7 @@ function renderQuotas(payload) {
     : "";
   swapHtml(grid, plans.length
     ? `<div class="panel">
+        ${rows.includes("meter-pace-mark") ? `<p class="pace-legend-row"><span class="pace-legend"><i class="pace-legend-tick" aria-hidden="true"></i>Bar tick = expected remaining at even pace</span></p>` : ""}
         <table class="quota-table">
           <caption class="sr-only">Subscription quota remaining per account</caption>
           <thead><tr><th scope="col">Account</th><th scope="col">5h left</th><th scope="col">Weekly left</th><th scope="col" class="quota-usage-head">Window usage</th></tr></thead>

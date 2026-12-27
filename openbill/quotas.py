@@ -39,6 +39,7 @@ from openbill.parsers.antigravity import (
     is_contained,
     open_profile_file,
 )
+from openbill.pacing import valid_window_duration_sec
 from openbill.parsers.base import parse_timestamp_ms
 from openbill.parsers.opencode import opencode_db_path
 from openbill.storage import UsageStore
@@ -89,15 +90,25 @@ def closed_window() -> dict[str, Any]:
     return {"available": False, "usedPercent": None, "remainingPercent": None, "resetsAt": None, "meter": None}
 
 
-def open_window(used_percent: float, resets_at: str | None, meter: str | None = None) -> dict[str, Any]:
+def open_window(
+    used_percent: float,
+    resets_at: str | None,
+    meter: str | None = None,
+    *,
+    window_duration_sec: int | None = None,
+) -> dict[str, Any]:
     used = _clamp_pct(used_percent)
-    return {
+    window = {
         "available": True,
         "usedPercent": used,
         "remainingPercent": _clamp_pct(100.0 - used),
         "resetsAt": resets_at,
         "meter": meter,
     }
+    dur = valid_window_duration_sec(window_duration_sec)
+    if dur is not None:
+        window["windowDurationSec"] = dur
+    return window
 
 
 def _apply_expired_reset(win: dict[str, Any], now_ms: int) -> dict[str, Any]:
@@ -247,7 +258,7 @@ def _assign_duration_windows(raw_windows: list[tuple[float, int, str | None]]) -
     weekly = closed_window()
     extra: list[dict[str, Any]] = []
     for used, seconds, resets_at in raw_windows:
-        w = open_window(used, resets_at)
+        w = open_window(used, resets_at, window_duration_sec=seconds)
         if FIVE_HOUR_MIN_S <= seconds <= FIVE_HOUR_MAX_S and not five_hour["available"]:
             five_hour = w
         elif WEEK_MIN_S <= seconds <= WEEK_MAX_S and not weekly["available"]:

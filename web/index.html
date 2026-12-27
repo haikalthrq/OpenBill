@@ -111,7 +111,6 @@
         </div>
       </div>
       <p class="quiet-note" id="quota-subtitle" hidden></p>
-      <div id="quota-next-reset-mobile" class="quota-reset-mobile" hidden></div>
       <div id="quota-verdict" class="verdict-strip" role="region" aria-label="Quota summary" hidden></div>
 
       <div id="quota-grid">
@@ -442,7 +441,15 @@
       <div><dt>Cached</dt><dd>Last successful reading; live data has not refreshed yet (age shown when known).</dd></div>
       <div><dt>Reset due</dt><dd>The reset window has elapsed; awaiting the next live quota check.</dd></div>
       <div><dt>Not reported</dt><dd>The provider or node did not report this quota window.</dd></div>
-      <div><dt>Severity</dt><dd><span class="sev-badge sev-danger">Critical</span> under 20% left · <span class="sev-badge sev-warn">Low</span> 20–49% left · <span class="sev-badge sev-ok">Safe</span> 50% or more left.</dd></div>
+      <div><dt>Severity</dt><dd>Predicts whether the allowance lasts the whole window at the current burn.
+        <ul class="guide-tiers">
+          <li><span class="sev-badge sev-ok">Safe</span><span>Lasts with 20%+ spare at 0.85× pace or slower.</span></li>
+          <li><span class="sev-badge sev-normal">Normal</span><span>Lasts to reset.</span></li>
+          <li><span class="sev-badge sev-warn">Low</span><span>Runs out shortly before reset, or ≤10% left with under 5% spare.</span></li>
+          <li><span class="sev-badge sev-danger">Critical</span><span>Runs out well before reset (covers under 60% of the time, over 1.5× pace, or under 45m on 5h / 12h weekly), used up, or ≤5% with over 15m to go.</span></li>
+        </ul>
+        Early window or no history, by % left: under 20 Critical, under 50 Low, under 75 Normal, else Safe.</dd></div>
+      <div><dt>Burn rate &amp; pace</dt><dd>Share of the allowance spent per hour (%/h) or per day (%/d). Pace 1× spends the window evenly. The rate blends recent reading history with the window average. The tick on a meter marks what would remain at an even pace.</dd></div>
     </dl>
   </div>
 

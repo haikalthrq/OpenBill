@@ -19,6 +19,7 @@ from openbill import __version__
 from openbill.aggregator import HubAggregator, test_remote_node
 from openbill.auth import SessionAuth
 from openbill.config import OpenBillConfig, RemoteNodeConfig, save_runtime_settings
+from openbill.pacing import extract_history_samples
 from openbill.parsers.antigravity import agy_profile_agent_id, discover_agy_profiles, format_agent_label
 from openbill.quotas import QuotaManager
 from openbill.storage import UsageStore
@@ -333,6 +334,24 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             return
         self._serve_static(path, version_param=q1("v"))
 
+    def _record_pushed_quota_history(
+        self, quotas_obj: dict[str, Any], node_id: str, node_name: str, node_role: str
+    ) -> None:
+        """Keep pushed quota history even while no dashboard is polling; never fails the ingest."""
+        try:
+            providers = quotas_obj.get("providers")
+            if not isinstance(providers, list):
+                return
+            pushed_ms = int(time.time() * 1000)
+            identity = {"nodeId": node_id, "nodeName": node_name, "nodeRole": node_role}
+            samples = extract_history_samples(
+                [{**p, **identity} for p in providers if isinstance(p, dict)],
+                fallback_observed_ms=pushed_ms,
+            )
+            self.server.store.record_quota_samples(samples, now_ms=pushed_ms)
+        except Exception as exc:
+            print(f"[ingest] quota history skipped for {node_id}: {type(exc).__name__}", flush=True)
+
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
@@ -367,6 +386,8 @@ class OpenBillHandler(BaseHTTPRequestHandler):
                 quotas_json=quotas_json,
                 replace_all=bool(body.get("replaceAll", False)),
             )
+            if isinstance(quotas_obj, dict):
+                self._record_pushed_quota_history(quotas_obj, node_id, node_name, node_role)
             self._send_json({"ok": True, "nodeId": node_id, "ingested": count})
             return
 
