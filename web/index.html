@@ -20,82 +20,95 @@
 
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="#quotas">
-        <svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <a class="brand" href="#quotas" data-view-link="quotas">
+        <svg class="brand-mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
           <path d="M1.5 12h5v10h-5zM9.5 7h5v15h-5zM17.5 2h5v20h-5z" fill="currentColor"/>
         </svg>
-        <span class="brand-name">OpenBill</span>
+        <span class="brand-text">
+          <span class="brand-name">OpenBill</span>
+          <span class="brand-sub" id="brand-sub"></span>
+        </span>
       </a>
 
-      <nav class="primary-nav" id="primary-nav" aria-label="Primary">
-        <a href="#quotas" aria-current="page">
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5ZM3 12.5l9 5 9-5M3 17l9 5 9-5"/></svg>
-          <span>Quotas</span>
-        </a>
-        <a href="#usage">
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20v-7M12 20V4M19 20v-11"/></svg>
-          <span>Usage</span>
-        </a>
-        <a href="#models">
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 8 4.5v9.4l-8 4.5-8-4.5V7.3ZM4 7.3l8 4.5 8-4.5M12 11.8v9.4"/></svg>
-          <span>Models</span>
-        </a>
-        <a href="#history">
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7.5V12l3 2.5"/></svg>
-          <span>History</span>
-        </a>
-      </nav>
+      <div class="node-tabs" id="node-tablist" role="tablist" aria-label="Node scope"></div>
 
       <div class="topbar-actions">
-        <button type="button" class="icon-btn" id="btn-theme" title="Toggle light/dark theme">
+        <button type="button" class="live-pill" id="btn-live" role="switch" aria-checked="false" disabled title="Live CLI quota probes">
+          <span class="live-track" aria-hidden="true"></span>
+          <span>Live Quotas</span>
+        </button>
+        <button type="button" class="tool-btn" id="btn-refresh" title="Refresh">
+          <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.75H10.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="tool-label">Refresh</span>
+        </button>
+        <button type="button" class="tool-btn" popovertarget="metric-guide-popover" title="Definitions and thresholds">
+          <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6.2 6.3a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.5-1.8 2.6M8 11.8v.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          <span class="tool-label">Definitions</span>
+        </button>
+        <a class="tool-btn" id="nav-settings" href="#settings" title="Settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 0 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 0 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1-1.56V3a2 2 0 0 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1H21a2 2 0 0 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>
+          <span class="sr-only">Settings</span>
+        </a>
+        <button type="button" class="tool-btn" id="btn-logout-top" hidden>Sign out</button>
+        <button type="button" class="tool-btn" id="btn-theme" title="Toggle light/dark theme">
           <span class="theme-option-dark" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="18" height="18"><path d="M13.2 10.4A5.5 5.5 0 0 1 5.6 2.8a5.5 5.5 0 1 0 7.6 7.6Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+            <svg viewBox="0 0 16 16" width="17" height="17"><path d="M13.2 10.4A5.5 5.5 0 0 1 5.6 2.8a5.5 5.5 0 1 0 7.6 7.6Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
           </span>
           <span class="theme-option-light" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="18" height="18"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            <svg viewBox="0 0 16 16" width="17" height="17"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
           </span>
           <span class="sr-only">Toggle color theme</span>
         </button>
-        <a class="icon-btn" id="nav-settings" href="#settings" title="Settings">
-          <svg viewBox="0 0 16 16" width="21" height="21" aria-hidden="true">
-            <path d="M8 10.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5Z" fill="none" stroke="currentColor" stroke-width="1.2"/>
-            <path d="M13.2 9.9a1.1 1.1 0 0 0 .22 1.21l.04.04a1.33 1.33 0 1 1-1.88 1.88l-.04-.04a1.1 1.1 0 0 0-1.21-.22 1.1 1.1 0 0 0-.67 1.01v.11a1.33 1.33 0 1 1-2.66 0v-.06a1.1 1.1 0 0 0-.72-1.01 1.1 1.1 0 0 0-1.21.22l-.04.04a1.33 1.33 0 1 1-1.88-1.88l.04-.04a1.1 1.1 0 0 0 .22-1.21 1.1 1.1 0 0 0-1.01-.67h-.11a1.33 1.33 0 1 1 0-2.66h.06a1.1 1.1 0 0 0 1.01-.72 1.1 1.1 0 0 0-.22-1.21l-.04-.04a1.33 1.33 0 1 1 1.88-1.88l.04.04a1.1 1.1 0 0 0 1.21.22h.05a1.1 1.1 0 0 0 .67-1.01v-.11a1.33 1.33 0 1 1 2.66 0v.06a1.1 1.1 0 0 0 .67 1.01 1.1 1.1 0 0 0 1.21-.22l.04-.04a1.33 1.33 0 1 1 1.88 1.88l-.04.04a1.1 1.1 0 0 0-.22 1.21v.05a1.1 1.1 0 0 0 1.01.67h.11a1.33 1.33 0 1 1 0 2.66h-.06a1.1 1.1 0 0 0-1.01.67Z" fill="none" stroke="currentColor" stroke-width="1.2"/>
-          </svg>
-          <span class="sr-only">Settings</span>
-        </a>
       </div>
     </div>
   </header>
 
   <main class="shell" id="main" tabindex="-1">
+    <h1 class="sr-only">OpenBill monitoring console</h1>
     <div id="error-banner" class="alert-banner" role="alert" hidden></div>
+
+    <div class="subbar">
+      <div class="node-strip" id="node-strip" role="group" aria-label="Node health"></div>
+      <nav class="primary-nav" id="primary-nav" aria-label="Sections">
+        <a href="#quotas" data-view-link="quotas" aria-current="page">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5ZM3 12.5l9 5 9-5M3 17l9 5 9-5"/></svg>
+          <span>Quotas</span>
+        </a>
+        <a href="#usage" data-view-link="usage">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20v-7M12 20V4M19 20v-11"/></svg>
+          <span class="nav-desk">Overview</span><span class="nav-mob">Usage</span>
+        </a>
+        <a href="#models" data-view-link="models">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 8 4.5v9.4l-8 4.5-8-4.5V7.3ZM4 7.3l8 4.5 8-4.5M12 11.8v9.4"/></svg>
+          <span>Models</span>
+        </a>
+        <a href="#history" data-view-link="history">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7.5V12l3 2.5"/></svg>
+          <span>History</span>
+        </a>
+      </nav>
+    </div>
 
     <!-- 1. Quotas -->
     <section class="view" id="view-quotas" data-title="Quotas" aria-labelledby="heading-quotas">
       <div class="page-head">
-        <h1 id="heading-quotas" tabindex="-1">Remaining quota</h1>
-      </div>
-
-      <div class="quota-toolbar">
-        <label class="sr-only" for="select-node">Node</label>
-        <select id="select-node" class="select select-node">
-          <option value="all">All nodes</option>
-        </select>
-        <label class="sr-only" for="select-quota-sort">Sort accounts</label>
-        <select id="select-quota-sort" class="select select-quota-sort" title="Sort accounts">
-          <option value="urgency">Sort: Urgency</option>
-          <option value="account">Sort: Account order</option>
-        </select>
-        <button type="button" class="btn btn-quiet" id="btn-refresh-quotas">
-          <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.75H10.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span id="refresh-quotas-label">Refresh</span>
-        </button>
-        <button type="button" class="btn btn-quiet guide-btn" popovertarget="metric-guide-popover" title="Definitions and thresholds">
-          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6.2 6.3a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.5-1.8 2.6M8 11.8v.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-          <span>Definitions</span>
-        </button>
-        <span class="toolbar-rule" aria-hidden="true"></span>
-        <span class="synced" id="sync-status"></span>
+        <h2 class="section-title" id="heading-quotas" tabindex="-1">Plan quotas &amp; reset windows</h2>
+        <div class="page-actions quota-toolbar">
+          <label class="sr-only" for="select-node">Node</label>
+          <select id="select-node" class="select select-node mobile-only">
+            <option value="all">All nodes</option>
+          </select>
+          <label class="sr-only" for="select-quota-sort">Sort accounts</label>
+          <select id="select-quota-sort" class="select select-quota-sort" title="Sort accounts">
+            <option value="urgency">Urgency</option>
+            <option value="account">Account</option>
+          </select>
+          <span class="synced" id="sync-status"></span>
+          <button type="button" class="btn btn-outline" id="btn-refresh-quotas" aria-label="Refresh">
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.75H10.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span id="refresh-quotas-label">Refresh</span>
+          </button>
+        </div>
       </div>
       <p class="quiet-note" id="quota-subtitle" hidden></p>
       <div id="quota-next-reset-mobile" class="quota-reset-mobile" hidden></div>
@@ -110,12 +123,8 @@
     <!-- 2. Usage -->
     <section class="view" id="view-usage" data-title="Usage" aria-labelledby="heading-usage" hidden>
       <div class="page-head">
-        <h1 id="heading-usage" tabindex="-1">Usage &amp; costs</h1>
-        <div class="page-actions usage-actions">
-          <button type="button" class="btn btn-quiet guide-btn" popovertarget="metric-guide-popover" title="Definitions and thresholds">
-            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6.2 6.3a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.5-1.8 2.6M8 11.8v.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-            <span>Definitions</span>
-          </button>
+        <h2 class="section-title" id="heading-usage" tabindex="-1">Token &amp; spend overview</h2>
+        <div class="page-actions">
           <label class="sr-only" for="select-range-usage">Time range</label>
           <select id="select-range-usage" class="select js-range">
             <option value="24h">Last 24 hours</option>
@@ -125,7 +134,7 @@
             <option value="all">All time</option>
           </select>
           <a class="btn btn-primary" id="btn-export-csv" href="/api/export.csv" download>
-            <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path d="M8 2.5v7.5m0 0L5.2 7.2M8 10l2.8-2.8M2.5 11.8v1.2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v7.5m0 0L5.2 7.2M8 10l2.8-2.8M2.5 11.8v1.2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
             Export CSV
           </a>
         </div>
@@ -136,55 +145,67 @@
         <div class="skeleton skeleton-hero"></div>
       </div>
       <div id="budget-bar-container" hidden></div>
-      <div id="node-split-container" hidden></div>
+      <div id="node-split-container" class="panel" hidden></div>
     </section>
 
     <!-- 3. Models -->
     <section class="view" id="view-models" data-title="Models" aria-labelledby="heading-models" hidden>
       <div class="page-head">
-        <h1 id="heading-models" tabindex="-1">Model usage</h1>
-      </div>
-      <div class="controls-row">
-        <label class="sr-only" for="select-range-models">Time range</label>
-        <select id="select-range-models" class="select js-range">
-          <option value="24h">Last 24 hours</option>
-          <option value="7d">Last 7 days</option>
-          <option value="30d" selected>Last 30 days</option>
-          <option value="90d">Last 90 days</option>
-          <option value="all">All time</option>
-        </select>
-        <div class="segmented" role="group" aria-label="Rank models by" id="model-metric-group">
-          <button type="button" data-metric="tokens" aria-pressed="true">Tokens</button>
-          <button type="button" data-metric="cost" aria-pressed="false">Est. value</button>
+        <h2 class="section-title" id="heading-models" tabindex="-1">Models used &amp; distribution</h2>
+        <div class="page-actions">
+          <div class="active-filters" data-active-filters="model"></div>
+          <label class="sr-only" for="select-range-models">Time range</label>
+          <select id="select-range-models" class="select js-range mobile-only">
+            <option value="24h">Last 24 hours</option>
+            <option value="7d">Last 7 days</option>
+            <option value="30d" selected>Last 30 days</option>
+            <option value="90d">Last 90 days</option>
+            <option value="all">All time</option>
+          </select>
+          <div class="segmented" role="group" aria-label="Rank models by" id="model-metric-group">
+            <button type="button" data-metric="tokens" aria-pressed="true">Tokens</button>
+            <button type="button" data-metric="cost" aria-pressed="false">Est. value</button>
+          </div>
         </div>
       </div>
-      <div class="active-filters" data-active-filters></div>
-
-      <div id="provider-mix" class="provider-mix" hidden></div>
 
       <div class="model-viz-grid">
-        <div id="model-bars-list">
-          <div class="skeleton skeleton-table"></div>
+        <div class="panel viz-panel">
+          <div class="viz-head"><h3>Model share</h3></div>
+          <div id="model-donut"><div class="skeleton skeleton-hero"></div></div>
+          <div id="provider-mix" class="provider-mix" hidden></div>
         </div>
-
-        <div class="model-detail" id="model-detail" hidden>
-          <div class="model-detail-head">
-            <div id="model-detail-title"></div>
-            <div class="model-detail-actions">
-              <button type="button" class="btn btn-outline btn-filter-model" id="btn-filter-model" aria-pressed="false">Filter by this model</button>
-              <button type="button" class="link-btn" id="btn-view-history">View in History <span aria-hidden="true">→</span></button>
+        <div class="panel viz-panel">
+          <div class="viz-head">
+            <h3>Top models &amp; token composition</h3>
+            <div class="comp-legend">
+              <span class="legend-item"><span class="swatch comp-fresh"></span>Fresh</span>
+              <span class="legend-item"><span class="swatch comp-read"></span>Cache read</span>
+              <span class="legend-item"><span class="swatch comp-write"></span>Cache write</span>
+              <span class="legend-item"><span class="swatch comp-output"></span>Output</span>
             </div>
           </div>
-          <div id="model-detail-body"></div>
+          <div id="model-bars-list"><div class="skeleton skeleton-table"></div></div>
         </div>
+      </div>
+
+      <div class="panel model-detail" id="model-detail" hidden>
+        <div class="model-detail-head">
+          <div id="model-detail-title"></div>
+          <div class="model-detail-actions">
+            <button type="button" class="btn btn-outline btn-filter-model" id="btn-filter-model" aria-pressed="false">Filter dashboard by this model</button>
+            <button type="button" class="link-btn" id="btn-view-history">Jump to History <span aria-hidden="true">→</span></button>
+          </div>
+        </div>
+        <div id="model-detail-body"></div>
       </div>
     </section>
 
     <!-- 4. History -->
     <section class="view" id="view-history" data-title="History" aria-labelledby="heading-history" hidden>
-      <div class="page-head page-head-history">
-        <h1 id="heading-history" tabindex="-1">Usage history</h1>
-        <div class="page-actions history-actions">
+      <div class="page-head">
+        <h2 class="section-title" id="heading-history" tabindex="-1">Usage over time &amp; breakdown</h2>
+        <div class="page-actions mobile-only">
           <label class="sr-only" for="select-range">Time range</label>
           <select id="select-range" class="select js-range">
             <option value="24h">Last 24 hours</option>
@@ -194,18 +215,37 @@
             <option value="all">All time</option>
           </select>
           <button type="button" class="btn btn-outline" id="btn-filters" popovertarget="history-filters-popover">
-            <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path d="M2 3h12L9.5 8.3V13l-3-1.5V8.3Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2 3h12L9.5 8.3V13l-3-1.5V8.3Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
             Filters
             <span class="count-badge" id="filters-badge" hidden></span>
           </button>
         </div>
       </div>
 
-      <div class="popover filters-popover" id="history-filters-popover" popover="auto" role="dialog" aria-label="History filters">
-        <label class="field">
+      <div class="popover filters-popover history-toolbar" id="history-filters-popover" popover="auto" role="group" aria-label="History controls">
+        <div class="field">
+          <span id="label-groupby">Group by</span>
+          <div class="segmented" role="group" aria-labelledby="label-groupby" id="groupby-group">
+            <button type="button" data-groupby="project" aria-pressed="true">Project</button>
+            <button type="button" data-groupby="agent" aria-pressed="false">Agent</button>
+            <button type="button" data-groupby="model" aria-pressed="false">Model</button>
+            <button type="button" data-groupby="node" aria-pressed="false">Node</button>
+          </div>
+        </div>
+        <label class="field mobile-only">
           <span>Node</span>
           <select id="select-node-history" class="select select-node">
             <option value="all">All nodes</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Interval</span>
+          <select id="select-interval" class="select">
+            <option value="auto">Auto</option>
+            <option value="hour">Hour</option>
+            <option value="day">Day</option>
+            <option value="week">Week</option>
+            <option value="month">Month</option>
           </select>
         </label>
         <label class="field">
@@ -220,16 +260,6 @@
             <option value="all">All models</option>
           </select>
         </label>
-        <label class="field">
-          <span>Interval</span>
-          <select id="select-interval" class="select">
-            <option value="auto">Auto</option>
-            <option value="hour">Hour</option>
-            <option value="day">Day</option>
-            <option value="week">Week</option>
-            <option value="month">Month</option>
-          </select>
-        </label>
         <div class="field">
           <span id="label-metric">Metric</span>
           <div class="segmented" role="group" aria-labelledby="label-metric" id="metric-group">
@@ -241,23 +271,16 @@
           <span id="label-style">Chart style</span>
           <div class="segmented" role="group" aria-labelledby="label-style" id="chart-style-group">
             <button type="button" data-style="single" aria-pressed="true">Single</button>
-            <button type="button" data-style="stacked" aria-pressed="false">Stacked by top 5</button>
+            <button type="button" data-style="stacked" aria-pressed="false">Stacked top 5</button>
           </div>
         </div>
-        <button type="button" class="link-btn" id="btn-reset-filters">Reset filters</button>
-      </div>
-
-      <div class="subtabs" role="group" aria-label="Group usage by" id="groupby-group">
-        <button type="button" data-groupby="project" aria-pressed="true">Project</button>
-        <button type="button" data-groupby="agent" aria-pressed="false">Agent</button>
-        <button type="button" data-groupby="model" aria-pressed="false">Model</button>
-        <button type="button" data-groupby="node" aria-pressed="false">Node</button>
+        <button type="button" class="link-btn" id="btn-reset-filters" hidden>Reset filters</button>
       </div>
       <div class="active-filters" data-active-filters></div>
 
-      <div class="chart-block">
+      <div class="panel chart-block">
         <div class="chart-head">
-          <h2 id="chart-title">Daily tokens</h2>
+          <h3 id="chart-title">Daily tokens</h3>
           <p id="chart-summary" class="chart-summary" hidden></p>
         </div>
         <div class="chart-legend" id="chart-legend" hidden></div>
@@ -268,9 +291,9 @@
 
       <div class="breakdown">
         <div class="breakdown-head">
-          <h2 id="table-title">Projects</h2>
+          <h3 id="table-title">Projects</h3>
           <search class="search-box">
-            <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path d="M7 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10ZM10.8 10.8 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M7 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10ZM10.8 10.8 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
             <label class="sr-only" for="input-search" id="search-label">Search projects</label>
             <input id="input-search" type="search" class="input" placeholder="Search projects…" autocomplete="off" autocorrect="off" spellcheck="false">
           </search>
@@ -283,10 +306,12 @@
               <tr>
                 <th scope="col"><button type="button" class="sort-btn" data-sort="name" aria-description="Sortable" id="col-name">Project</button></th>
                 <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="turns" aria-description="Sortable">Turns</button></th>
-                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="totalTokens" aria-description="Sortable">Tokens</button></th>
+                <th scope="col" class="num col-wide"><button type="button" class="sort-btn" data-sort="allInputTokens" aria-description="Sortable">Input</button></th>
                 <th scope="col" class="num col-wide"><button type="button" class="sort-btn" data-sort="cacheHitPercent" aria-description="Sortable">Cache hit</button></th>
-                <th scope="col" class="num col-wide"><button type="button" class="sort-btn" data-sort="sharePct" aria-description="Sortable">Share</button></th>
+                <th scope="col" class="num col-wide"><button type="button" class="sort-btn" data-sort="outputTokens" aria-description="Sortable">Output</button></th>
+                <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="totalTokens" aria-description="Sortable">Total tokens</button></th>
                 <th scope="col" class="num" aria-sort="descending"><button type="button" class="sort-btn" data-sort="costUsd" aria-description="Sortable">Est. value</button></th>
+                <th scope="col" class="num col-wide"><button type="button" class="sort-btn" data-sort="sharePct" aria-description="Sortable">Share</button></th>
               </tr>
             </thead>
             <tbody id="breakdown-tbody"></tbody>
@@ -298,8 +323,9 @@
 
     <!-- 5. Settings -->
     <section class="view" id="view-settings" data-title="Settings" aria-labelledby="heading-settings" hidden>
+      <a class="back-link" id="link-back" href="#quotas">← Back to dashboard</a>
       <div class="page-head">
-        <h1 id="heading-settings" tabindex="-1">Settings</h1>
+        <h2 class="section-title" id="heading-settings" tabindex="-1">Settings</h2>
       </div>
 
       <div class="subtabs" role="tablist" aria-label="Settings sections" id="settings-tabs">
@@ -325,7 +351,7 @@
         <div role="tabpanel" id="panel-nodes" aria-labelledby="tab-nodes" hidden>
           <div class="nodes-block" id="nodes-block">
             <div class="nodes-head">
-              <h2>Connected nodes</h2>
+              <h3>Connected nodes</h3>
               <button type="button" class="btn btn-accent-outline" id="btn-show-add-node" aria-expanded="false" aria-controls="add-node-form">
                 <span aria-hidden="true">+</span> Add node
               </button>
@@ -373,7 +399,7 @@
           <div class="setting-block">
             <label class="switch-row" for="live-probes-switch">
               <span>Live CLI quota probes</span>
-              <input id="live-probes-switch" type="checkbox" role="switch" switch class="switch" aria-describedby="live-probes-help">
+              <input id="live-probes-switch" type="checkbox" role="switch" switch class="switch" disabled aria-describedby="live-probes-help">
             </label>
             <p class="quiet-note" id="live-probes-help">Asks each first-party CLI for its own limits and caches the answer for 5 minutes. OpenBill never scrapes credentials. When off, only local logs are read. Applies right away.</p>
           </div>
@@ -388,7 +414,7 @@
           </fieldset>
 
           <div class="setting-block session-block">
-            <h2>Session</h2>
+            <h3>Session</h3>
             <button type="button" class="btn btn-outline" id="btn-logout" hidden>Sign out</button>
           </div>
         </div>
@@ -411,7 +437,7 @@
     <dl class="guide-list">
       <div><dt>Est. value</dt><dd>Equivalent cost at public API rates for comparison only — not billed on flat-rate subscriptions.</dd></div>
       <div><dt>API-mode cost</dt><dd>Direct BYOK or API-mode harness usage; may include catalog price estimates when provider billing is not reported.</dd></div>
-      <div><dt>Burn</dt><dd>Tokens and estimated API-equivalent value consumed in the trailing 5h or 7d window.</dd></div>
+      <div><dt>Window usage</dt><dd>Tokens and estimated API-equivalent value consumed in the trailing 5h or 7d window.</dd></div>
       <div><dt>Cache hit</dt><dd>Cached read tokens divided by total input tokens (fresh + cache read + cache write).</dd></div>
       <div><dt>Cached</dt><dd>Last successful reading; live data has not refreshed yet (age shown when known).</dd></div>
       <div><dt>Reset due</dt><dd>The reset window has elapsed; awaiting the next live quota check.</dd></div>

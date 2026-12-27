@@ -19,6 +19,7 @@ const AGY_PROFILE_PREFIX = "agy:";
 const FAMILY_SHADES = 5;
 const OTHER_COLOR = "var(--chart-other)";
 const TOP_MODELS = 5;
+const DONUT_SLICES = 6;
 const PAGE_SIZE = 10;
 const SCHEME_KEY = "openbill.color-scheme";
 const QUOTA_SORT_KEY = "openbill.quota-sort";
@@ -30,6 +31,8 @@ const RANGE_LABELS = {
   all: "All time",
 };
 const VIEWS = ["quotas", "usage", "models", "history", "settings"];
+const desktopMq = window.matchMedia("(min-width: 769px)");
+const narrowQuotaMq = window.matchMedia("(min-width: 769px) and (max-width: 1023px)");
 
 function loadQuotaSort() {
   try {
@@ -181,7 +184,11 @@ const state = {
   pinnedBucket: null,
   highlightedQuotaId: null,
   dashboard: null,
+  dashboardNode: null,
   quotas: null,
+  quotasNode: null,
+  knownNodes: [],
+  errors: { dashboard: "", quotas: "", general: "" },
   draftNodes: [],
   savedNodeIds: [],
   retiredNodes: new Map(), // id -> URL of remote nodes removed in this session
@@ -190,6 +197,10 @@ const state = {
   settingsSaving: false,
   settingsLoaded: false,
   settingsDirty: false,
+  liveSaving: false,
+  liveProbesEnabled: null, // authoritative server setting; null until first read
+  liveMutationRev: 0, // bumped when a Live Quotas toggle starts and when it ends
+  lastView: "quotas", // where the Settings view returns to
   requestSeq: 0,
   latestDashboardSeq: 0,
   latestQuotasSeq: 0,
@@ -208,6 +219,8 @@ const usdAxisFmt = new Intl.NumberFormat("en-US", { style: "currency", currency:
 function finiteNum(val, fallback = 0) {
   return typeof val === "number" && Number.isFinite(val) ? val : fallback;
 }
+
+const nonNegative = (v) => Math.max(0, finiteNum(v));
 
 function clampPct(val) {
   return Math.min(100, Math.max(0, finiteNum(val)));
@@ -244,13 +257,19 @@ function fmtWholeShare(pct) {
   return `${Math.round(v)}%`;
 }
 
-/** Largest Remainder integer percentages summing cleanly to 100 (or all 0 if total <= 0). */
-function largestRemainderPcts(values) {
+/** Window burn estimates: whole dollars once cents stop mattering. */
+function fmtUsdShort(n) {
+  const v = finiteNum(n);
+  return v >= 10 ? `$${fmtExact(Math.round(v))}` : fmtUsd(v);
+}
+
+/** Largest Remainder integers summing cleanly to `units` (or all 0 if total <= 0). */
+function largestRemainderPcts(values, units = 100) {
   const total = values.reduce((a, v) => a + Math.max(0, finiteNum(v)), 0);
   if (total <= 0) return values.map(() => 0);
-  const exact = values.map((v) => (Math.max(0, finiteNum(v)) / total) * 100);
+  const exact = values.map((v) => (Math.max(0, finiteNum(v)) / total) * units);
   const floors = exact.map((x) => Math.floor(x));
-  const rem = 100 - floors.reduce((a, x) => a + x, 0);
+  const rem = units - floors.reduce((a, x) => a + x, 0);
   const order = exact
     .map((x, i) => ({ i, frac: x - floors[i], val: finiteNum(values[i]) }))
     .sort((a, b) => b.frac - a.frac || b.val - a.val || a.i - b.i);
@@ -379,10 +398,6 @@ function firstNonEmpty(...vals) {
     }
   }
   return "";
-}
-
-function shortenEmailHandle(str) {
-  return String(str ?? "").replace(/\b([^\s@]+)@[^\s@]+\.[^\s@]+\b/g, "$1");
 }
 
 function formatBucketLabel(start, interval) {
@@ -515,14 +530,75 @@ async function apiJson(url, opts) {
   return res.json();
 }
 
-function showError(msg) {
+function currentDashboard() {
+  return state.dashboard && state.dashboardNode === state.node ? state.dashboard : null;
+}
+
+function currentQuotas() {
+  return state.quotas && state.quotasNode === state.node ? state.quotas : null;
+}
+
+function knownNodes() {
+  return state.dashboard?.nodes || state.knownNodes || [];
+}
+
+function renderQuotaPlaceholder(text) {
+  const verdict = document.getElementById("quota-verdict");
+  if (verdict) { verdict.hidden = true; swapHtml(verdict, ""); }
+  const mobileReset = document.getElementById("quota-next-reset-mobile");
+  if (mobileReset) { mobileReset.hidden = true; swapHtml(mobileReset, ""); }
+  const grid = document.getElementById("quota-grid");
+  if (grid) swapHtml(grid, `<div class="panel empty-state">${escapeHtml(text)}</div>`);
+  const apiWrap = document.getElementById("quota-api");
+  if (apiWrap) swapHtml(apiWrap, "");
+}
+
+function renderDashboardPlaceholder(text) {
+  const brandSub = document.getElementById("brand-sub");
+  if (brandSub) { brandSub.textContent = ""; brandSub.title = ""; }
+  const kpi = document.getElementById("kpi-grid");
+  if (kpi) swapHtml(kpi, `<div class="kpi-card"><span class="kpi-label">Usage</span><span class="kpi-note">${escapeHtml(text)}</span></div>`);
+  const bWrap = document.getElementById("budget-bar-container");
+  if (bWrap) { bWrap.hidden = true; swapHtml(bWrap, ""); }
+  const mix = document.getElementById("provider-mix");
+  if (mix) { mix.hidden = true; swapHtml(mix, ""); }
+  const donut = document.getElementById("model-donut");
+  if (donut) swapHtml(donut, `<div class="empty-state">${escapeHtml(text)}</div>`);
+  const mList = document.getElementById("model-bars-list");
+  if (mList) swapHtml(mList, `<div class="empty-state">${escapeHtml(text)}</div>`);
+  const mDetail = document.getElementById("model-detail");
+  if (mDetail) mDetail.hidden = true;
+  const legend = document.getElementById("chart-legend");
+  if (legend) { legend.hidden = true; legend.innerHTML = ""; }
+  const stage = document.getElementById("chart-stage");
+  if (stage) stage.innerHTML = `<div class="empty-state">${escapeHtml(text)}</div>`;
+  const summary = document.getElementById("chart-summary");
+  if (summary) { summary.hidden = true; summary.textContent = ""; }
+  const titleEl = document.getElementById("table-title");
+  if (titleEl) titleEl.textContent = own(GROUP_NOUNS, state.groupBy, GROUP_NOUNS.project)[1];
+  const cols = narrowTableMq.matches ? 4 : 8;
+  const tbody = document.getElementById("breakdown-tbody");
+  if (tbody) swapHtml(tbody, `<tr><td colspan="${cols}" class="empty-state">${escapeHtml(text)}</td></tr>`);
+  const pag = document.getElementById("pagination");
+  if (pag) swapHtml(pag, "");
+}
+
+function showError(msg, channel = "general") {
+  state.errors[channel] = msg || "";
+  if (channel === "quotas" && msg && !currentQuotas()) {
+    renderQuotaPlaceholder("Quota data unavailable for this node.");
+  }
+  if (channel === "dashboard" && msg && !currentDashboard()) {
+    renderDashboardPlaceholder("Telemetry unavailable for this node.");
+  }
   const el = document.getElementById("error-banner");
-  if (!msg) {
+  const active = Object.values(state.errors).filter(Boolean);
+  if (!active.length) {
     el.hidden = true;
     el.textContent = "";
   } else {
     el.hidden = false;
-    el.textContent = msg;
+    el.textContent = active.join(" · ");
   }
 }
 
@@ -531,8 +607,9 @@ function renderAgentOptions(availableAgents) {
   if (!sel || !availableAgents?.length) return;
   const options = availableAgents.filter((a) => typeof a?.key === "string");
   // Idle remote/pushed profiles may only be known from their quota cards. Cards requested before
-  // the current dashboard are ignored, so they cannot bring back a removed profile.
-  const staleQuotas = state.quotasSeq < state.dashboardSeq;
+  // the current dashboard or for another node are ignored, so they cannot leak across scopes.
+  const staleQuotas = state.quotasSeq < state.dashboardSeq
+    || (state.quotasNode != null && state.quotasNode !== state.node);
   for (const card of (!staleQuotas && state.quotas?.providers) || []) {
     const agent = card?.agent;
     if (typeof agent !== "string" || !agent.startsWith(AGY_PROFILE_PREFIX)) continue;
@@ -574,8 +651,9 @@ function updateExportLink() {
 
 async function loadDashboard({ refresh = false } = {}) {
   const tzOffset = -new Date().getTimezoneOffset();
+  const reqNode = state.node;
   const params = new URLSearchParams({
-    node: state.node,
+    node: reqNode,
     range: state.range,
     interval: state.interval,
     groupBy: state.groupBy,
@@ -585,14 +663,16 @@ async function loadDashboard({ refresh = false } = {}) {
     refresh: refresh ? "1" : "0",
   });
   updateExportLink();
+  const reqLiveRev = state.liveMutationRev;
   const seq = ++state.requestSeq;
   state.latestDashboardSeq = seq;
   try {
     const data = await apiJson(`/api/dashboard?${params}`);
-    if (seq < state.latestDashboardSeq) return; // a newer request owns the view
+    if (seq < state.latestDashboardSeq || reqNode !== state.node) return; // a newer request or scope owns the view
     state.dashboard = data;
+    state.dashboardNode = reqNode;
     state.dashboardSeq = seq;
-    showError("");
+    showError("", "dashboard");
     renderSyncStatus(data);
     renderNodeTabs(data.nodes || []);
     renderNodeStrip(data.nodes || []);
@@ -601,13 +681,10 @@ async function loadDashboard({ refresh = false } = {}) {
     renderModelInsights(data.byModel || [], data.byProvider || [], data.availableModels || []);
     renderChart(data.periods);
     renderTable(data.groups, data.totals);
-    if (data.settings) {
-      document.getElementById("live-probes-switch").checked = Boolean(data.settings.liveProbesEnabled);
-      document.getElementById("btn-logout").hidden = !data.settings.authEnabled;
-    }
+    if (data.settings) renderSettingsFlags(data.settings, reqLiveRev);
   } catch (err) {
-    if (seq < state.latestDashboardSeq) return;
-    showError(`Failed to load dashboard telemetry: ${err.message}`);
+    if (seq < state.latestDashboardSeq || reqNode !== state.node) return;
+    showError(`Failed to load dashboard telemetry: ${err.message}`, "dashboard");
   }
 }
 
@@ -617,20 +694,28 @@ async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
   clearTimeout(quotaPollTimer);
   const btn = document.getElementById("btn-refresh-quotas");
   const label = document.getElementById("refresh-quotas-label");
+  const reqNode = state.node;
+  const reqLiveRev = state.liveMutationRev;
   const seq = ++state.requestSeq;
   state.latestQuotasSeq = seq;
   try {
     const params = new URLSearchParams({
-      node: state.node,
+      node: reqNode,
       refresh: refresh ? "1" : "0",
       async: "1",
     });
     if (liveOverride !== null) params.set("live", liveOverride ? "1" : "0");
     const data = await apiJson(`/api/quotas?${params}`);
-    if (seq < state.latestQuotasSeq) return; // a newer request owns the view and the poll timer
+    if (seq < state.latestQuotasSeq || reqNode !== state.node) return; // a newer request or scope owns the view
     state.quotas = data;
+    state.quotasNode = reqNode;
     state.quotasSeq = seq;
-    renderAgentOptions(state.dashboard?.availableAgents);
+    showError("", "quotas");
+    // A response requested before (or during) a toggle must not undo it
+    if (!state.liveSaving && reqLiveRev === state.liveMutationRev && typeof data.liveProbesEnabled === "boolean") {
+      state.liveProbesEnabled = data.liveProbesEnabled;
+    }
+    renderAgentOptions(state.dashboardNode === reqNode ? state.dashboard?.availableAgents : null);
     renderQuotas(data);
 
     const active = data.refreshing || [];
@@ -645,10 +730,10 @@ async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
       label.textContent = "Refresh";
     }
   } catch (err) {
-    if (seq < state.latestQuotasSeq) return;
+    if (seq < state.latestQuotasSeq || reqNode !== state.node) return;
     btn.disabled = false;
     label.textContent = "Refresh";
-    showError(`Failed to load quota data: ${err.message}`);
+    showError(`Failed to load quota data: ${err.message}`, "quotas");
   }
 }
 
@@ -657,16 +742,43 @@ async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
 // ---------------------------------------------------------------------------
 function renderSynced() {
   const el = document.getElementById("sync-status");
-  const stamp = state.quotas?.fetchedAt || state.dashboard?.generatedAt;
+  const stamp = currentQuotas()?.fetchedAt || currentDashboard()?.generatedAt;
   const clock = formatClock(stamp);
-  el.textContent = clock ? `Synced ${clock}` : "";
+  el.textContent = clock ? `Updated ${clock}` : "";
 }
 
 function renderSyncStatus(data) {
   renderSynced();
   const ms = data.syncStats?.elapsedMs;
   const nodes = (data.nodes || []).length;
-  document.getElementById("sync-status").title = `${plural(data.totals?.turns ?? 0, "turn")} · ${plural(nodes, "node")}${ms != null ? ` · indexed in ${finiteNum(ms)}ms` : ""}`;
+  const synced = formatClock(data.generatedAt);
+  const el = document.getElementById("brand-sub");
+  el.textContent = [
+    `${fmtCompact(data.totals?.turns)} turns`,
+    plural(nodes, "node"),
+    synced ? `synced ${synced.split(" ")[0]}` : "",
+  ].filter(Boolean).join(" · ");
+  el.title = `${plural(data.totals?.turns ?? 0, "turn")} in view${ms != null ? ` · indexed in ${finiteNum(ms)}ms` : ""}`;
+}
+
+function setLiveControls() {
+  const on = state.liveProbesEnabled === true;
+  const locked = state.liveSaving || state.liveProbesEnabled === null;
+  const pill = document.getElementById("btn-live");
+  pill.disabled = locked;
+  pill.setAttribute("aria-checked", String(on));
+  const sw = document.getElementById("live-probes-switch");
+  sw.disabled = locked;
+  sw.checked = on;
+}
+
+function renderSettingsFlags(settings, reqLiveRev) {
+  if (!state.liveSaving && reqLiveRev === state.liveMutationRev && typeof settings.liveProbesEnabled === "boolean") {
+    state.liveProbesEnabled = settings.liveProbesEnabled;
+  }
+  setLiveControls();
+  document.getElementById("btn-logout").hidden = !settings.authEnabled;
+  document.getElementById("btn-logout-top").hidden = !settings.authEnabled;
 }
 
 /** A lone WSL node reads as "WSL"; its distro name only matters when there are several. */
@@ -676,13 +788,29 @@ function shortNodeName(name, role, roles) {
   return isOnlyWsl ? "WSL" : String(name || role || "Local");
 }
 
-/** Populate every node selector. */
+/** Online, Cached (offline with history) or Offline. */
+function nodeHealth(n) {
+  if (n?.online) return { cls: "dot-ok", label: "Online" };
+  if (n?.push || finiteNum(n?.eventCount) > 0) return { cls: "dot-cached", label: "Cached" };
+  return { cls: "dot-off", label: "Offline" };
+}
+
+function statusDot(n) {
+  const h = nodeHealth(n);
+  return `<span class="dot ${h.cls}" aria-hidden="true"></span><span class="sr-only">${h.label}: </span>`;
+}
+
+/** The selected node stays listed, marked unavailable, when a response no longer reports it. */
+function withSelectedNode(nodes) {
+  if (state.node === "all" || nodes.some((n) => String(n.id) === state.node)) return nodes;
+  return [...nodes, { id: state.node, name: `${state.node} (unavailable)`, role: "", online: false, unavailable: true }];
+}
+
+/** Populate the topbar scope tabs and every node selector. */
 function renderNodeTabs(nodes) {
+  if (nodes.length) state.knownNodes = nodes;
   const roles = nodes.map((n) => n.role);
-  const options = nodes.map((n) => ({ id: String(n.id), name: shortNodeName(n.name, n.role, roles) }));
-  if (state.node !== "all" && !options.some((o) => o.id === state.node)) {
-    options.push({ id: state.node, name: state.node });
-  }
+  const options = withSelectedNode(nodes).map((n) => ({ id: String(n.id), name: shortNodeName(n.name, n.role, roles), node: n }));
   const html = [
     `<option value="all">All nodes</option>`,
     ...options.map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.name)}</option>`),
@@ -691,6 +819,44 @@ function renderNodeTabs(nodes) {
     swapHtml(sel, html);
     sel.value = state.node;
   });
+
+  const tabs = [{ id: "all", name: "All Nodes", node: null }, ...options];
+  swapHtml(document.getElementById("node-tablist"), tabs.map((t) => {
+    const selected = state.node === t.id;
+    return `<button type="button" role="tab" data-node="${escapeHtml(t.id)}" data-fk="tab:${escapeHtml(t.id)}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}">${t.node ? statusDot(t.node) : ""}<span>${escapeHtml(t.name)}</span></button>`;
+  }).join(""));
+}
+
+/** One-row live health of every node; each chip toggles the node filter. */
+function renderNodeStrip(nodes) {
+  renderNodeList(nodes);
+  const roles = nodes.map((n) => n.role);
+  swapHtml(document.getElementById("node-strip"), withSelectedNode(nodes).map((n) => {
+    const name = shortNodeName(n.name, n.role, roles);
+    const role = String(n.role || "").toUpperCase();
+    const uniqueRole = role && roles.filter((r) => String(r || "").toUpperCase() === role).length === 1;
+    const shortName = (uniqueRole && compactNodeLabel(name)) || name;
+    const age = formatRelativeAge(n.lastSyncAt);
+    const health = nodeHealth(n);
+    const sync = n.unavailable
+      ? "unavailable"
+      : n.local
+      ? "local"
+      : n.push
+        ? `${n.online ? "pushed" : "offline"} ${age}`.trim()
+        : n.online ? `synced ${age}`.trim() : "offline";
+    const latency = !n.local && !n.push && n.online && n.latencyMs != null ? `${Math.round(finiteNum(n.latencyMs))} ms` : "";
+    return `
+      <button type="button" class="node-chip" data-node-chip="${escapeHtml(n.id)}" data-fk="chip-node:${escapeHtml(n.id)}" aria-pressed="${state.node === String(n.id)}" title="${escapeHtml([n.name, health.label, n.error].filter(Boolean).join(" · "))}">
+        ${statusDot(n)}
+        <strong><span class="node-label-full">${escapeHtml(name)}</span><span class="node-label-short">${escapeHtml(shortName)}</span></strong>
+        ${!role || name.toUpperCase() === role ? "" : `<span class="role-badge">${escapeHtml(role)}</span>`}
+        ${n.unavailable ? "" : `<span class="node-chip-meta node-chip-events">${fmtExact(n.eventCount)} events</span>`}
+        <span class="node-chip-meta">${escapeHtml(sync)}</span>
+        ${latency ? `<span class="node-chip-meta node-chip-latency">${latency}</span>` : ""}
+      </button>
+    `;
+  }).join(""));
 }
 
 const NODE_ICONS = {
@@ -704,7 +870,7 @@ function nodeIcon(role) {
 }
 
 /** Connected nodes list in Settings: live status merged with the unsaved remote-node draft. */
-function renderNodeStrip(nodes) {
+function renderNodeList(nodes) {
   const list = document.getElementById("remote-nodes-list");
   if (list.querySelector(":popover-open")) return; // do not close a menu the user is reading
   const draftIds = new Set(state.draftNodes.map((n) => n.id));
@@ -1014,6 +1180,13 @@ function mergeTopModels(members) {
   return [...map.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 6);
 }
 
+/** Whether a node's usage snapshot is too old to count toward a trailing window. */
+function isSnapshotStale(m, nodeById, maxAgeMs, now) {
+  const snapMs = memberSnapshotMs(m, nodeById);
+  if (Number.isFinite(snapMs)) return now - snapMs > maxAgeMs;
+  return nodeById.get(String(m.nodeId))?.online === false;
+}
+
 /** Order-independent, conflict-proof dedupe of subscription rows sharing (agent, email) in All nodes view. */
 function dedupeQuotaRows(plans, nodes, nodeNameFn, now = Date.now()) {
   const nodeById = new Map(nodes.map((n) => [String(n.id), n]));
@@ -1109,12 +1282,7 @@ function dedupeQuotaRows(plans, nodes, nodeNameFn, now = Date.now()) {
     const mergedFiveHour = fhPick.window;
     const mergedWeekly = wkPick.window;
 
-    const isStaleMember = (m, maxAgeMs) => {
-      const snapMs = memberSnapshotMs(m, nodeById);
-      const offline = nodeById.get(String(m.nodeId))?.online === false;
-      if (Number.isFinite(snapMs) && (now - snapMs > maxAgeMs)) return true;
-      return offline && !Number.isFinite(snapMs);
-    };
+    const isStaleMember = (m, maxAgeMs) => isSnapshotStale(m, nodeById, maxAgeMs, now);
     const stale5hIds = new Set(members.filter((m) => isStaleMember(m, FIVE_HOUR_MS)).map((m) => String(m.id)));
     const stale7dIds = new Set(members.filter((m) => isStaleMember(m, SEVEN_DAY_MS)).map((m) => String(m.id)));
     const stale30dIds = new Set(members.filter((m) => isStaleMember(m, THIRTY_DAY_MS)).map((m) => String(m.id)));
@@ -1170,18 +1338,77 @@ function meterHtml(left, label, muted = false) {
   return `<div class="meter ${tone}" role="meter" aria-label="${escapeHtml(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${rounded ?? 0}" aria-valuetext="${rounded === null ? "Not reported" : `${rounded}% left`}"><i style="width:${rounded ?? 0}%"></i></div>`;
 }
 
-function quotaBurnLine(p) {
+/** Trailing 5h / 7d usage; snapshot freshness is judged before any token count. */
+function windowUsage(p, nodeById, now = Date.now()) {
   const ws = p.windowStats || {};
-  const parts = [];
-  if (finiteNum(ws.last5hTokens) > 0) {
-    parts.push(`5h: ${fmtCompact(ws.last5hTokens)} tok`);
-  }
-  if (finiteNum(ws.last7dTokens) > 0) {
-    parts.push(`7d: ${fmtCompact(ws.last7dTokens)} tok`);
+  const members = asList(p._members);
+  return [["5h", "last5h", FIVE_HOUR_MS], ["7d", "last7d", SEVEN_DAY_MS]].map(([label, key, maxAge]) => {
+    const fresh = members.filter((m) => !isSnapshotStale(m, nodeById, maxAge, now));
+    const tok = finiteNum(ws[`${key}Tokens`]);
+    let status = "zero";
+    if (!fresh.length) status = "stale";
+    else if (!fresh.some((m) => Number.isFinite(m.windowStats?.[`${key}Tokens`]))) status = "missing";
+    else if (tok > 0) status = "value";
+    return { label, status, tok, cost: ws[`${key}CostUsd`], partial: fresh.length > 0 && fresh.length < members.length };
+  });
+}
+
+function quotaBurnLine(p, nodeById, now = Date.now()) {
+  const windows = windowUsage(p, nodeById, now);
+  const parts = windows
+    .filter((w) => w.status === "value")
+    .map((w) => `${w.label}: ${fmtCompact(w.tok)} tok`);
+  if (!parts.length) {
+    if (windows.every((w) => w.status === "stale")) parts.push("Usage unavailable · stale");
+    else if (windows.some((w) => w.status !== "zero")) parts.push("Usage unavailable");
+  } else if (windows.some((w) => w.partial)) {
+    parts.push("partial");
   }
   const poolCount = asList(p.groups).filter(Boolean).length;
   if (poolCount > 1) parts.push(`${poolCount} pools`);
   return parts.join(" · ");
+}
+
+/** Dedicated "Window usage" column: trailing 5h / 7d burn plus pool count. */
+function quotaUsageCell(p, nodeById, now = Date.now()) {
+  const windows = windowUsage(p, nodeById, now);
+  const note = (text) => `<span class="use-line muted">${text}</span>`;
+  const gapText = (status) => (status === "stale" ? "unavailable · stale" : "unavailable");
+  let lines;
+  if (windows.some((w) => w.status === "value")) {
+    lines = windows.filter((w) => w.status !== "zero").map((w) => (w.status === "value"
+      ? `<span class="use-line"><span class="use-key">${w.label}:</span> <strong>${fmtCompact(w.tok)}</strong> tok${Number.isFinite(w.cost) && w.cost > 0 ? ` <span class="muted">(~${fmtUsdShort(w.cost)} equiv.)</span>` : ""}</span>`
+      : note(`${w.label}: ${gapText(w.status)}`)));
+  } else if (windows.every((w) => w.status === "stale")) {
+    lines = [note("Usage unavailable · stale")];
+  } else if (windows.some((w) => w.status !== "zero")) {
+    lines = [note("Usage unavailable")];
+  } else {
+    lines = [note("No usage recorded")];
+  }
+  if (windows.some((w) => w.partial)) lines.push(note("Partial: stale node data excluded"));
+  const pools = asList(p.groups).filter(Boolean).length;
+  if (pools > 1) lines.push(note(`${pools} pools`));
+  return `<td class="quota-usage-cell" data-label="Window usage">${lines.join("")}</td>`;
+}
+
+/** Where the identity came from: plan auth mode, isolated profile or WSL distro. */
+function authSourceTag(p) {
+  const agent = String(p.agent ?? "");
+  if (agent.startsWith(AGY_PROFILE_PREFIX)) return `Profile ${agent.slice(AGY_PROFILE_PREFIX.length)}`;
+  if (String(p.nodeRole).toLowerCase() === "wsl") return firstNonEmpty(p.account?.source, p.nodeName, "WSL");
+  return firstNonEmpty(p.account?.authMode);
+}
+
+/** One badge per node behind a row, each with its live status dot. */
+function quotaNodeBadges(p, nodeById, nodeNameFn) {
+  const seen = new Set();
+  return asList(p._members).filter((m) => {
+    const key = String(m.nodeId);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).map((m) => `<span class="node-token">${statusDot(nodeById.get(String(m.nodeId)))}${escapeHtml(nodeNameFn(m))}</span>`).join("");
 }
 
 function quotaCell(label, win, title, now = Date.now()) {
@@ -1190,12 +1417,14 @@ function quotaCell(label, win, title, now = Date.now()) {
   if (st.state === "elapsed") {
     resetHtml = `<span class="status-pill status-warn" title="Reset window elapsed; awaiting next live check">Reset due</span>`;
   } else if (st.cd) {
-    resetHtml = escapeHtml(st.estimatedReset ? `~${st.cd.text} est.` : `Resets in ${st.cd.text}`);
+    const stamp = formatLocalStamp(win.resetsAt);
+    const absolute = label === "5h left" ? stamp.split(", ").at(-1) : stamp;
+    resetHtml = `${escapeHtml(st.estimatedReset ? `~${st.cd.text} est.` : `Resets in ${st.cd.text}`)} <span class="quota-reset-at">${escapeHtml(absolute)}</span>`;
   } else if (st.state === "actionable") {
     resetHtml = "No reset time";
   }
   return `
-    <td data-label="${label}">
+    <td class="quota-window-cell" data-label="${label}">
       <span class="quota-pct-row">
         <span class="quota-pct">${st.pct === null ? "—" : `${st.pct}%`}</span>
         ${st.sev ? `<span class="sev-badge ${st.sev.cls}">${st.sev.label}</span>` : ""}
@@ -1206,7 +1435,7 @@ function quotaCell(label, win, title, now = Date.now()) {
   `;
 }
 
-function quotaWindowCardHtml(title, win, tok, cost, staleNodes, groupList, now) {
+function quotaWindowCardHtml(title, win, usage, staleNodes, groupList, now) {
   const st = windowStatus(win, now);
   const scope = win?.meter && groupList.length ? humanizeModelSlugs(win.meter) : "";
   const resetText = st.state === "elapsed"
@@ -1214,8 +1443,14 @@ function quotaWindowCardHtml(title, win, tok, cost, staleNodes, groupList, now) 
     : st.cd
       ? `${st.estimatedReset ? `Est. reset ~${st.cd.text}` : `Resets in ${st.cd.text}`} · ${formatLocalStamp(win.resetsAt, true)}`
       : st.state === "actionable" ? "No reset time reported" : "Not reported";
-  const usageText = `${fmtCompact(tok)} tok (~${fmtUsd(cost)} est.)`;
-  const staleNote = asList(staleNodes).length
+  const usageText = usage.status === "stale"
+    ? "Unavailable · stale"
+    : usage.status === "missing"
+      ? "Unavailable"
+      : usage.status === "zero"
+        ? "No usage recorded"
+        : `${fmtCompact(usage.tok)} tok${Number.isFinite(usage.cost) && usage.cost > 0 ? ` (~${fmtUsd(usage.cost)} equiv.)` : ""}`;
+  const staleNote = usage.partial && asList(staleNodes).length
     ? `Excludes stale snapshot from ${staleNodes.join(", ")}`
     : "";
   const badgeHtml = st.sev
@@ -1248,13 +1483,20 @@ function quotaDetailHtml(p, fiveHour, nodeNameFn, nodeById, now = Date.now()) {
   const groupList = asList(p.groups).filter(Boolean);
   const extraList = asList(p.extra).filter(Boolean);
   const members = asList(p._members);
+  const [usage5h, usage7d] = windowUsage(p, nodeById, now);
 
   const windowCards = `
     <div class="quota-window-cards">
-      ${quotaWindowCardHtml("5-hour window", fiveHour, ws.last5hTokens, ws.last5hCostUsd, p._stale5hNodes, groupList, now)}
-      ${quotaWindowCardHtml("Weekly window", p.weekly, ws.last7dTokens, ws.last7dCostUsd, p._stale7dNodes, groupList, now)}
+      ${quotaWindowCardHtml("5-hour window", fiveHour, usage5h, p._stale5hNodes, groupList, now)}
+      ${quotaWindowCardHtml("Weekly window", p.weekly, usage7d, p._stale7dNodes, groupList, now)}
     </div>
   `;
+
+  const fmtNodeUsage = (tok, cost, stale) => {
+    if (!Number.isFinite(tok)) return stale ? "Unavailable · stale" : "—";
+    const costPart = Number.isFinite(cost) && cost > 0 ? ` (~${fmtUsd(cost)} equiv.)` : "";
+    return `${fmtCompact(tok)} tok${costPart}${stale ? " · stale" : ""}`;
+  };
 
   const nodeBreakdown = members.length > 1
     ? `<div class="quota-node-breakdown">
@@ -1279,8 +1521,8 @@ function quotaDetailHtml(p, fiveHour, nodeNameFn, nodeById, now = Date.now()) {
                 return `
                   <tr>
                     <th scope="row">${escapeHtml(nodeNameFn(m))}</th>
-                    <td class="num">${escapeHtml(`${fmtCompact(mws.last5hTokens)} tok (~${fmtUsd(mws.last5hCostUsd)})${s5 ? " · stale" : ""}`)}</td>
-                    <td class="num">${escapeHtml(`${fmtCompact(mws.last7dTokens)} tok (~${fmtUsd(mws.last7dCostUsd)})${s7 ? " · stale" : ""}`)}</td>
+                    <td class="num">${escapeHtml(fmtNodeUsage(mws.last5hTokens, mws.last5hCostUsd, s5))}</td>
+                    <td class="num">${escapeHtml(fmtNodeUsage(mws.last7dTokens, mws.last7dCostUsd, s7))}</td>
                     <td class="num">${escapeHtml(checked || "—")}</td>
                   </tr>
                 `;
@@ -1568,9 +1810,11 @@ function renderQuotas(payload) {
   const apiWrap = document.getElementById("quota-api");
   const sub = document.getElementById("quota-subtitle");
   const sortSel = document.getElementById("select-quota-sort");
+  setLiveControls();
   if (sortSel) sortSel.value = state.quotaSort;
-  sub.hidden = Boolean(payload.liveProbesEnabled);
-  sub.textContent = payload.liveProbesEnabled ? "" : "Live checks are off. Showing local log estimates only.";
+  const liveOff = state.liveProbesEnabled === false;
+  sub.hidden = !liveOff;
+  sub.textContent = liveOff ? "Live checks are off. Showing local log estimates only." : "";
   renderSynced();
 
   const nodes = payload.nodes || [];
@@ -1599,14 +1843,12 @@ function renderQuotas(payload) {
     const title = quotaTitle(p);
     const fresh = quotaFreshnessInfo(p, nodeById, now);
     const acctFull = accountLabel(p);
-    const acctShort = shortenEmailHandle(acctFull);
-    const burn = quotaBurnLine(p);
+    const burn = quotaBurnLine(p, nodeById, now);
+    const source = authSourceTag(p);
     const freshPill = fresh
       ? `<span class="status-pill status-${fresh.kind}" title="${escapeHtml(fresh.tooltip)}">${escapeHtml(fresh.text)}</span>`
       : "";
     const fiveHour = effectiveFiveHour(p, now);
-    const nodeParts = asList(p._nodeParts).length ? p._nodeParts : [p._nodeLabel || nodeName(p)];
-    const nodeHtml = nodeParts.map((part) => `<span class="node-token">${escapeHtml(part)}</span>`).join(`<span class="node-sep" aria-hidden="true">·</span>`);
     return `
       <tbody class="quota-item${open ? " is-open" : ""}${highlighted ? " is-highlighted" : ""}" data-quota-body="${escapeHtml(id)}">
         <tr class="quota-row" data-quota="${escapeHtml(id)}">
@@ -1616,11 +1858,11 @@ function renderQuotas(payload) {
               <span class="quota-id">
                 <span class="quota-title">${escapeHtml(title)}</span>
                 <span class="quota-sub" title="${escapeHtml(accountTip(p))}">
-                  <span class="quota-nodes">${nodeHtml}</span>
+                  <span class="quota-nodes">${quotaNodeBadges(p, nodeById, nodeName)}</span>
                   ${freshPill}
                   ${p.staleError || p.error ? `<span class="quota-flag" title="Probe warning, expand for details">${WARN_ICON}<span class="sr-only">Has a probe warning</span></span>` : ""}
                 </span>
-                ${acctFull ? `<span class="quota-acct" title="${escapeHtml(accountTip(p))}"><span class="acct-full">${escapeHtml(acctFull)}</span><span class="acct-short">${escapeHtml(acctShort)}</span></span>` : ""}
+                ${acctFull || source ? `<span class="quota-acct" title="${escapeHtml(accountTip(p))}">${acctFull ? `<span class="acct-full">${escapeHtml(acctFull)}</span>` : ""}${source && source !== acctFull ? `<span class="source-tag">${escapeHtml(source)}</span>` : ""}</span>` : ""}
                 ${burn ? `<span class="quota-burn">${escapeHtml(burn)}</span>` : ""}
               </span>
               ${CHEVRON}
@@ -1628,9 +1870,10 @@ function renderQuotas(payload) {
           </th>
           ${quotaCell("5h left", fiveHour, title, now)}
           ${quotaCell("Weekly left", p.weekly, title, now)}
+          ${quotaUsageCell(p, nodeById, now)}
         </tr>
         <tr class="quota-detail" id="quota-detail-${i}"${open ? "" : " hidden"}>
-          <td colspan="3">${open ? quotaDetailHtml(p, fiveHour, nodeName, nodeById, now) : ""}</td>
+          <td colspan="${narrowQuotaMq.matches ? 3 : 4}">${open ? quotaDetailHtml(p, fiveHour, nodeName, nodeById, now) : ""}</td>
         </tr>
       </tbody>
     `;
@@ -1643,7 +1886,7 @@ function renderQuotas(payload) {
     ? `<div class="panel">
         <table class="quota-table">
           <caption class="sr-only">Subscription quota remaining per account</caption>
-          <thead><tr><th scope="col">Account</th><th scope="col">5h left</th><th scope="col">Weekly left</th></tr></thead>
+          <thead><tr><th scope="col">Account</th><th scope="col">5h left</th><th scope="col">Weekly left</th><th scope="col" class="quota-usage-head">Window usage</th></tr></thead>
           ${rows}
         </table>
       </div>${idleNote}`
@@ -1659,7 +1902,7 @@ function apiUsageHtml(api, nodeName) {
   return `
     <div class="api-usage">
       <div class="api-usage-head">
-        <h2>API &amp; BYOK usage</h2>
+        <h3>API &amp; BYOK usage</h3>
         <p class="quiet-note">BYOK &amp; API-mode harnesses (may include catalog estimates); no subscription quota window</p>
       </div>
       <div class="panel">
@@ -1705,7 +1948,7 @@ function apiUsageHtml(api, nodeName) {
 // Rendering: Usage (billing split, activity, budget, device split)
 // ---------------------------------------------------------------------------
 function renderActiveFilters() {
-  const nodes = state.dashboard?.nodes || [];
+  const nodes = knownNodes();
   const node = nodes.find((n) => n.id === state.node);
   const nodeName = node ? shortNodeName(node.name, node.role, nodes.map((n) => n.role)) : state.node;
   const chips = [
@@ -1714,7 +1957,8 @@ function renderActiveFilters() {
     state.model === "all" ? null : ["model", `Model: ${modelText(state.model)}`],
   ].filter(Boolean);
   document.querySelectorAll("[data-active-filters]").forEach((el) => {
-    swapHtml(el, chips.map(([key, text]) => `
+    const only = el.dataset.activeFilters;
+    swapHtml(el, chips.filter(([key]) => !only || key === only).map(([key, text]) => `
       <button type="button" class="filter-chip" data-clear="${key}" data-fk="clear:${key}">${escapeHtml(text)}<span aria-hidden="true">✕</span><span class="sr-only">, remove filter</span></button>
     `).join(""));
   });
@@ -1725,6 +1969,7 @@ function renderActiveFilters() {
   const badge = document.getElementById("filters-badge");
   badge.hidden = !count;
   badge.textContent = count ? String(count) : "";
+  document.getElementById("btn-reset-filters").hidden = !count;
 }
 
 function renderKpis(totals, budget, byNode) {
@@ -1733,13 +1978,6 @@ function renderKpis(totals, budget, byNode) {
   const unpriced = hasCoverageField ? totals.unpricedTurns : 0;
   const pricedTurns = hasCoverageField ? Math.max(0, turns - unpriced) : 0;
   const pricedCoveragePct = turns > 0 && hasCoverageField ? ((pricedTurns / turns) * 100).toFixed(1) : "0.0";
-  const coverageHtml = turns <= 0
-    ? `<span class="hero-note">No turns recorded</span>`
-    : !hasCoverageField
-      ? `<span class="hero-note">Pricing coverage unavailable</span>`
-      : unpriced > 0
-        ? `<span class="hero-warn">${WARN_ICON}${plural(unpriced, "unpriced turn")} excluded (${pricedCoveragePct}% priced)</span>`
-        : `<span class="hero-note">100% of active turns priced</span>`;
   const freshIn = finiteNum(totals.inputTokens);
   const cacheRead = finiteNum(totals.cacheReadTokens);
   const cacheWrite = finiteNum(totals.cacheWriteTokens);
@@ -1755,51 +1993,35 @@ function renderKpis(totals, budget, byNode) {
   const avgCost = hasCoverageField && pricedTurns > 0 && totalCost > 0 ? totalCost / pricedTurns : 0;
   const cacheHitPct = allIn > 0 && cacheConsistent ? clampPct((cacheRead / allIn) * 100) : null;
 
+  const coverageNote = turns <= 0
+    ? "No turns recorded"
+    : !hasCoverageField
+      ? "Pricing coverage unavailable"
+      : `${pricedCoveragePct}% priced${unpriced > 0 ? ` · ${fmtExact(unpriced)} unpriced excluded` : ""}`;
+
   swapHtml(document.getElementById("kpi-grid"), `
-    <div class="hero-split">
-      <div class="hero-cell">
-        <span class="hero-label">API-mode cost <span class="hero-tag hero-tag-actual">Direct / est.</span></span>
-        <span class="hero-value hero-value-actual">${fmtUsd(totals.billedCostUsd)}</span>
-        <span class="hero-note">BYOK &amp; API harnesses (may include catalog estimates)</span>
-      </div>
-      <div class="hero-cell">
-        <span class="hero-label">Plan equivalent <span class="hero-tag hero-tag-est">Est. · Not billed</span></span>
-        <span class="hero-value hero-value-est"><span class="est-prefix" aria-hidden="true">~</span>${fmtUsd(totals.planEquivalentUsd)}</span>
-        <span class="hero-note">Public API list-price equivalent · not charged</span>
-        ${coverageHtml}
-      </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Total tokens</span>
+      <span class="kpi-value" title="${fmtExact(totalTok)} tokens">${fmtCompact(totalTok)}</span>
+      <span class="kpi-note">${plural(turns, "turn")} · ${plural(totals.sessions, "session")} · ${plural(totals.projects, "project")}</span>
     </div>
-    <div class="activity-row">
-      <div>
-        <span class="hero-label">Total tokens</span>
-        <span class="activity-value" title="${fmtExact(totalTok)} tokens">${fmtCompact(totalTok)}</span>
-      </div>
-      <div class="activity-facts">
-        <span>${plural(turns, "turn")} · ${plural(totals.sessions, "session")}</span>
-        <span class="muted">${plural(totals.projects, "project")} active</span>
-      </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Input &amp; cache efficiency</span>
+      <span class="kpi-value" title="${fmtExact(allIn)} input tokens">${fmtCompact(allIn)}${cacheHitPct !== null ? ` <span class="eff-pill">${cacheHitPct.toFixed(1)}% cache hit</span>` : ""}</span>
+      <span class="kpi-note">${fmtCompact(freshIn)} fresh · ${fmtCompact(cacheWrite)} write · ${fmtCompact(cacheRead)} read${cacheConsistent ? "" : " · ratio unavailable"}</span>
     </div>
-    <div class="efficiency-strip" role="region" aria-label="Token efficiency breakdown">
-      <div class="eff-cell">
-        <span class="eff-label">Input tokens</span>
-        <span class="eff-value tabular">${fmtCompact(allIn)}</span>
-        <span class="eff-sub tabular">${fmtCompact(freshIn)} fresh · ${fmtCompact(cacheWrite)} write</span>
-      </div>
-      <div class="eff-cell">
-        <span class="eff-label">Cache reads</span>
-        <span class="eff-value tabular">${fmtCompact(cacheRead)}${cacheHitPct !== null ? ` <span class="eff-pill">${cacheHitPct.toFixed(1)}% of input</span>` : ""}</span>
-        <span class="eff-sub">${cacheConsistent ? "Reused input context" : "Ratio unavailable"}</span>
-      </div>
-      <div class="eff-cell">
-        <span class="eff-label">Output</span>
-        <span class="eff-value tabular">${fmtCompact(output)}</span>
-        <span class="eff-sub tabular">${reasoning > 0 ? `${fmtCompact(reasoning)} reasoning` : "No reasoning tokens"}</span>
-      </div>
-      <div class="eff-cell">
-        <span class="eff-label">Per turn</span>
-        <span class="eff-value tabular">${turns > 0 ? fmtCompact(avgTok) : "—"}</span>
-        <span class="eff-sub tabular">${turns > 0 ? (avgCost > 0 ? `~${fmtUsd(avgCost)} / ${unpriced > 0 ? "priced turn" : "turn"} est.` : "Tokens per turn") : "No turns recorded"}</span>
-      </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Output &amp; reasoning</span>
+      <span class="kpi-value" title="${fmtExact(output)} output tokens">${fmtCompact(output)}</span>
+      <span class="kpi-note">${reasoning > 0 ? `${fmtCompact(reasoning)} reasoning` : "No reasoning tokens"} · ${turns > 0 ? `${fmtCompact(avgTok)} tok/turn` : "no turns"}${avgCost > 0 ? ` · ~${fmtUsd(avgCost)}/${unpriced > 0 ? "priced turn" : "turn"}` : ""}</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">API-mode cost</span>
+      <span class="kpi-value">${fmtUsd(totals.billedCostUsd)}</span>
+      <span class="kpi-note">Direct / est.</span>
+      <span class="kpi-sub kpi-plan"><span>Plan equivalent</span><strong>~${fmtUsd(totals.planEquivalentUsd)}</strong></span>
+      <span class="kpi-note">Est. · Not billed</span>
+      <span class="kpi-note${unpriced > 0 ? " is-warn" : ""}">${coverageNote}</span>
     </div>
   `);
 
@@ -1831,10 +2053,12 @@ function renderKpis(totals, budget, byNode) {
   const grand = devices.reduce((acc, n) => acc + finiteNum(n.totalTokens), 0);
   const selected = devices.find((n) => n.key === state.node);
   const roles = devices.map((n) => n.subtitle);
+  const liveNodes = knownNodes();
+  const liveNode = (n) => liveNodes.find((x) => String(x.id) === String(n.key)) || liveNodes.find((x) => x.role === n.subtitle);
   const deviceName = (n) => shortNodeName(n.name, n.subtitle, roles);
   splitEl.hidden = !devices.length;
   swapHtml(splitEl, devices.length ? `
-    <div class="split-head"><h2>Device split</h2><span class="muted">Tokens, est. value &amp; share · click to filter</span></div>
+    <div class="split-head"><h3>Device split</h3><span class="muted">Tokens, est. value &amp; share · click to filter</span></div>
     <ul class="device-list">
       ${devices.map((n) => {
         const pct = grand > 0 ? (finiteNum(n.totalTokens) / grand) * 100 : 0;
@@ -1842,7 +2066,7 @@ function renderKpis(totals, budget, byNode) {
         return `
           <li>
             <button type="button" class="device-row" data-device="${escapeHtml(n.key)}" data-fk="device:${escapeHtml(n.key)}" aria-pressed="${state.node === n.key}" title="${escapeHtml(`Filter to ${n.name}: ${info} (${fmtShare(pct)})`)}">
-              <span class="device-name">${escapeHtml(deviceName(n))}</span>
+              <span class="device-name">${statusDot(liveNode(n))}${escapeHtml(deviceName(n))}</span>
               <span class="bar-track" aria-hidden="true">${barFill(pct)}</span>
               <span class="device-meta tabular">${fmtCompact(n.totalTokens)} <span class="muted">· ${fmtUsd(n.costUsd)}</span></span>
               <span class="device-pct">${fmtShare(pct)}</span>
@@ -2008,6 +2232,100 @@ function renderProviderMix(byProvider, byModel, isCost) {
   `);
 }
 
+/** Share label from tenths of a percent; a non-zero value never reads as zero. */
+function tenthsLabel(units, val) {
+  return val > 0 && units === 0 ? "<0.1%" : `${(units / 10).toFixed(1)}%`;
+}
+
+function compositionBar(m) {
+  const parts = COMPOSITION.map(([name, field, cls]) => ({ name, cls, tokens: nonNegative(own(m, field, 0)) }));
+  const sum = parts.reduce((acc, p) => acc + p.tokens, 0);
+  const label = parts.map((p) => `${p.name} ${fmtCompact(p.tokens)}${sum > 0 ? ` (${fmtShare((p.tokens / sum) * 100)})` : ""}`).join(" · ");
+  return `<span class="comp-mini" role="img" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${
+    parts.filter((p) => p.tokens > 0).map((p) => `<span class="comp-${p.cls}" style="flex-grow:${((p.tokens / sum) * 100).toFixed(3)}"></span>`).join("")
+  }</span>`;
+}
+
+function renderDonut(ranked, shares, valOf, isCost, qualifiers) {
+  const host = document.getElementById("model-donut");
+  const total = ranked.reduce((acc, m) => acc + nonNegative(valOf(m)), 0);
+  if (total <= 0) {
+    const message = !ranked.length
+      ? "No model activity in this window."
+      : isCost
+        ? "No priced spend in this window."
+        : "No token usage in this window.";
+    swapHtml(host, `<div class="empty-state">${message}</div>`);
+    return;
+  }
+  const fmtVal = (v) => (isCost ? fmtUsd(v) : fmtCompact(v));
+  const top = ranked.slice(0, DONUT_SLICES);
+  let rest = ranked.slice(DONUT_SLICES);
+  // A filtered model from the tail gets its own slice, taken out of Other
+  const picked = rest.find((m) => m.key === state.model && valOf(m) > 0);
+  if (picked) {
+    top.push(picked);
+    rest = rest.filter((m) => m !== picked);
+  }
+  const slices = top.map((m) => {
+    const q = qualifiers.get(m.key);
+    return {
+      key: m.key,
+      html: `${modelHtml(m.name)}${q ? ` <span class="muted">${escapeHtml(q)}</span>` : ""}`,
+      text: `${modelText(m.name)}${q ? ` (${q})` : ""}`,
+      tip: m.name, val: valOf(m), units: shares.get(m.key), color: modelColor(m.key),
+    };
+  }).filter((x) => x.val > 0);
+  const restVal = rest.reduce((acc, m) => acc + valOf(m), 0);
+  if (restVal > 0) {
+    const text = `Other (${rest.length})`;
+    slices.push({
+      key: null, html: `<span class="model-name">${text}</span>`, text, tip: rest.map((m) => m.name).join(", "),
+      val: restVal, units: rest.reduce((acc, m) => acc + shares.get(m.key), 0), color: OTHER_COLOR,
+    });
+  }
+
+  const active = slices.find((x) => x.key !== null && x.key === state.model);
+  const center = active
+    ? { val: fmtVal(active.val), label: active.text, sub: tenthsLabel(active.units, active.val) }
+    : { val: fmtVal(total), label: isCost ? "Total est. value" : "Total tokens", sub: plural(ranked.length, "model") };
+  const attrs = (x) => `data-slice="${escapeHtml(x.key ?? "")}" data-val="${escapeHtml(fmtVal(x.val))}" data-label="${escapeHtml(x.text)}" data-sub="${escapeHtml(tenthsLabel(x.units, x.val))}"`;
+  const state_ = (x) => (state.model === "all" ? "" : x.key === state.model ? " is-active" : " is-dimmed");
+
+  let offset = 0;
+  const arcs = slices.map((x) => {
+    const pct = (x.val / total) * 100;
+    const gap = slices.length > 1 ? Math.min(0.5, pct * 0.25) : 0;
+    const dash = Math.max(0, pct - gap);
+    const at = -offset;
+    offset += pct;
+    return `<circle class="donut-slice${state_(x)}" ${attrs(x)} cx="92" cy="92" r="72" fill="none" stroke="${x.color}" stroke-width="22" pathLength="100" stroke-dasharray="${dash.toFixed(6)} 100" stroke-dashoffset="${at.toFixed(6)}" transform="rotate(-90 92 92)"/>`;
+  }).join("");
+
+  swapHtml(host, `
+    <div class="donut-layout">
+      <div class="donut-wrap">
+        <svg class="donut-svg" viewBox="0 0 184 184" aria-hidden="true">${arcs}</svg>
+        <div class="donut-center" data-val="${escapeHtml(center.val)}" data-label="${escapeHtml(center.label)}" data-sub="${escapeHtml(center.sub)}">
+          <strong class="donut-val">${escapeHtml(center.val)}</strong>
+          <span class="donut-lbl">${escapeHtml(center.label)}</span>
+          <span class="donut-sub">${escapeHtml(center.sub)}</span>
+        </div>
+      </div>
+      <ul class="donut-legend">
+        ${slices.map((x) => `
+          <li><button type="button" class="donut-row${state_(x)}" ${attrs(x)} data-fk="slice:${escapeHtml(x.key ?? "other")}" aria-label="${escapeHtml(`${x.text}: ${fmtVal(x.val)}, ${tenthsLabel(x.units, x.val)}`)}" title="${escapeHtml(x.key === null ? x.tip : `Filter dashboard by ${x.tip}`)}"${x.key === null ? " disabled" : ` aria-pressed="${state.model === x.key}"`}>
+            <span class="swatch" style="background:${x.color}" aria-hidden="true"></span>
+            <span class="donut-name">${x.html}</span>
+            <span class="tabular">${fmtVal(x.val)}</span>
+            <span class="donut-pct tabular">${tenthsLabel(x.units, x.val)}</span>
+          </button></li>
+        `).join("")}
+      </ul>
+    </div>
+  `);
+}
+
 function renderModelInsights(byModel, byProvider, availableModels) {
   // Colours come from the unfiltered model list so filtering never repaints
   modelColorMap = familyColors(availableModels, (m) => m.key, (m) => modelFamily(m.key));
@@ -2026,20 +2344,23 @@ function renderModelInsights(byModel, byProvider, availableModels) {
   const list = document.getElementById("model-bars-list");
   const detail = document.getElementById("model-detail");
   const isCost = state.metric === "cost";
-  const valOf = (m) => finiteNum(isCost ? m.costUsd : m.totalTokens);
-  const ranked = [...byModel].sort((a, b) => valOf(b) - valOf(a) || finiteNum(b.totalTokens) - finiteNum(a.totalTokens));
-  const total = ranked.reduce((acc, m) => acc + valOf(m), 0);
+  const valOf = (m) => nonNegative(isCost ? m.costUsd : m.totalTokens);
+  const ranked = [...byModel].sort((a, b) => valOf(b) - valOf(a) || nonNegative(b.totalTokens) - nonNegative(a.totalTokens));
+  // One apportionment over every model, so the donut and the list agree and sum to 100.0%
+  const units = largestRemainderPcts(ranked.map(valOf), 1000);
+  const shares = new Map(ranked.map((m, i) => [m.key, units[i]]));
 
   renderProviderMix(byProvider, ranked, isCost);
+  renderDonut(ranked, shares, valOf, isCost, qualifiers);
 
   if (!ranked.length) {
-    swapHtml(list, `<div class="panel empty-state">No model usage recorded for this filter.</div>`);
+    swapHtml(list, `<div class="empty-state">No model usage recorded for this filter.</div>`);
     detail.hidden = true;
     return;
   }
 
   const has = (key) => ranked.some((m) => m.key === key);
-  const selectedKey = [state.selectedModel, state.model].find(has) ?? ranked[0].key;
+  const selectedKey = [state.model, state.selectedModel].find(has) ?? ranked[0].key;
 
   // Top models + Other; a selected model from the tail keeps its own row
   let shown = ranked;
@@ -2053,56 +2374,47 @@ function renderModelInsights(byModel, byProvider, availableModels) {
       rest = rest.filter((m) => m !== picked);
     }
   }
-  const otherVal = rest.reduce((acc, m) => acc + valOf(m), 0);
-  const otherTokens = rest.reduce((acc, m) => acc + finiteNum(m.totalTokens), 0);
-  const otherCost = rest.reduce((acc, m) => acc + finiteNum(m.costUsd), 0);
-  const rowVals = [...shown.map((m) => valOf(m)), ...(rest.length ? [otherVal] : [])];
-  const rowPcts = largestRemainderPcts(rowVals);
-  const row = (val, pctWhole, tokens, cost, nameHtml, attrs, title, barColor = "", itemCls = "") => {
-    const share = total > 0 ? (val / total) * 100 : 0;
-    const pctText = share > 0 && pctWhole === 0 ? "<1%" : `${pctWhole}%`;
-    return `
-      <li${itemCls ? ` class="${itemCls}"` : ""}>
-        <button type="button" class="model-row" ${attrs} title="${escapeHtml(title)}">
-          <span class="model-label">${nameHtml}</span>
-          <span class="bar-track" aria-hidden="true">${barFill(share, barColor)}</span>
-          <span class="model-num model-tokens tabular">${fmtCompact(tokens)}</span>
-          <span class="model-num model-cost tabular">${fmtUsd(cost)}</span>
-          <span class="model-pct tabular">${pctText}</span>
-        </button>
-      </li>
-    `;
-  };
+  const sumRest = (field) => rest.reduce((acc, m) => acc + nonNegative(m[field]), 0);
+  const row = (m, share, val, nameHtml, attrs, title, itemCls = "") => `
+    <li${itemCls ? ` class="${itemCls}"` : ""}>
+      <button type="button" class="model-row" ${attrs} title="${escapeHtml(title)}">
+        <span class="model-label">${nameHtml}</span>
+        <span class="model-bars">
+          ${compositionBar(m)}
+        </span>
+        <span class="model-num model-tokens tabular">${fmtCompact(nonNegative(m.totalTokens))}</span>
+        <span class="model-num model-cost tabular">${fmtUsd(nonNegative(m.costUsd))}</span>
+        <span class="model-pct tabular">${tenthsLabel(share, val)}</span>
+      </button>
+    </li>
+  `;
+  const other = rest.length ? Object.fromEntries(["totalTokens", "costUsd", ...COMPOSITION.map(([, f]) => f)].map((f) => [f, sumRest(f)])) : null;
 
   swapHtml(list, `
-    ${isCost && total <= 0 ? `<p class="quiet-note">No priced spend in this window. Switch to Tokens to compare models.</p>` : ""}
+    ${isCost && ranked.every((m) => valOf(m) <= 0) ? `<p class="quiet-note">No priced spend in this window. Switch to Tokens to compare models.</p>` : ""}
     <div class="model-col-head" aria-hidden="true">
       <span>Model</span>
-      <span></span>
+      <span>Composition</span>
       <span class="num">Tokens</span>
       <span class="num">Est. value</span>
       <span class="num">Share</span>
     </div>
     <ul class="model-list">
-      ${shown.map((m, idx) => row(
+      ${shown.map((m) => row(
+        m,
+        shares.get(m.key),
         valOf(m),
-        rowPcts[idx],
-        m.totalTokens,
-        m.costUsd,
-        `${modelHtml(m.name)}${qualifiers.has(m.key) ? `<span class="muted">${escapeHtml(qualifiers.get(m.key))}</span>` : ""}`,
+        `<span class="swatch" style="background:${modelColor(m.key)}" aria-hidden="true"></span>${modelHtml(m.name)}${qualifiers.has(m.key) ? `<span class="muted">${escapeHtml(qualifiers.get(m.key))}</span>` : ""}`,
         `data-model="${escapeHtml(m.key)}" data-fk="model:${escapeHtml(m.key)}" aria-pressed="${m.key === selectedKey}"`,
         `${m.name} — ${fmtCompact(m.totalTokens)} tokens · ${fmtUsd(m.costUsd)}`,
-        providerFamilyColor(firstNonEmpty(m.subtitle, m.provider)),
       )).join("")}
-      ${rest.length ? row(
-        otherVal,
-        rowPcts[shown.length],
-        otherTokens,
-        otherCost,
+      ${other ? row(
+        other,
+        rest.reduce((acc, m) => acc + shares.get(m.key), 0),
+        rest.reduce((acc, m) => acc + valOf(m), 0),
         `<span class="model-name">Other <span class="muted">(${rest.length} ${rest.length === 1 ? "model" : "models"})</span></span>`,
         `data-model-toggle data-fk="model-toggle"`,
-        `${rest.length} more models — ${fmtCompact(otherTokens)} tokens · ${fmtUsd(otherCost)}`,
-        "var(--chart-other)",
+        `${rest.length} more models — ${fmtCompact(other.totalTokens)} tokens · ${fmtUsd(other.costUsd)}`,
         "model-item-other",
       ) : ""}
     </ul>
@@ -2117,14 +2429,14 @@ function renderModelDetail(m, qualifiers) {
   detail.hidden = false;
   detail.dataset.model = m.key;
   const label = formatModelLabel(m.name);
-  const parts = COMPOSITION.map(([name, field, cls]) => ({ name, cls, tokens: finiteNum(own(m, field, 0)) }));
+  const parts = COMPOSITION.map(([name, field, cls]) => ({ name, cls, tokens: nonNegative(own(m, field, 0)) }));
   const sum = parts.reduce((acc, p) => acc + p.tokens, 0);
   for (const p of parts) p.pct = sum > 0 ? (p.tokens / sum) * 100 : 0;
   const unavailable = state.selectedModel && state.selectedModel !== m.key
     ? `<p class="quiet-note">${escapeHtml(modelText(state.selectedModel))} has no usage in this range.</p>`
     : "";
   const meta = [
-    `${fmtUsd(m.costUsd)} est.`,
+    `${fmtUsd(nonNegative(m.costUsd))} est. API equiv.`,
     plural(m.turns, "turn"),
     m.subtitle ? fmtProvider(m.subtitle) : "",
     qualifiers.get(m.key) || "",
@@ -2139,19 +2451,16 @@ function renderModelDetail(m, qualifiers) {
 
   swapHtml(document.getElementById("model-detail-title"), `
     <span class="model-detail-eyebrow">Selected model</span>
-    <h2 title="${escapeHtml(m.name)}">${escapeHtml(label.name)}${modelTags(label)}</h2>
+    <h3 title="${escapeHtml(m.name)}">${escapeHtml(label.name)}${modelTags(label)}</h3>
     <p class="quiet-note">${escapeHtml(meta)}</p>
   `);
   swapHtml(document.getElementById("model-detail-body"), `
     ${unavailable}
-    <div class="comp-bar" role="img" aria-label="${escapeHtml(`Token composition: ${parts.map((p) => `${p.name} ${fmtWholeShare(p.pct)}`).join(", ")}`)}">
-      ${parts.filter((p) => p.pct > 0).map((p) => `<span class="comp-seg comp-${p.cls}${p.pct < 5 ? " seg-xs" : p.pct < 8 ? " seg-sm" : ""}" style="flex-grow:${p.pct.toFixed(3)}" title="${p.name}: ${fmtExact(p.tokens)}"><span>${fmtWholeShare(p.pct)}</span></span>`).join("")}
-    </div>
     <table class="comp-table">
       <caption class="sr-only">Token breakdown for ${escapeHtml(label.name)}</caption>
       <thead><tr><th scope="col">Type</th><th scope="col">Tokens</th><th scope="col">Share</th></tr></thead>
       <tbody>
-        ${parts.map((p) => `<tr><th scope="row"><span class="swatch comp-${p.cls}" aria-hidden="true"></span>${p.name}</th><td class="comp-tokens">${fmtExact(p.tokens)}</td><td class="comp-share">${fmtWholeShare(p.pct)}</td></tr>`).join("")}
+        ${parts.map((p) => `<tr><th scope="row"><span class="swatch comp-${p.cls}" aria-hidden="true"></span>${p.name}</th><td class="comp-tokens">${fmtExact(p.tokens)}</td><td class="comp-share">${fmtShare(p.pct)}</td></tr>`).join("")}
       </tbody>
       <tfoot><tr><th scope="row">Total</th><td class="comp-tokens">${fmtExact(sum)}</td><td class="comp-share">${sum > 0 ? "100%" : "0%"}</td></tr></tfoot>
     </table>
@@ -2381,7 +2690,7 @@ function renderChart(periods) {
 
   // Draw at the real pixel width so axis text is never stretched
   const width = Math.max(260, chartWidth);
-  const height = width < 500 ? 196 : 280;
+  const height = width < 500 ? 196 : 240;
   const padL = isCost ? 58 : 46;
   const wideAvgPill = width >= 540;
   const avgLabelText = wideAvgPill ? `Avg ${fmtVal(avgVal)}` : "Avg";
@@ -2562,7 +2871,12 @@ function renderChart(periods) {
       rect.addEventListener("pointermove", (ev) => { if (ev.pointerType === "mouse" && allowTooltip() && !tooltip.hidden) positionTooltip(ev, tooltip, block.getBoundingClientRect()); });
       rect.addEventListener("pointerleave", () => { tooltip.hidden = true; });
     }
-    rect.addEventListener("click", () => togglePin(i));
+    rect.addEventListener("click", () => {
+      // A tap may not move focus, which would leave an outline on the previously focused bar
+      const focused = document.activeElement;
+      if (focused !== rect && rects.includes(focused)) focused.blur();
+      togglePin(i);
+    });
     rect.addEventListener("focus", () => {
       if (suppressNextFocusTooltip) {
         suppressNextFocusTooltip = false;
@@ -2614,7 +2928,15 @@ const GROUP_NOUNS = {
   node: ["Node", "Nodes"],
 };
 
+const compactPagerMq = window.matchMedia("(max-width: 480px)");
+
 function pageList(page, pages) {
+  // Phones: at most five slots, so the arrows stay on the same row
+  if (compactPagerMq.matches && pages > 5) {
+    if (page <= 3) return [1, 2, 3, "…", pages];
+    if (page >= pages - 2) return [1, "…", pages - 2, pages - 1, pages];
+    return [1, "…", page, "…", pages];
+  }
   if (pages <= 7) return Array.from({ length: pages }, (_, i) => i + 1);
   if (page <= 4) return [1, 2, 3, 4, 5, "…", pages];
   if (page >= pages - 3) return [1, "…", pages - 4, pages - 3, pages - 2, pages - 1, pages];
@@ -2629,6 +2951,7 @@ function rowDetailHtml(g, groupBy, wholeTokens) {
     ["Nodes", asList(g.nodes).map((x) => String(x).toUpperCase()).join(", ")],
     ["Cache hit", `${clampPct(g.cacheHitPercent)}%`],
     ["Input", `${fmtCompact(allIn)} (${fmtCompact(g.inputTokens)} fresh)`],
+    ["Cache read / write", `${fmtCompact(g.cacheReadTokens)} / ${fmtCompact(g.cacheWriteTokens)}`],
     ["Output", fmtCompact(g.outputTokens)],
     ["Share of tokens", fmtShare(wholeTokens > 0 ? (finiteNum(g.totalTokens) / wholeTokens) * 100 : 0)],
     ["API-mode cost", fmtUsd(g.billedCostUsd)],
@@ -2658,10 +2981,13 @@ function renderTable(groups = [], totals = {}) {
   document.getElementById("input-search").placeholder = `Search ${nouns.toLowerCase()}…`;
 
   const wholeTokens = finiteNum(totals.totalTokens);
+  const columns = narrowTableMq.matches ? 4 : 8;
+  const allInput = (g) => Math.max(finiteNum(g.allInputTokens), finiteNum(g.inputTokens) + finiteNum(g.cacheReadTokens) + finiteNum(g.cacheWriteTokens));
   const sortField = state.sortBy === "sharePct" ? "totalTokens" : state.sortBy;
   const sorted = [...matches].sort((a, b) => {
     const dir = state.sortDir === "asc" ? 1 : -1;
     if (state.sortBy === "name") return displayName(a).localeCompare(displayName(b), undefined, { numeric: true }) * dir;
+    if (sortField === "allInputTokens") return (allInput(a) - allInput(b)) * dir;
     return (finiteNum(own(a, sortField, 0)) - finiteNum(own(b, sortField, 0))) * dir;
   });
   const pages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
@@ -2695,16 +3021,18 @@ function renderTable(groups = [], totals = {}) {
           </button>
         </th>
         <td class="num cell-turns ${metricClass("turns")}">${fmtExact(g.turns)}</td>
+        <td class="num col-wide" title="${fmtExact(allInput(g))}">${fmtCompact(allInput(g))}</td>
+        <td class="num col-wide cell-cache">${clampPct(g.cacheHitPercent).toFixed(1)}%</td>
+        <td class="num col-wide" title="${fmtExact(g.outputTokens)}">${fmtCompact(g.outputTokens)}</td>
         <td class="num cell-tokens ${metricClass("totalTokens")}" title="${fmtExact(g.totalTokens)}">${fmtCompact(g.totalTokens)}</td>
-        <td class="num col-wide cell-cache">${clampPct(g.cacheHitPercent)}%</td>
-        <td class="num col-wide cell-share">${fmtShare(sharePct)}</td>
         <td class="num cell-value ${metricClass("costUsd")}" title="Plan-equiv ${fmtUsd(g.planEquivalentUsd)} · API ${fmtUsd(g.billedCostUsd)}">${fmtUsd(g.costUsd)}</td>
+        <td class="num col-wide cell-share">${fmtShare(sharePct)}</td>
       </tr>
       <tr class="row-detail" id="row-detail-${i}"${open ? "" : " hidden"}>
-        <td colspan="6">${open ? rowDetailHtml(g, groupBy, wholeTokens) : ""}</td>
+        <td colspan="${columns}">${open ? rowDetailHtml(g, groupBy, wholeTokens) : ""}</td>
       </tr>
     `;
-  }).join("") : `<tr class="row-empty"><td colspan="6"><div class="empty-state">No matching ${nouns.toLowerCase()} for the current filter.</div></td></tr>`);
+  }).join("") : `<tr class="row-empty"><td colspan="${columns}"><div class="empty-state">No matching ${nouns.toLowerCase()} for the current filter.</div></td></tr>`);
 
   const pageBtn = (target, text, label, extra = "") => `<button type="button" class="page-btn" data-page="${target}" data-fk="page:${label}" aria-label="${label}" ${extra}>${text}</button>`;
   swapHtml(document.getElementById("pagination"), sorted.length ? `
@@ -2725,12 +3053,14 @@ const SORT_LABELS = {
   costUsd: "Est. value",
   totalTokens: "Tokens",
   turns: "Turns",
+  allInputTokens: "Input",
+  outputTokens: "Output",
   cacheHitPercent: "Cache hit",
   sharePct: "Share",
   name: "Name",
 };
 
-const WIDE_ONLY_SORTS = new Set(["cacheHitPercent", "sharePct"]);
+const WIDE_ONLY_SORTS = new Set(["allInputTokens", "cacheHitPercent", "outputTokens", "sharePct"]);
 const narrowTableMq = window.matchMedia("(max-width: 1099px)");
 
 /** Keep the column headers (desktop) and the sort select (phones) on the same state. */
@@ -2745,16 +3075,16 @@ function syncSortControls() {
     .setAttribute("aria-sort", state.sortDir === "desc" ? "descending" : "ascending");
   const sel = document.getElementById("select-sort");
   const entries = Object.entries(SORT_LABELS).filter(([key]) => !isNarrow || !WIDE_ONLY_SORTS.has(key));
-  swapHtml(sel, entries.map(([key, label]) => {
-    const dir = key === state.sortBy ? state.sortDir : key === "name" ? "asc" : "desc";
-    const order = key === "name" ? (dir === "asc" ? "A–Z" : "Z–A") : (dir === "asc" ? "low–high" : "high–low");
-    return `<option value="${key}:${dir}">Sort: ${label} (${order})</option>`;
+  swapHtml(sel, entries.flatMap(([key, label]) => {
+    const dirs = key === "name" ? [["asc", "A–Z"], ["desc", "Z–A"]] : [["desc", "high–low"], ["asc", "low–high"]];
+    return dirs.map(([dir, order]) => `<option value="${key}:${dir}">Sort: ${label} (${order})</option>`);
   }).join(""));
   sel.value = `${state.sortBy}:${state.sortDir}`;
 }
 
 function rerenderTable() {
-  if (state.dashboard) renderTable(state.dashboard.groups, state.dashboard.totals);
+  const d = currentDashboard();
+  if (d) renderTable(d.groups, d.totals);
 }
 
 // ---------------------------------------------------------------------------
@@ -2781,14 +3111,13 @@ function restoreDraft() {
   document.getElementById("cfg-warn-pct").value = cfg.budget?.warnAtPercent ?? 80;
   state.draftNodes = asList(cfg.remoteNodes).map((n) => ({ ...n, token: "" }));
   state.savedNodeIds = state.draftNodes.map((n) => n.id);
-  renderNodeStrip(state.dashboard?.nodes || []);
+  renderNodeList(knownNodes());
 }
 
-function applySettings(cfg) {
+function applySettings(cfg, reqLiveRev) {
   state.committedSettings = structuredClone(cfg);
   state.settingsLoaded = true;
-  document.getElementById("live-probes-switch").checked = Boolean(cfg.liveProbesEnabled);
-  document.getElementById("btn-logout").hidden = !cfg.authEnabled;
+  renderSettingsFlags(cfg, reqLiveRev);
   for (const id of ["cfg-monthly-usd", "cfg-daily-usd", "cfg-warn-pct", "btn-save-settings"]) {
     document.getElementById(id).disabled = false;
   }
@@ -2799,13 +3128,14 @@ function applySettings(cfg) {
 async function loadSettingsDraft() {
   const seq = ++settingsSeq;
   const rev = state.settingsDraftRev;
+  const reqLiveRev = state.liveMutationRev;
   try {
     const cfg = await apiJson("/api/settings");
     // never overwrite typed input or race an in-flight save
     const unsaved = state.settingsDirty && state.settingsLoaded;
     if (seq !== settingsSeq || rev !== state.settingsDraftRev || state.settingsSaving || unsaved) return false;
     state.settingsDirty = false;
-    applySettings(cfg);
+    applySettings(cfg, reqLiveRev);
     return true;
   } catch (err) {
     setSettingsStatus(`Could not load settings: ${err.message}`);
@@ -2845,7 +3175,7 @@ function uniqueNodeId(base, url) {
     const oldUrl = committed.find((n) => n.id === id)?.url ?? state.retiredNodes.get(id);
     if (oldUrl !== undefined && trim(oldUrl) !== trim(url)) return true;
     // Re-adding a removed remote node at the same URL may keep its ID
-    return (state.dashboard?.nodes || []).some((n) => n.id === id && (n.local || n.push || oldUrl === undefined));
+    return knownNodes().some((n) => n.id === id && (n.local || n.push || oldUrl === undefined));
   };
   let id = base;
   for (let i = 2; taken(id); i += 1) id = `${base}-${i}`;
@@ -2869,7 +3199,7 @@ function addDraftNode() {
   clearAddNodeForm();
   out.textContent = `Added "${name}"${id === slug ? "" : ` as ${id}`}. Click Save changes to apply.`;
   markDirty();
-  renderNodeStrip(state.dashboard?.nodes || []);
+  renderNodeList(knownNodes());
 }
 
 async function saveSettings() {
@@ -2901,6 +3231,7 @@ async function saveSettings() {
   const fieldset = document.getElementById("settings-fieldset");
   const rev = state.settingsDraftRev;
   let res;
+  const reqLiveRev = state.liveMutationRev;
   state.settingsSaving = true;
   fieldset.disabled = true; // nothing can be edited while the request is in flight
   setSettingsStatus("Saving…");
@@ -2922,7 +3253,7 @@ async function saveSettings() {
   settingsSeq += 1; // loads started before this save are stale
   if (rev === state.settingsDraftRev) {
     state.settingsDirty = false;
-    if (res.settings) applySettings(res.settings);
+    if (res.settings) applySettings(res.settings, reqLiveRev);
     else await loadSettingsDraft();
     setSettingsStatus("Saved.");
   }
@@ -2938,23 +3269,87 @@ function currentView() {
   return VIEWS.includes(view) ? view : "quotas";
 }
 
+/** Desktop shows the four dashboard sections as one console; phones show one at a time. */
 function applyRoute({ navigated = false } = {}) {
   const view = currentView();
-  document.querySelectorAll(".view").forEach((s) => { s.hidden = s.id !== `view-${view}`; });
+  const desktop = desktopMq.matches;
+  const settings = view === "settings";
+  if (!settings) state.lastView = view;
+  document.body.dataset.view = settings ? "settings" : "dashboard";
+  document.querySelectorAll(".view").forEach((s) => {
+    const isSettings = s.id === "view-settings";
+    s.hidden = desktop ? isSettings !== settings : s.id !== `view-${view}`;
+  });
+  setCurrentSection(view);
+  document.getElementById("link-back").href = `#${state.lastView}`;
+  const section = document.getElementById(`view-${view}`);
+  document.title = `${section.dataset.title} — OpenBill`;
+  document.getElementById("chart-tooltip").hidden = true;
+  if (settings || (!desktop && view !== "history")) clearPinnedBucket();
+  document.querySelectorAll("[popover]:popover-open").forEach((p) => p.hidePopover());
+  if (settings && !(state.settingsDirty && state.settingsLoaded)) void loadSettingsDraft();
+  if (navigated) {
+    scrollToView(view);
+    section.querySelector(".section-title").focus({ preventScroll: true });
+  }
+}
+
+function setCurrentSection(view) {
   document.querySelectorAll("#primary-nav a, #nav-settings").forEach((a) => {
     if (a.getAttribute("href") === `#${view}`) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
-  const section = document.getElementById(`view-${view}`);
-  document.title = `${section.dataset.title} — OpenBill`;
-  document.getElementById("chart-tooltip").hidden = true;
-  if (view !== "history") clearPinnedBucket();
-  document.querySelectorAll("[popover]:popover-open").forEach((p) => p.hidePopover());
-  if (view === "settings" && !(state.settingsDirty && state.settingsLoaded)) void loadSettingsDraft();
-  if (navigated) {
-    window.scrollTo(0, 0);
-    section.querySelector("h1").focus({ preventScroll: true });
+}
+
+// While set, scrolling is our own navigation and must not move the current section
+let navScrollTimer = 0;
+let bootSettled = false;
+function holdScrollSpy() {
+  clearTimeout(navScrollTimer);
+  navScrollTimer = setTimeout(() => { navScrollTimer = 0; }, 200);
+}
+
+function scrollToView(view) {
+  holdScrollSpy();
+  const smooth = desktopMq.matches && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const behavior = smooth ? "smooth" : "instant";
+  if (!desktopMq.matches || view === "quotas" || view === "settings") window.scrollTo({ top: 0, behavior });
+  else document.getElementById(`view-${view}`).scrollIntoView({ behavior, block: "start" });
+}
+
+/** Navigate to a section, even when the hash already names it. */
+function goToView(view) {
+  if (currentView() === view) applyRoute({ navigated: true });
+  else location.hash = `#${view}`;
+}
+
+let scrollSpyFrame = 0;
+window.addEventListener("scroll", () => {
+  if (navScrollTimer) {
+    holdScrollSpy();
+    return;
   }
+  if (scrollSpyFrame || !desktopMq.matches || currentView() === "settings") return;
+  scrollSpyFrame = requestAnimationFrame(() => {
+    scrollSpyFrame = 0;
+    if (!desktopMq.matches || currentView() === "settings") return;
+    let active = "quotas";
+    for (const view of VIEWS.slice(0, 4)) {
+      if (document.getElementById(`view-${view}`).getBoundingClientRect().top <= 140) active = view;
+    }
+    setCurrentSection(active);
+    state.lastView = active;
+    // Until boot has honoured a deep link, leave the address alone
+    if (bootSettled && currentView() !== active) history.replaceState(null, "", `#${active}`);
+  });
+}, { passive: true });
+
+// Direct input takes over from a programmatic scroll
+for (const type of ["wheel", "touchstart", "pointerdown"]) {
+  window.addEventListener(type, () => {
+    clearTimeout(navScrollTimer);
+    navScrollTimer = 0;
+  }, { passive: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -2966,18 +3361,36 @@ function syncPressed(containerId, attr, value) {
   });
 }
 
+/** Clear previously scoped telemetry so a node switch or failed fetch never mixes machines. */
+function renderScopePending() {
+  renderQuotaPlaceholder("Loading quotas…");
+  renderDashboardPlaceholder("Loading telemetry…");
+  renderSynced();
+}
+
 function setNode(node) {
   state.node = node;
   state.page = 1;
+  state.dashboard = null;
+  state.dashboardNode = null;
+  state.quotas = null;
+  state.quotasNode = null;
+  clearTimeout(quotaPollTimer);
   clearPinnedBucket();
-  document.querySelectorAll("select.select-node").forEach((sel) => { sel.value = node; });
+  showError("", "dashboard");
+  showError("", "quotas");
+  const nodes = knownNodes();
+  renderNodeTabs(nodes);
+  renderNodeStrip(nodes);
   renderActiveFilters();
+  renderScopePending();
   void loadDashboard();
   void loadQuotas();
 }
 
 function setFilter(key, value) {
   state[key] = value;
+  if (key === "model") state.selectedModel = value === "all" ? null : value;
   state.page = 1;
   clearPinnedBucket();
   renderActiveFilters();
@@ -2990,9 +3403,10 @@ function redrawMetric() {
   syncPressed("metric-group", "metric", state.metric);
   syncPressed("model-metric-group", "metric", state.metric);
   renderActiveFilters();
-  if (state.dashboard) {
-    renderModelInsights(state.dashboard.byModel || [], state.dashboard.byProvider || [], state.dashboard.availableModels || []);
-    renderChart(state.dashboard.periods);
+  const d = currentDashboard();
+  if (d) {
+    renderModelInsights(d.byModel || [], d.byProvider || [], d.availableModels || []);
+    renderChart(d.periods);
   }
 }
 
@@ -3001,16 +3415,32 @@ function setChartStyle(style) {
   clearPinnedBucket();
   syncPressed("chart-style-group", "style", style);
   renderActiveFilters();
-  if (state.dashboard) renderChart(state.dashboard.periods);
+  const d = currentDashboard();
+  if (d) renderChart(d.periods);
   rerenderTable();
 }
 
+/** Inspect one model; with a model filter active the filter follows, so both always agree. */
+function inspectModel(key) {
+  if (state.model !== "all" && state.model !== key) {
+    setFilter("model", key);
+    document.getElementById("select-model-filter").value = key;
+  } else {
+    state.selectedModel = key;
+  }
+  rerenderModels();
+}
+
 function rerenderModels() {
-  const d = state.dashboard;
+  const d = currentDashboard();
   if (d) renderModelInsights(d.byModel || [], d.byProvider || [], d.availableModels || []);
 }
 
 window.addEventListener("hashchange", () => applyRoute({ navigated: true }));
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Tab") document.getElementById("chart-stage").classList.remove("is-pointer");
+});
 
 document.getElementById("skip-link").addEventListener("click", (e) => {
   e.preventDefault();
@@ -3022,12 +3452,62 @@ document.querySelectorAll('input[name="appearance"]').forEach((radio) => {
   radio.addEventListener("change", () => setScheme(radio.value));
 });
 
-document.getElementById("btn-logout").addEventListener("click", async () => {
+async function signOut() {
   try {
     await fetch("/api/auth/logout", { method: "POST" });
   } finally {
     window.location.replace("/login");
   }
+}
+document.getElementById("btn-logout").addEventListener("click", signOut);
+document.getElementById("btn-logout-top").addEventListener("click", signOut);
+
+const nodeTabs = document.getElementById("node-tablist");
+nodeTabs.addEventListener("click", (e) => {
+  const tab = e.target.closest("[data-node]");
+  if (tab && tab.dataset.node !== state.node) setNode(tab.dataset.node);
+});
+nodeTabs.addEventListener("keydown", (e) => {
+  const tabs = [...nodeTabs.querySelectorAll('[role="tab"]')];
+  const at = tabs.indexOf(e.target);
+  const next = own({ ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: tabs.length - 1 }, e.key, undefined);
+  if (at < 0 || next === undefined) return;
+  e.preventDefault();
+  const id = tabs[(next + tabs.length) % tabs.length].dataset.node;
+  setNode(id);
+  nodeTabs.querySelector(`[data-node="${CSS.escape(id)}"]`)?.focus();
+});
+
+document.getElementById("node-strip").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-node-chip]");
+  if (chip) setNode(state.node === chip.dataset.nodeChip ? "all" : chip.dataset.nodeChip);
+});
+
+document.querySelectorAll("[data-view-link]").forEach((a) => {
+  a.addEventListener("click", (e) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || currentView() !== a.dataset.viewLink) return;
+    e.preventDefault();
+    applyRoute({ navigated: true });
+  });
+});
+
+// The gear is a toggle: a second press returns to the console
+document.getElementById("nav-settings").addEventListener("click", (e) => {
+  if (currentView() !== "settings") return;
+  e.preventDefault();
+  goToView(state.lastView);
+});
+
+desktopMq.addEventListener("change", () => {
+  const target = currentView();
+  applyRoute();
+  if (desktopMq.matches && target !== "quotas" && target !== "settings") {
+    requestAnimationFrame(() => scrollToView(target));
+  }
+});
+narrowQuotaMq.addEventListener("change", () => {
+  const q = currentQuotas();
+  if (q) renderQuotas(q);
 });
 
 document.querySelectorAll("select.select-node").forEach((sel) => {
@@ -3043,17 +3523,20 @@ document.querySelectorAll("select.js-range").forEach((sel) => {
   });
 });
 
-document.getElementById("btn-refresh-quotas").addEventListener("click", () => {
+function refreshAll() {
   // Dashboard first: quota cards older than it are ignored by the agent filter
   void loadDashboard({ refresh: true });
   void loadQuotas({ refresh: true });
-});
+}
+document.getElementById("btn-refresh-quotas").addEventListener("click", refreshAll);
+document.getElementById("btn-refresh").addEventListener("click", refreshAll);
 
 document.getElementById("select-quota-sort").addEventListener("change", (e) => {
   const val = e.target.value === "account" ? "account" : "urgency";
   state.quotaSort = val;
   try { localStorage.setItem(QUOTA_SORT_KEY, val); } catch {}
-  if (state.quotas) renderQuotas(state.quotas);
+  const q = currentQuotas();
+  if (q) renderQuotas(q);
 });
 
 let highlightTimer = null;
@@ -3063,7 +3546,8 @@ document.getElementById("view-quotas").addEventListener("click", (e) => {
     const id = focusBtn.dataset.focusQuota;
     state.openQuotas.add(id);
     state.highlightedQuotaId = id;
-    if (state.quotas) renderQuotas(state.quotas);
+    const q = currentQuotas();
+    if (q) renderQuotas(q);
     const target = document.querySelector(`[data-quota-body="${CSS.escape(id)}"]`);
     if (target) {
       const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -3081,16 +3565,16 @@ document.getElementById("view-quotas").addEventListener("click", (e) => {
   }
   const chip = e.target.closest("[data-jump-model]");
   if (chip) {
-    state.selectedModel = chip.dataset.jumpModel;
-    rerenderModels();
-    location.hash = "#models";
+    inspectModel(chip.dataset.jumpModel);
+    goToView("models");
     return;
   }
   const row = e.target.closest("tr.quota-row");
   if (!row) return;
   const id = row.dataset.quota;
   if (!state.openQuotas.delete(id)) state.openQuotas.add(id);
-  if (state.quotas) renderQuotas(state.quotas);
+  const q = currentQuotas();
+  if (q) renderQuotas(q);
 });
 
 document.getElementById("chart-detail-sheet").addEventListener("click", (e) => {
@@ -3114,8 +3598,15 @@ document.getElementById("chart-detail-sheet").addEventListener("click", (e) => {
     node: state.node,
     range: state.range,
   };
-  if (state.dashboard) renderChart(state.dashboard.periods);
+  const d = currentDashboard();
+  if (d) renderChart(d.periods);
 });
+
+for (const [type, pointer] of [["pointerdown", true], ["keydown", false]]) {
+  document.querySelector(".chart-block").addEventListener(type, () => {
+    document.getElementById("chart-stage").classList.toggle("is-pointer", pointer);
+  }, true);
+}
 
 document.querySelector(".chart-block").addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
@@ -3125,6 +3616,7 @@ document.querySelector(".chart-block").addEventListener("keydown", (e) => {
   clearPinnedBucket({ restoreFocus: true });
 });
 
+compactPagerMq.addEventListener("change", () => rerenderTable());
 narrowTableMq.addEventListener("change", () => {
   syncSortControls();
   rerenderTable();
@@ -3148,12 +3640,11 @@ document.getElementById("main").addEventListener("click", (e) => {
 document.getElementById("model-bars-list").addEventListener("click", (e) => {
   if (e.target.closest("[data-model-toggle]")) {
     state.showAllModels = !state.showAllModels;
-  } else {
-    const row = e.target.closest("[data-model]");
-    if (!row) return;
-    state.selectedModel = row.dataset.model;
+    rerenderModels();
+    return;
   }
-  rerenderModels();
+  const row = e.target.closest("[data-model]");
+  if (row) inspectModel(row.dataset.model);
 });
 
 document.getElementById("btn-filter-model").addEventListener("click", () => {
@@ -3169,7 +3660,31 @@ document.getElementById("btn-view-history").addEventListener("click", () => {
   if (!model) return;
   setFilter("model", model);
   document.getElementById("select-model-filter").value = model;
-  location.hash = "#history";
+  goToView("history");
+});
+
+const donut = document.getElementById("model-donut");
+function showDonutCenter(source) {
+  const center = donut.querySelector(".donut-center");
+  if (!center) return;
+  const from = source || center;
+  center.querySelector(".donut-val").textContent = from.dataset.val;
+  center.querySelector(".donut-lbl").textContent = from.dataset.label;
+  center.querySelector(".donut-sub").textContent = from.dataset.sub;
+}
+for (const type of ["pointerover", "focusin"]) {
+  donut.addEventListener(type, (e) => showDonutCenter(e.target.closest("[data-slice]")));
+}
+for (const type of ["pointerleave", "focusout"]) {
+  donut.addEventListener(type, () => showDonutCenter(null));
+}
+donut.addEventListener("click", (e) => {
+  const key = e.target.closest("[data-slice]")?.dataset.slice;
+  if (!key) return;
+  const next = state.model === key ? "all" : key;
+  setFilter("model", next);
+  document.getElementById("select-model-filter").value = next;
+  rerenderModels();
 });
 
 document.getElementById("model-metric-group").addEventListener("click", (e) => {
@@ -3196,7 +3711,7 @@ document.getElementById("select-model-filter").addEventListener("change", (e) =>
 document.getElementById("select-interval").addEventListener("change", (e) => setFilter("interval", e.target.value));
 
 document.getElementById("btn-reset-filters").addEventListener("click", () => {
-  Object.assign(state, { agent: "all", model: "all", interval: "auto", metric: "tokens" });
+  Object.assign(state, { agent: "all", model: "all", selectedModel: null, interval: "auto", metric: "tokens" });
   document.getElementById("select-agent").value = "all";
   document.getElementById("select-model-filter").value = "all";
   document.getElementById("select-interval").value = "auto";
@@ -3277,8 +3792,15 @@ document.getElementById("settings-tabs").addEventListener("keydown", (e) => {
   tab.focus();
 });
 
-document.getElementById("live-probes-switch").addEventListener("change", async (e) => {
-  const enabled = e.target.checked;
+/** Live quota mode applies immediately, from the topbar pill or the Settings switch. */
+async function setLiveProbes(enabled) {
+  if (state.liveSaving) return;
+  const previous = state.liveProbesEnabled;
+  state.liveSaving = true;
+  state.liveMutationRev += 1;
+  state.liveProbesEnabled = enabled;
+  setLiveControls();
+  let failure = null;
   try {
     await apiJson("/api/settings", {
       method: "POST",
@@ -3286,11 +3808,23 @@ document.getElementById("live-probes-switch").addEventListener("change", async (
       body: JSON.stringify({ liveProbesEnabled: enabled }),
     });
     if (state.committedSettings) state.committedSettings.liveProbesEnabled = enabled;
-    await loadQuotas({ refresh: enabled, liveOverride: enabled });
   } catch (err) {
-    e.target.checked = !enabled;
-    showError(`Could not update live quota mode: ${err.message}`);
+    failure = err;
+    state.liveProbesEnabled = previous;
   }
+  state.liveSaving = false;
+  state.liveMutationRev += 1;
+  setLiveControls();
+  if (failure) showError(`Could not update live quota mode: ${failure.message}`, "general");
+  else {
+    showError("", "general");
+    await loadQuotas({ refresh: enabled, liveOverride: enabled });
+  }
+}
+
+document.getElementById("live-probes-switch").addEventListener("change", (e) => void setLiveProbes(e.target.checked));
+document.getElementById("btn-live").addEventListener("click", (e) => {
+  void setLiveProbes(e.currentTarget.getAttribute("aria-checked") !== "true");
 });
 
 for (const id of ["cfg-monthly-usd", "cfg-daily-usd", "cfg-warn-pct"]) {
@@ -3342,7 +3876,7 @@ document.getElementById("remote-nodes-list").addEventListener("click", (e) => {
   if (gone) state.retiredNodes.set(gone.id, gone.url);
   state.draftNodes = state.draftNodes.filter((n) => n.id !== btn.dataset.removeNode);
   markDirty();
-  renderNodeStrip(state.dashboard?.nodes || []);
+  renderNodeList(knownNodes());
 });
 
 document.getElementById("btn-cancel-settings").addEventListener("click", async () => {
@@ -3392,14 +3926,16 @@ new ResizeObserver(() => {
   resizeFrame = requestAnimationFrame(() => {
     resizeFrame = 0;
     const next = Math.round(document.getElementById("chart-stage").clientWidth);
-    if (next && state.dashboard && Math.abs(next - chartWidth) > 4) renderChart(state.dashboard.periods);
+    const d = currentDashboard();
+    if (next && d && Math.abs(next - chartWidth) > 4) renderChart(d.periods);
   });
 }).observe(document.getElementById("chart-stage"));
 
 // Live countdown tick every 30s + quiet periodic refresh every 60s
 setInterval(() => {
   if (document.visibilityState === "hidden") return;
-  if (state.quotas) renderQuotas(state.quotas);
+  const q = currentQuotas();
+  if (q) renderQuotas(q);
 }, 30_000);
 
 setInterval(() => {
@@ -3413,5 +3949,11 @@ syncAppearance();
 syncSortControls();
 document.getElementById("select-quota-sort").value = state.quotaSort;
 applyRoute();
-void loadDashboard();
-void loadQuotas();
+void Promise.all([loadDashboard(), loadQuotas()]).then(() => {
+  // Sections grow as data arrives, so a deep link is honoured once both have rendered
+  if (desktopMq.matches && !["quotas", "settings"].includes(currentView()) && window.scrollY === 0) {
+    holdScrollSpy();
+    document.getElementById(`view-${currentView()}`).scrollIntoView({ block: "start" });
+  }
+  bootSettled = true;
+});
