@@ -19,6 +19,7 @@ from openbill import __version__
 from openbill.aggregator import HubAggregator, test_remote_node
 from openbill.auth import SessionAuth
 from openbill.config import OpenBillConfig, RemoteNodeConfig, save_runtime_settings
+from openbill.parsers.antigravity import agy_profile_agent_id, discover_agy_profiles, format_agent_label
 from openbill.quotas import QuotaManager
 from openbill.storage import UsageStore
 
@@ -226,6 +227,10 @@ class OpenBillHandler(BaseHTTPRequestHandler):
                 "nodeName": self.server.cfg.node_name,
                 "nodeRole": self.server.cfg.node_role,
                 "events": sanitized,
+                "profileAgents": [
+                    {"key": key, "name": format_agent_label(key)}
+                    for key in (agy_profile_agent_id(n) for n, _ in discover_agy_profiles(self.server.cfg))
+                ],
             })
             return
 

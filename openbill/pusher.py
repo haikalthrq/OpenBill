@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import time
 import urllib.error
@@ -12,6 +13,7 @@ from typing import Any
 from openbill.aggregator import _SSL_CTX
 from openbill.config import OpenBillConfig
 from openbill.parsers import sync_all_agents
+from openbill.parsers.antigravity import agy_profile_agent_id, discover_agy_profiles
 from openbill.quotas import QuotaManager
 from openbill.storage import UsageStore
 from openbill.wsl import sync_wsl_nodes
@@ -37,6 +39,16 @@ def post_ingest_payload(url: str, token: str, payload: dict[str, Any], timeout: 
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def _agy_profile_signature(store: UsageStore, cfg: OpenBillConfig) -> int:
+    """Fingerprint of local `agy:*` profiles (on disk and with events); 0 when there are none."""
+    on_disk = sorted(agy_profile_agent_id(name) for name, _ in discover_agy_profiles(cfg))
+    with_events = store.get_event_agents("agy:")
+    if not on_disk and not with_events:
+        return 0
+    digest = hashlib.sha256(json.dumps([on_disk, with_events]).encode("utf-8")).digest()
+    return int.from_bytes(digest[:7], "big")  # fits SQLite's signed 64-bit INTEGER
+
+
 def push_once(
     store: UsageStore,
     cfg: OpenBillConfig,
@@ -53,7 +65,18 @@ def push_once(
     sync_stats = sync_all_agents(store, cfg)
 
     watermark = 0 if full_backfill else store.get_push_watermark(target_url)
-    since_ms = None if watermark <= 0 else max(0, watermark - OVERLAP_MS)
+    # The signature lives in its own `push_watermarks` row (no schema change). When the profile set
+    # differs from the last push, resend everything: new profiles may hold old history, removed
+    # ones must disappear from the Hub.
+    signature_key = f"{target_url}::agy-profiles"
+    signature = _agy_profile_signature(store, cfg)
+    profiles_changed = watermark > 0 and signature != store.get_push_watermark(signature_key)
+    # Set while a `replaceAll` or initial backfill is in flight: an interrupted one leaves the Hub
+    # partial, even if the profile set has since reverted to the recorded signature
+    pending_key = f"{target_url}::agy_profiles_pending"
+    interrupted = store.get_push_watermark(pending_key) != 0
+    replace_all = full_backfill or profiles_changed or interrupted
+    since_ms = None if replace_all or watermark <= 0 else max(0, watermark - OVERLAP_MS)
     raw_events = store.query_events(since_ms=since_ms)
 
     # Strip local filesystem project_path before leaving this machine
@@ -65,6 +88,9 @@ def push_once(
     total_pushed = 0
     total_chunks = 0
     chunks = [events[i : i + CHUNK_SIZE] for i in range(0, len(events), CHUNK_SIZE)] if events else [[]]
+    mark_pending = replace_all or watermark == 0
+    if mark_pending:
+        store.set_push_watermark(pending_key, 1, int(time.time() * 1000))
     for idx, chunk in enumerate(chunks):
         is_last = idx == len(chunks) - 1
         body: dict[str, Any] = {
@@ -72,7 +98,7 @@ def push_once(
             "nodeName": cfg.node_name,
             "nodeRole": cfg.node_role,
             "events": chunk,
-            "replaceAll": bool(full_backfill and idx == 0),
+            "replaceAll": replace_all and idx == 0,
         }
         if is_last:
             body["quotas"] = quota_payload
@@ -84,6 +110,10 @@ def push_once(
     max_ts = max((int(e["ts_ms"]) for e in raw_events), default=watermark)
     if max_ts > 0:
         store.set_push_watermark(target_url, max_ts, now_ms)
+    # Recorded only after every chunk succeeded, so a failed reconcile is retried
+    store.set_push_watermark(signature_key, signature, now_ms)
+    if mark_pending:
+        store.set_push_watermark(pending_key, 0, now_ms)
 
     # Also sync and push any local Windows WSL distros (strictly anti-wake unless wake_wsl=True)
     wsl_pushed: list[dict[str, Any]] = []
@@ -218,4 +248,5 @@ def run_pusher_loop(
                 time.sleep(min(backoff, interval_sec))
                 backoff = min(backoff * 2, 120)
     finally:
+        quotas.close()
         store.close()

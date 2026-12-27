@@ -147,6 +147,16 @@ class UsageStore:
             ).fetchall()
             return {r["source_file"]: (int(r["mtime_ns"]), int(r["size_bytes"])) for r in rows}
 
+    def get_indexed_agents(self, prefix: str) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT DISTINCT agent FROM indexed_files").fetchall()
+            return sorted(r["agent"] for r in rows if r["agent"].startswith(prefix))
+
+    def get_event_agents(self, prefix: str) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT DISTINCT agent FROM usage_events").fetchall()
+            return sorted(r["agent"] for r in rows if r["agent"].startswith(prefix))
+
     def upsert_indexed_file(
         self,
         agent: str,
@@ -290,6 +300,19 @@ class UsageStore:
                 "SELECT agent, status, payload_json, fetched_ms, error_text FROM quota_cache"
             ).fetchall()
             return {r["agent"]: dict(r) for r in rows}
+
+    def delete_quota_cache(self, agent: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM quota_cache WHERE agent = ?", (agent,))
+            self._conn.commit()
+
+    def prune_quota_cache_by_prefix(self, prefix: str, active_agents: set[str]) -> None:
+        """Delete cached quotas of `prefix` agents that are not in `active_agents`."""
+        with self._lock:
+            rows = self._conn.execute("SELECT agent FROM quota_cache").fetchall()
+            for agent in [r["agent"] for r in rows]:
+                if agent.startswith(prefix) and agent not in active_agents:
+                    self.delete_quota_cache(agent)
 
     def agent_usage_overview(self, agent: str, since_ms: int) -> dict[str, object]:
         """Fast 30d/custom summary + active providers & top model for API/BYOK harness cards."""

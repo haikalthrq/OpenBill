@@ -15,6 +15,7 @@ const AGENT_NAMES = {
   opencode: "OpenCode",
   ohmypi: "Oh-My-Pi",
 };
+const AGY_PROFILE_PREFIX = "agy:";
 const DONUT_SLICES = 6;
 const FAMILY_SHADES = 5;
 const OTHER_COLOR = "var(--chart-other)";
@@ -121,9 +122,24 @@ function modelColor(key) {
   return modelColorMap.get(key) ?? `var(--fam-${modelFamily(key)}-1)`;
 }
 
+// Isolated Antigravity profiles (`agy:<name>`) share the Google family, one shade each
+let profileColorMap = new Map();
+
+function agentLabel(ag) {
+  if (typeof ag !== "string") return "";
+  if (ag.startsWith(AGY_PROFILE_PREFIX)) return `${AGENT_NAMES.agy} (${ag.slice(AGY_PROFILE_PREFIX.length)})`;
+  return AGENT_NAMES[ag] || ag;
+}
+
+function agentColor(ag) {
+  if (typeof ag !== "string") return undefined;
+  if (ag.startsWith(AGY_PROFILE_PREFIX)) return profileColorMap.get(ag) ?? "var(--fam-google-2)";
+  return AGENT_COLORS[ag];
+}
+
 function seriesColor(key, idx, groupBy) {
   if (groupBy === "model") return modelColor(key);
-  if (groupBy === "agent" && AGENT_COLORS[key]) return AGENT_COLORS[key];
+  if (groupBy === "agent" && agentColor(key)) return agentColor(key);
   return SERIES_COLORS[idx % SERIES_COLORS.length];
 }
 
@@ -143,6 +159,11 @@ const state = {
   quotas: null,
   quotaLoading: false,
   draftNodes: [],
+  requestSeq: 0,
+  latestDashboardSeq: 0,
+  latestQuotasSeq: 0,
+  dashboardSeq: 0,
+  quotasSeq: 0,
 };
 
 // Formatters
@@ -324,6 +345,42 @@ function showError(msg) {
   }
 }
 
+function renderAgentOptions(availableAgents) {
+  const sel = document.getElementById("select-agent");
+  if (!sel || !availableAgents?.length) return;
+  const options = availableAgents.filter((a) => typeof a?.key === "string");
+  // Idle remote/pushed profiles may only be known from their quota cards. Cards requested before
+  // the current dashboard are ignored, so they cannot bring back a removed profile.
+  const staleQuotas = state.quotasSeq < state.dashboardSeq;
+  for (const card of (!staleQuotas && state.quotas?.providers) || []) {
+    const agent = card?.agent;
+    if (typeof agent !== "string" || !agent.startsWith(AGY_PROFILE_PREFIX)) continue;
+    if (options.some((a) => a.key === agent)) continue;
+    const after = options.reduce(
+      (at, a, i) => (a.key === "agy" || a.key.startsWith(AGY_PROFILE_PREFIX) ? i : at),
+      options.length - 1,
+    );
+    options.splice(after + 1, 0, { key: agent, name: agentLabel(agent) });
+  }
+  const profiles = options.filter((a) => a.key.startsWith(AGY_PROFILE_PREFIX));
+  profileColorMap = new Map(profiles.map((a, i) => [a.key, `var(--fam-google-${(i % (FAMILY_SHADES - 1)) + 2})`]));
+
+  // Keep the current choice selectable even when this response no longer lists it
+  if (state.agent !== "all" && !options.some((a) => a.key === state.agent)) {
+    options.push({ key: state.agent, name: agentLabel(state.agent) });
+  }
+  const html = [
+    `<option value="all">All agents</option>`,
+    ...options.map((a) => `<option value="${escapeHtml(a.key)}">${escapeHtml(a.name)}</option>`),
+  ].join("");
+  // Quota polling calls this often; rebuilding an unchanged list would disrupt an open dropdown
+  if (sel.dataset.rendered !== html) {
+    sel.innerHTML = html;
+    sel.dataset.rendered = html;
+  }
+  sel.value = state.agent;
+}
+
 function updateExportLink() {
   const params = new URLSearchParams({
     node: state.node,
@@ -348,14 +405,19 @@ async function loadDashboard({ refresh = false } = {}) {
     refresh: refresh ? "1" : "0",
   });
   updateExportLink();
+  const seq = ++state.requestSeq;
+  state.latestDashboardSeq = seq;
   try {
     const data = await apiJson(`/api/dashboard?${params}`);
+    if (seq < state.latestDashboardSeq) return; // a newer request owns the view
     state.dashboard = data;
+    state.dashboardSeq = seq;
     showError("");
     renderSyncStatus(data);
     renderNodeTabs(data.nodes || []);
     renderNodeStrip(data.nodes || []);
     renderKpis(data.totals, data.budget, data.byNode);
+    renderAgentOptions(data.availableAgents);
     renderModelInsights(data.byModel || [], data.byProvider || [], data.availableModels || []);
     renderChart(data.periods);
     renderTable(data.groups, data.totals);
@@ -364,6 +426,7 @@ async function loadDashboard({ refresh = false } = {}) {
       document.getElementById("btn-logout").hidden = !data.settings.authEnabled;
     }
   } catch (err) {
+    if (seq < state.latestDashboardSeq) return;
     showError(`Failed to load dashboard telemetry: ${err.message}`);
   }
 }
@@ -374,6 +437,8 @@ async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
   clearTimeout(quotaPollTimer);
   state.quotaLoading = true;
   const btn = document.getElementById("btn-refresh-quotas");
+  const seq = ++state.requestSeq;
+  state.latestQuotasSeq = seq;
   try {
     const params = new URLSearchParams({
       node: state.node,
@@ -382,7 +447,10 @@ async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
     });
     if (liveOverride !== null) params.set("live", liveOverride ? "1" : "0");
     const data = await apiJson(`/api/quotas?${params}`);
+    if (seq < state.latestQuotasSeq) return; // a newer request owns the view and the poll timer
     state.quotas = data;
+    state.quotasSeq = seq;
+    renderAgentOptions(state.dashboard?.availableAgents);
     renderQuotas(data);
 
     const active = data.refreshing || [];
@@ -398,6 +466,7 @@ async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
       btn.textContent = "Check Quotas";
     }
   } catch (err) {
+    if (seq < state.latestQuotasSeq) return;
     state.quotaLoading = false;
     btn.disabled = false;
     btn.textContent = "Check Quotas";
@@ -1369,7 +1438,7 @@ function renderTable(groups, totals) {
     const sw = swatchMap.get(g.key);
     const sharePct = wholeTokens > 0 ? `${((g.totalTokens / wholeTokens) * 100).toFixed(1)}%` : "0%";
     const sources = [
-      (g.agents || []).map((a) => AGENT_NAMES[a] || a).join(", "),
+      (g.agents || []).map(agentLabel).join(", "),
       (g.nodes || []).map((n) => n.toUpperCase()).join(", "),
     ].filter(Boolean).join(" · ");
     const allIn = g.inputTokens + g.cacheReadTokens + g.cacheWriteTokens;

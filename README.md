@@ -14,6 +14,29 @@ Inspired by the quota UX & first-party CLI security model of [OpenMausBot](https
 | **OpenCode** | `~/.local/share/opencode/opencode.db` (read-only SQLite) | API / BYOK usage card (optional `opencode_go_probe` if on Go) |
 | **Oh-My-Pi (`omp`)** | `~/.omp/agent/sessions/**/*.jsonl` | API / BYOK usage card (spend, tokens, active providers) |
 
+### Multiple Antigravity accounts (isolated profiles)
+
+Every `~/.agy-profiles/<name>/` that contains `.gemini/antigravity-cli` or `.gemini/antigravity` (for example one used by a wrapper such as `agy2`) is discovered automatically. It appears on the same node as its own `Antigravity (<name>)` quota card, agent filter option, and token/cost rows, stored under the agent key `agy:<name>`. Names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` and are lowercased.
+
+Live checks run `agy usage --json` with `HOME`/`XDG_*` pointed at the profile and all `ANTIGRAVITY_*`/`AGY_*` variables removed, one `agy` process at a time. Only transcripts and `google_accounts.json` (email) are read.
+
+Symlinks that lead outside a profile are ignored for reads, and a profile whose `.gemini`, `.config`, `.cache` or `.local` directories do so is not probed.
+
+When the set of profiles changes, Auto-Push resends the node's full local history with `replaceAll`, so removed profiles disappear from the Hub. This also drops Hub rows for this node (any agent) whose local transcripts have since been deleted or rotated.
+
+Optional `openbill.json` keys:
+
+```json
+{
+  "agy_profiles_enabled": true,
+  "agy_profiles_dir": "~/.agy-profiles",
+  "agy_profile_labels": { "agy2": "Work account" },
+  "cli_paths": { "agy:agy2": "/absolute/path/to/agy" }
+}
+```
+
+`agy_profile_labels` is shown when a profile has no `google_accounts.json`. The first two keys can also be set with `OPENBILL_AGY_PROFILES_ENABLED` and `OPENBILL_AGY_PROFILES_DIR`.
+
 ## Security & Efficiency Design
 
 - **Zero external dependencies:** Pure Python 3.10+ stdlib backend + zero-build vanilla ES modules / SVG UI (~30 MB RAM, starts in <100 ms).

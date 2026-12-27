@@ -6,6 +6,7 @@ Security principle (inspired by milind-soni/OpenMausBot):
     - Claude Code : `claude` stream-json `initialize` (account) + `get_usage` (5h & 7d quotas)
     - OpenAI Codex: `codex app-server` `account/read` + `account/rateLimits/read` (+ JSONL fallback)
     - Antigravity : `agy usage --json` (stdin=DEVNULL) + `~/.gemini/google_accounts.json` active email
+                    (isolated `~/.agy-profiles/<name>` profiles: same, with HOME/XDG pointed at the profile)
     - OpenCode    : API/BYOK usage card by default (optional OpenCode Go CLI probe if enabled)
     - Oh-My-Pi    : non-PII `usage_history` (provider, email, used_fraction, resets_at) in `~/.omp/agent/agent.db`
 """
@@ -20,12 +21,24 @@ import sqlite3
 import subprocess
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from openbill.config import OpenBillConfig
+from openbill.config import AGENT_LABELS, SUPPORTED_AGENTS, OpenBillConfig
+from openbill.parsers.antigravity import (
+    _resolves_inside,
+    agy_profile_agent_id,
+    discover_agy_profiles,
+    discover_agy_profiles_in,
+    format_agent_label,
+    is_agy_profile_agent,
+    is_contained,
+    open_profile_file,
+)
 from openbill.parsers.base import parse_timestamp_ms
 from openbill.parsers.opencode import opencode_db_path
 from openbill.storage import UsageStore
@@ -38,6 +51,21 @@ FIVE_HOUR_MIN_S = 3 * 3600
 FIVE_HOUR_MAX_S = 8 * 3600
 WEEK_MIN_S = 5 * 86400
 WEEK_MAX_S = 9 * 86400
+
+# `agy` is a heavy binary: never run two at once (keeps us inside systemd MemoryMax)
+AGY_PROBE_LOCK = threading.Lock()
+
+# Everything `agy` may use under a probed profile's HOME; none of it may lead outside the profile
+_PROFILE_ISOLATED_DIRS = (
+    ".gemini",
+    ".gemini/antigravity",
+    ".gemini/antigravity-cli",
+    ".config",
+    ".cache",
+    ".local",
+    ".local/share",
+    ".local/state",
+)
 
 
 def _iso_from_ms(ms: int | None) -> str | None:
@@ -469,19 +497,33 @@ def parse_omp_history_payload(records: list[dict[str, Any]]) -> dict[str, Any] |
 # Fast local non-secret account identity helpers (0ms file/DB metadata reads)
 # ---------------------------------------------------------------------------
 
-def read_antigravity_local_account() -> dict[str, Any] | None:
-    """Read active Google account email from ~/.gemini/google_accounts.json (contains emails only, zero secrets)."""
-    p = Path.home() / ".gemini" / "google_accounts.json"
-    if not p.exists():
-        return None
+def read_antigravity_local_account(
+    home_dir: Path | None = None,
+    profile_name: str | None = None,
+    profile_labels: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Read active Google account email from <home>/.gemini/google_accounts.json (contains emails only, zero secrets).
+
+    Isolated profiles always get an identity: the configured label, else `Profile <name>`.
+    """
+    p = (home_dir or Path.home()) / ".gemini" / "google_accounts.json"
     try:
-        data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        if home_dir is None:
+            raw = p.read_text(encoding="utf-8", errors="ignore")
+        else:
+            with open_profile_file(p, home_dir) as fh:
+                raw = fh.read()
+        data = json.loads(raw)
         email = _clean_text(data.get("active"), 200) if isinstance(data, dict) else None
         if email:
             return {"label": email, "email": email, "org": None, "authMode": "Google Account"}
     except Exception:
         pass
-    return None
+    if not profile_name:
+        return None
+    labels = {k.lower(): v for k, v in (profile_labels or {}).items()}
+    label = _clean_text(labels.get(profile_name.lower()))
+    return {"label": label or f"Profile {profile_name}", "email": None, "org": None, "authMode": "Isolated Profile"}
 
 
 def read_opencode_local_account(active_providers: list[str]) -> dict[str, Any]:
@@ -525,8 +567,13 @@ def read_opencode_local_account(active_providers: list[str]) -> dict[str, Any]:
 
 def find_cli_binary(agent: str, cfg: OpenBillConfig) -> str | None:
     custom = cfg.cli_paths.get(agent)
+    if is_agy_profile_agent(agent):
+        # Profile keys are lowercased; accept the directory's own casing in cli_paths too
+        custom = custom or next((v for k, v in cfg.cli_paths.items() if k.lower() == agent), None)
     if custom and Path(custom).exists():
         return custom
+    if is_agy_profile_agent(agent):
+        return find_cli_binary("agy", cfg)
 
     is_win = platform.system().lower() == "windows"
     home = Path.home()
@@ -597,21 +644,131 @@ def _kill_proc(proc: subprocess.Popen[str]) -> None:
                 pass
 
 
-def probe_agy_cli(cli: str, timeout: float = 20.0) -> dict[str, Any] | None:
+def _run_agy_usage(
+    cli: str,
+    timeout: float,
+    env_factory: Callable[[], dict[str, str] | None] | None = None,
+) -> Any:
     """Run `agy usage --json` with stdin=DEVNULL (prevents hanging when launched from interactive shells)."""
-    res = subprocess.run(
-        [cli, "usage", "--json"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        creationflags=_creationflags(),
-    )
+    with AGY_PROBE_LOCK:
+        env = None  # primary probe inherits the parent environment
+        if env_factory is not None:
+            # Built after the wait: a queued profile may be gone or altered by now
+            env = env_factory()
+            if env is None:
+                return None
+        res = subprocess.run(
+            [cli, "usage", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=timeout,
+            creationflags=_creationflags(),
+        )
     if res.returncode != 0 or not res.stdout.strip():
         return None
-    return parse_antigravity_usage_payload(json.loads(res.stdout), account=read_antigravity_local_account())
+    return json.loads(res.stdout)
+
+
+def probe_agy_cli(cli: str, timeout: float = 20.0) -> dict[str, Any] | None:
+    body = _run_agy_usage(cli, timeout)
+    if body is None:
+        return None
+    return parse_antigravity_usage_payload(body, account=read_antigravity_local_account())
+
+
+def _is_primary_agy_path(part: str, real_gemini: Path) -> bool:
+    """True when a PATH entry points into the primary `~/.gemini`, directly or through an alias."""
+    forms = [Path(os.path.abspath(part))]
+    try:
+        forms.append(Path(part).resolve())
+    except (OSError, RuntimeError):
+        pass
+    roots = [real_gemini]
+    try:
+        roots.append(real_gemini.resolve())
+    except (OSError, RuntimeError):
+        pass
+    return any(
+        "/.gemini/antigravity" in form.as_posix().lower() or any(form.is_relative_to(r) for r in roots)
+        for form in forms
+    )
+
+
+def agy_profile_is_isolated(profile_home: Path) -> bool:
+    """True when the profile still exists and nothing `agy` would use resolves outside it."""
+    if not _resolves_inside(profile_home, profile_home.parent):
+        return False
+    if not any((profile_home / ".gemini" / sub).is_dir() for sub in ("antigravity-cli", "antigravity")):
+        return False
+    return all(is_contained(profile_home / rel, profile_home) for rel in _PROFILE_ISOLATED_DIRS)
+
+
+def build_agy_profile_env(profile_home: Path) -> dict[str, str]:
+    """Environment that pins `agy` to one profile without inheriting the parent's Antigravity session."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ANTIGRAVITY_", "AGY_"))}
+    real_gemini = Path.home() / ".gemini"
+    env["PATH"] = os.pathsep.join(
+        part
+        for part in env.get("PATH", os.defpath).split(os.pathsep)
+        if part and not _is_primary_agy_path(part, real_gemini)
+    )
+    for key in ("XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
+        env.pop(key, None)
+    home = str(profile_home)
+    env["HOME"] = home
+    env["XDG_CONFIG_HOME"] = str(profile_home / ".config")
+    env["XDG_CACHE_HOME"] = str(profile_home / ".cache")
+    env["XDG_DATA_HOME"] = str(profile_home / ".local" / "share")
+    env["XDG_STATE_HOME"] = str(profile_home / ".local" / "state")
+    if platform.system().lower() == "windows":
+        env["USERPROFILE"] = home
+    return env
+
+
+def _profile_identity(profile_name: str, profile_home: Path) -> tuple[str, list[str]] | None:
+    """`(canonical path, stamp)` while the profile is still discovered and isolated, else None."""
+    if dict(discover_agy_profiles_in(profile_home.parent)).get(profile_name) != profile_home:
+        return None
+    if not agy_profile_is_isolated(profile_home):
+        return None
+    try:
+        return str(profile_home.resolve()), _profile_stamp(profile_home, profile_name)
+    except (OSError, RuntimeError):
+        return None
+
+
+def probe_agy_profile_cli(
+    cli: str,
+    *,
+    profile_name: str,
+    profile_home: Path,
+    profile_labels: dict[str, str] | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any] | None:
+    queued = _profile_identity(profile_name, profile_home)
+    if queued is None:
+        return None
+
+    account: dict[str, Any] | None = None
+
+    def env_if_unchanged() -> dict[str, str] | None:
+        nonlocal account
+        env = build_agy_profile_env(profile_home)
+        # Read before launch: a sign-in during the probe must not relabel this reading
+        account = read_antigravity_local_account(profile_home, profile_name, profile_labels)
+        # Also keeps `agy` from recreating a deleted profile
+        return env if _profile_identity(profile_name, profile_home) == queued else None
+
+    body = _run_agy_usage(cli, timeout, env_factory=env_if_unchanged)
+    if body is None:
+        return None
+    data = parse_antigravity_usage_payload(body, account=account)
+    # The email came from disk, not from `agy`: it can never prove whose quota this is
+    return None if data is None else {**data, "_identitySource": "filesystem"}
 
 
 def probe_codex_cli(cli: str, timeout: float = 12.0) -> dict[str, Any] | None:
@@ -743,17 +900,28 @@ def probe_opencode_cli(cli: str, timeout: float = 12.0) -> dict[str, Any] | None
         return None
 
 
+def _profile_stamp(profile_home: Path, profile_name: str) -> list[str]:
+    """`[directory identity, signed-in email]` of one incarnation of a profile."""
+    dirs: list[str] = []
+    for path in (profile_home, profile_home / ".gemini"):
+        st = path.stat()
+        dirs.append(f"{st.st_dev}:{st.st_ino}:{getattr(st, 'st_birthtime', '')}")
+    account = read_antigravity_local_account(profile_home, profile_name) or {}
+    return ["|".join(dirs), account.get("email") or ""]
+
+
+def _close_pins(pins: dict[str, list[int]]) -> None:
+    while pins:
+        for fd in pins.popitem()[1]:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # Quota Manager (Persistent SQLite Cache + Non-blocking Per-Agent Refresh)
 # ---------------------------------------------------------------------------
-
-AGENT_LABELS = {
-    "claude": "Claude Code",
-    "codex": "OpenAI Codex",
-    "agy": "Antigravity",
-    "opencode": "OpenCode",
-    "ohmypi": "Oh-My-Pi",
-}
 
 AGENT_BILLING_KIND = {
     "claude": "subscription",
@@ -770,12 +938,23 @@ class QuotaManager:
     def __init__(self, store: UsageStore, cfg: OpenBillConfig) -> None:
         self.store = store
         self.cfg = cfg
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._closed = False
         self._cached_live: dict[str, dict[str, Any]] = {}
         self._agent_refreshing: set[str] = set()
         self._agent_last_attempt: dict[str, float] = {}
         self._agent_last_error: dict[str, str | None] = {}
+        self._profile_stamps: dict[str, list[str]] = {}
+        self._profile_pins: dict[str, list[int]] = {}
+        # Holds the dict, not `self`: a manager dropped without `close()` still releases its FDs
+        weakref.finalize(self, _close_pins, self._profile_pins)
         self._load_persisted_cache()
+
+    def close(self) -> None:
+        """Release the pinned profile directory FDs (idempotent); later probe results are dropped."""
+        with self._lock:
+            self._closed = True
+            _close_pins(self._profile_pins)
 
     def _load_persisted_cache(self) -> None:
         """Hydrate last-known-good live quotas from SQLite so page loads are instant (<10ms)."""
@@ -806,6 +985,14 @@ class QuotaManager:
             ("claude", probe_claude_cli),
             ("agy", probe_agy_cli),
         ]
+        for name, home in discover_agy_profiles(self.cfg):
+            probe = partial(
+                probe_agy_profile_cli,
+                profile_name=name,
+                profile_home=home,
+                profile_labels=self.cfg.agy_profile_labels,
+            )
+            targets.append((agy_profile_agent_id(name), probe))
         if self.cfg.opencode_go_probe:
             targets.append(("opencode", probe_opencode_cli))
         return targets
@@ -818,19 +1005,54 @@ class QuotaManager:
                 with self._lock:
                     self._agent_last_error[agent] = f"{agent} CLI not installed on this node"
                 return
+            is_profile = is_agy_profile_agent(agent)
+            before = self._reconcile_profiles().get(agent) if is_profile else None
+            if is_profile and before is None:
+                return
             data = fn(cli)
+            after = None
+            if is_profile:
+                after = self._reconcile_profiles().get(agent)
+                if after is None:
+                    return  # removed meanwhile; reconcile already forgot it
+                (old_dirs, old_email), (new_dirs, new_email) = before[1], after[1]
+                account = data.get("account") if isinstance(data, dict) else None
+                from_disk = isinstance(data, dict) and data.get("_identitySource") == "filesystem"
+                # Across a sign-in change, only a reading where the CLI itself names the new email is trusted
+                proven = (
+                    not from_disk
+                    and bool(new_email)
+                    and isinstance(account, dict)
+                    and account.get("email") == new_email
+                )
+                if old_dirs != new_dirs or (old_email != new_email and not proven):
+                    return  # replaced or re-logged in mid-probe: this reading is someone else's
             if data is not None:
+                if after is not None:
+                    data = {**data, "_profileStamp": after[1]}
+                    data.pop("_identitySource", None)
                 entry = {"status": "ok", "data": data, "fetched_ms": now_ms, "error": None}
                 with self._lock:
+                    if self._closed:
+                        return
+                    if after is not None and self._profile_stamps.get(agent) != after[1]:
+                        return  # replaced concurrently, after the check above
                     self._cached_live[agent] = entry
                     self._agent_last_error[agent] = None
-                self.store.upsert_quota_cache(agent, "ok", json.dumps(data), now_ms, None)
+                    self.store.upsert_quota_cache(agent, "ok", json.dumps(data), now_ms, None)
             else:
+                error = "CLI returned no active subscription quota"
+                if after is not None and not agy_profile_is_isolated(after[0]):
+                    error = "Probe skipped: profile directories resolve outside the profile"
                 with self._lock:
+                    if self._closed:
+                        return
+                    if after is not None and self._profile_stamps.get(agent) != after[1]:
+                        return
                     # Preserve last-known-good data if we had one; only mark no_plan if never had live quota
                     if agent not in self._cached_live:
                         self._cached_live[agent] = {"status": "no_plan", "data": None, "fetched_ms": now_ms, "error": None}
-                    self._agent_last_error[agent] = "CLI returned no active subscription quota"
+                    self._agent_last_error[agent] = error
         except subprocess.TimeoutExpired:
             with self._lock:
                 self._agent_last_error[agent] = "CLI probe timed out (showing last cached reading)" if agent in self._cached_live else "CLI probe timed out"
@@ -846,8 +1068,12 @@ class QuotaManager:
         """Kick off per-agent parallel probes without blocking the caller; returns list of agents refreshing."""
         now = time.time()
         to_start: list[tuple[str, Any]] = []
+        self._reconcile_profiles()
+        targets = self._live_targets()
         with self._lock:
-            for agent, fn in self._live_targets():
+            if self._closed:
+                return []
+            for agent, fn in targets:
                 if agent in self._agent_refreshing:
                     continue
                 prev = self._cached_live.get(agent)
@@ -877,6 +1103,58 @@ class QuotaManager:
             for fut in as_completed(futs):
                 fut.result()
 
+    def _pin_profile(self, agent: str, profile_home: Path | None) -> None:
+        """Hold the profile dirs open so a re-created profile can never reuse their inodes.
+
+        Windows needs no pin: NTFS file IDs carry a sequence number.
+        """
+        old = self._profile_pins.pop(agent, [])
+        if profile_home is not None and os.name != "nt":
+            fds: list[int] = []
+            for path in (profile_home, profile_home / ".gemini"):
+                try:
+                    fds.append(os.open(path, os.O_RDONLY))
+                except OSError:
+                    pass
+            self._profile_pins[agent] = fds
+        for fd in old:
+            os.close(fd)
+
+    def _reconcile_profiles(self) -> dict[str, tuple[Path, list[str]]]:
+        """Forget readings of removed or replaced profiles; return `{agent: (home, stamp)}`."""
+        with self._lock:
+            if self._closed:
+                return {}
+            found: dict[str, tuple[Path, list[str]]] = {}
+            for name, home in discover_agy_profiles(self.cfg):
+                try:
+                    found[agy_profile_agent_id(name)] = (home, _profile_stamp(home, name))
+                except OSError:
+                    continue
+
+            replaced: set[str] = set()
+            for agent, (home, stamp) in found.items():
+                data = (self._cached_live.get(agent) or {}).get("data")
+                known = self._profile_stamps.get(agent)
+                # The reading's own stamp is checked too: a current `known` must not vouch for an old one
+                if (known and known != stamp) or (data is not None and data.get("_profileStamp") != stamp):
+                    replaced.add(agent)
+                if known != stamp or agent not in self._profile_pins:
+                    self._pin_profile(agent, home)
+                self._profile_stamps[agent] = stamp
+
+            seen = {*self._cached_live, *self._agent_last_attempt, *self._agent_last_error, *self._profile_stamps}
+            gone = {ag for ag in seen if is_agy_profile_agent(ag) and ag not in found}
+            for agent in gone | replaced:
+                self._cached_live.pop(agent, None)
+                self._agent_last_attempt.pop(agent, None)
+                self._agent_last_error.pop(agent, None)
+            for agent in gone:
+                self._profile_stamps.pop(agent, None)
+                self._pin_profile(agent, None)
+            self.store.prune_quota_cache_by_prefix("agy:", set(found) - replaced)
+            return found
+
     def get_quotas(
         self,
         force_refresh: bool = False,
@@ -887,6 +1165,8 @@ class QuotaManager:
         now = time.time()
         now_ms = int(now * 1000)
         live_enabled = self.cfg.live_probes_enabled if live_override is None else live_override
+
+        self._reconcile_profiles()  # drop stale readings before judging cache freshness
 
         refreshing: list[str] = []
         if live_enabled:
@@ -902,9 +1182,15 @@ class QuotaManager:
                     self._run_sync_probes()
 
         with self._lock:
+            # Re-discovered after the probes, atomically with the cache snapshot
+            profiles = {ag: home for ag, (home, _) in self._reconcile_profiles().items()}
             live_map = {k: dict(v) for k, v in self._cached_live.items()}
             err_map = dict(self._agent_last_error)
             refreshing = sorted(self._agent_refreshing)
+
+        agents = list(SUPPORTED_AGENTS)
+        after_agy = agents.index("agy") + 1
+        agents[after_agy:after_agy] = list(profiles)
 
         local_rls = self.store.get_local_rate_limits()
         codex_local = next((r for r in local_rls if r["agent"] == "codex"), None)
@@ -913,7 +1199,7 @@ class QuotaManager:
         providers: list[dict[str, Any]] = []
         latest_live_ms: int | None = None
 
-        for agent in ("claude", "codex", "agy", "opencode", "ohmypi"):
+        for agent in agents:
             w5 = self.store.window_token_summary(agent, now_ms - FIVE_HOUR_MS)
             w7 = self.store.window_token_summary(agent, now_ms - SEVEN_DAY_MS)
             w30 = self.store.agent_usage_overview(agent, now_ms - THIRTY_DAY_MS)
@@ -962,6 +1248,7 @@ class QuotaManager:
                 omp_locals=omp_locals,
                 window_stats=window_stats,
                 now_ms=now_ms,
+                profile_home=profiles.get(agent),
             )
             providers.append(row)
 
@@ -987,18 +1274,23 @@ class QuotaManager:
         omp_locals: list[dict[str, Any]],
         window_stats: dict[str, Any],
         now_ms: int,
+        profile_home: Path | None = None,
     ) -> dict[str, Any]:
-        billing_kind = AGENT_BILLING_KIND[agent]
+        billing_kind = "subscription" if profile_home else AGENT_BILLING_KIND[agent]
         default_account: dict[str, Any] | None = None
         if agent == "agy":
             default_account = read_antigravity_local_account()
+        elif profile_home:
+            default_account = read_antigravity_local_account(
+                profile_home, profile_home.name, self.cfg.agy_profile_labels
+            )
         elif agent == "opencode":
             default_account = read_opencode_local_account(window_stats["activeProviders"])
 
         base = {
             "id": f"{self.cfg.node_id}:{agent}",
             "agent": agent,
-            "name": AGENT_LABELS[agent],
+            "name": format_agent_label(agent),
             "billingKind": billing_kind,
             "nodeId": self.cfg.node_id,
             "nodeName": self.cfg.node_name,

@@ -20,9 +20,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from openbill.config import OpenBillConfig, RemoteNodeConfig
+from openbill.config import SUPPORTED_AGENTS, OpenBillConfig, RemoteNodeConfig
 from openbill.parsers import sync_all_agents
-from openbill.quotas import AGENT_LABELS, QuotaManager
+from openbill.parsers.antigravity import (
+    agy_profile_agent_id,
+    discover_agy_profiles,
+    format_agent_label,
+    is_agy_profile_agent,
+)
+from openbill.quotas import QuotaManager
 from openbill.storage import UsageStore
 from openbill.wsl import sync_wsl_nodes
 
@@ -153,6 +159,20 @@ def test_remote_node(url: str, token: str = "", timeout: float = 6.0) -> dict[st
         return {"ok": False, "error": str(exc)[:180]}
 
 
+def _providers_of(report: Any) -> list[dict[str, Any]]:
+    """Well-formed provider cards of a pushed or remote quota payload; anything else is ignored."""
+    providers = report.get("providers") if isinstance(report, dict) else None
+    if not isinstance(providers, list):
+        return []
+    return [p for p in providers if isinstance(p, dict) and isinstance(p.get("agent"), str) and p["agent"]]
+
+
+def _sanitize_quota_report(report: dict[str, Any]) -> None:
+    report["providers"] = _providers_of(report)
+    if not isinstance(report.get("refreshing"), list):
+        report["refreshing"] = []
+
+
 class HubAggregator:
     """Coordinates local SQLite indexing, remote VPS collector sync, and dashboard analytics."""
 
@@ -246,18 +266,17 @@ class HubAggregator:
         if (not include_events or events_fresh) and (not include_quotas or quotas_fresh) and cached is not None:
             return cached
 
-        events: list[dict[str, Any]] = list(cached.get("events", [])) if cached else []
-        events_at = cached.get("events_at", 0.0) if cached else 0.0
-        cached_since = cached.get("since_ms") if cached else since_ms
-        quota_payload: dict[str, Any] | None = cached.get("quotas") if cached else None
-        quotas_at = cached.get("quotas_at", 0.0) if cached else 0.0
+        # Only what this call actually fetches; merged into the latest cache entry below
+        fetched_events: dict[str, Any] = {}
+        fetched_quotas: dict[str, Any] = {}
         online = bool(cached.get("online", False)) if cached else False
         error: str | None = None
-        latency_ms: float | None = cached.get("latencyMs") if cached else None
+        latency_ms: float | None = None
 
         try:
             if include_events and not events_fresh:
                 qs = f"?since_ms={since_ms}" if since_ms is not None else ""
+                events_started_at = time.monotonic()
                 ev_resp, latency_ms = _http_get_json(
                     f"{node.url}/api/v1/collector/events{qs}", token=node.token, timeout=max(node.timeout_sec, 12.0)
                 )
@@ -266,13 +285,26 @@ class HubAggregator:
                     e["node_id"] = node.id
                     e["node_name"] = node.name
                     e["node_role"] = node.role
-                events = raw_events
-                events_at = time.time()
-                cached_since = since_ms
+                advertised = ev_resp.get("profileAgents")
+                fetched_events = {
+                    "events": raw_events,
+                    # None: a legacy collector that does not advertise; [] is authoritative
+                    "profileAgents": [
+                        p["key"]
+                        for p in advertised
+                        if isinstance(p, dict) and is_agy_profile_agent(p.get("key"))
+                    ]
+                    if isinstance(advertised, list)
+                    else None,
+                    "events_at": time.time(),
+                    "since_ms": since_ms,
+                    "events_started_at": events_started_at,
+                }
                 online = True
 
             if include_quotas and not quotas_fresh:
                 q_qs = f"?refresh={1 if force else 0}&live={1 if live_quotas else 0}&async={1 if async_quotas else 0}"
+                quotas_started_at = time.monotonic()
                 quota_payload, q_lat = _http_get_json(
                     f"{node.url}/api/v1/collector/quotas{q_qs}",
                     token=node.token,
@@ -285,35 +317,60 @@ class HubAggregator:
                     quota_payload["nodeId"] = node.id
                     quota_payload["nodeName"] = node.name
                     quota_payload["nodeRole"] = node.role
-                    for p in quota_payload.get("providers") or []:
+                    _sanitize_quota_report(quota_payload)
+                    for p in quota_payload["providers"]:
                         p["nodeId"] = node.id
                         p["nodeName"] = node.name
                         p["nodeRole"] = node.role
-                        p["id"] = f"{node.id}:{p.get('agent', p.get('id'))}"
-                quotas_at = time.time()
+                        p["id"] = f"{node.id}:{p['agent']}"
+                else:
+                    quota_payload = None
+                fetched_quotas = {"quotas": quota_payload, "quotas_at": time.time(), "quotas_started_at": quotas_started_at}
         except Exception as exc:
             error = str(exc)[:180]
             online = False
 
-        entry = {
+        status = {
             "id": node.id,
             "name": node.name,
             "role": node.role,
             "url": node.url,
             "online": online,
-            "latencyMs": latency_ms,
             "error": error,
             "fetched_at": now,
-            "events_at": events_at,
-            "quotas_at": quotas_at,
             "lastSyncAt": datetime.fromtimestamp(now, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-            "since_ms": cached_since,
-            "events": events,
-            "quotas": quota_payload,
         }
+        if latency_ms is not None:
+            status["latencyMs"] = latency_ms
         with self._remote_lock:
+            existing = self._remote_cache.get(node.id) or {}
+            entry = {
+                "events": [],
+                "events_at": 0.0,
+                "since_ms": since_ms,
+                "quotas": None,
+                "quotas_at": 0.0,
+                "profileAgents": None,
+                "latencyMs": None,
+                **existing,
+                **status,
+            }
+            # A slow request must not overwrite what a later-started one already stored
+            superseded = bool(fetched_events) and (
+                existing.get("events_started_at", 0.0) > fetched_events["events_started_at"]
+            )
+            if fetched_events and not superseded:
+                entry.update(fetched_events)
+            if fetched_quotas and existing.get("quotas_started_at", 0.0) <= fetched_quotas["quotas_started_at"]:
+                entry.update(fetched_quotas)
             self._remote_cache[node.id] = entry
-        return entry
+        result = {**entry, **fetched_events, **fetched_quotas}
+        if superseded:
+            result["events_superseded"] = True
+        if include_events and events_fresh:
+            # Keep the range-checked snapshot: a concurrent fetch may have cached a narrower one
+            result.update({k: cached[k] for k in ("events", "events_at", "since_ms", "events_started_at") if k in cached})
+        return result
 
     def collect_all_nodes(
         self,
@@ -325,8 +382,13 @@ class HubAggregator:
         async_quotas: bool = False,
         *,
         include_events: bool = True,
+        event_versions: dict[str, float] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return (node_statuses, merged_events, quota_reports)."""
+        """Return (node_statuses, merged_events, quota_reports).
+
+        `event_versions` receives the request start time of each remote's events used here
+        (-1 when already superseded), so callers can tell whether they are safe to cache.
+        """
         if include_events:
             self.ensure_local_synced(force=force, blocking=force)
             local_events = self.store.query_events(since_ms=since_ms, until_ms=until_ms)
@@ -396,8 +458,12 @@ class HubAggregator:
                     )
                     if include_events:
                         all_events.extend(res["events"])
+                        if event_versions is not None:
+                            event_versions[res["id"]] = (
+                                -1.0 if res.get("events_superseded") else res.get("events_started_at", 0.0)
+                            )
                     if include_quotas and res.get("quotas"):
-                        quota_reports.append(res["quotas"])
+                        quota_reports.append(self._prune_removed_profiles(res))
 
         # Merge persisted pushed nodes (e.g. PC Auto-Push -> VPS Hub)
         now_ms = int(time.time() * 1000)
@@ -444,15 +510,68 @@ class HubAggregator:
                     qp["nodeName"] = pn["node_name"]
                     qp["nodeRole"] = pn["node_role"]
                     qp["refreshing"] = []
-                    for p in qp.get("providers") or []:
+                    _sanitize_quota_report(qp)
+                    for p in qp["providers"]:
                         p["nodeId"] = nid
                         p["nodeName"] = pn["node_name"]
                         p["nodeRole"] = pn["node_role"]
-                        p["id"] = f"{nid}:{p.get('agent', p.get('id'))}"
+                        p["id"] = f"{nid}:{p['agent']}"
                         p["refreshing"] = False
                     quota_reports.append(qp)
 
         return nodes, all_events, quota_reports
+
+    def _prune_removed_profiles(self, res: dict[str, Any]) -> dict[str, Any]:
+        """Drop `agy:*` cards that a later-started events fetch no longer advertises."""
+        report = res["quotas"]
+        with self._remote_lock:
+            latest = self._remote_cache.get(res["id"]) or {}
+        advertised = latest.get("profileAgents")
+        if advertised is None or latest.get("events_started_at", 0.0) <= res.get("quotas_started_at", 0.0):
+            return report
+        return {
+            **report,
+            "providers": [
+                p for p in _providers_of(report) if not is_agy_profile_agent(p["agent"]) or p["agent"] in advertised
+            ],
+        }
+
+    def _events_outdated(self, event_versions: dict[str, float]) -> bool:
+        with self._remote_lock:
+            return any(
+                (self._remote_cache.get(nid) or {}).get("events_started_at", 0.0) > started or started < 0
+                for nid, started in event_versions.items()
+            )
+
+    def _quota_profile_agents(self) -> set[str]:
+        """`agy:*` agents known for pushed and remote nodes (local ones come from discovery).
+
+        A remote's advertised list beats its cached quota cards unless those were fetched later;
+        legacy collectors (no list) are known by their cards alone.
+        """
+        remote_ids = [n.id for n in self.cfg.remote_nodes if n.enabled]
+        with self._remote_lock:
+            remotes = [dict(self._remote_cache.get(nid) or {}) for nid in remote_ids]
+        reports: list[Any] = []
+        for pn in self.store.get_pushed_nodes():
+            if str(pn["node_id"]) in remote_ids:
+                continue  # the live remote supersedes its pushed copy
+            try:
+                reports.append(json.loads(pn.get("quotas_json") or "null"))
+            except ValueError:
+                continue
+        agents: set[str] = set()
+        for r in remotes:
+            advertised = r.get("profileAgents")
+            newer_cards = r.get("quotas_started_at", 0.0) > r.get("events_started_at", 0.0) and _providers_of(r.get("quotas"))
+            if advertised is None or newer_cards:
+                reports.append(r.get("quotas"))
+            else:
+                agents.update(advertised)
+        agents.update(
+            p["agent"] for r in reports for p in _providers_of(r) if is_agy_profile_agent(p["agent"])
+        )
+        return agents
 
     def _filter_by_node(self, events: list[dict[str, Any]], node_filter: str) -> list[dict[str, Any]]:
         nf = (node_filter or "all").strip().lower()
@@ -504,10 +623,13 @@ class HubAggregator:
             self.cfg.live_probes_enabled,
             len(self.cfg.remote_nodes),
         )
+        def membership() -> tuple[str, ...]:
+            return tuple(sorted(self._quota_profile_agents()))
+
         if not force and not include_quotas:
             self.ensure_local_synced(force=False, blocking=False)
             with self._dash_cache_lock:
-                hit = self._dash_cache.get(cache_key)
+                hit = self._dash_cache.get((*cache_key, membership()))
                 if hit and (time.monotonic() - hit[0]) < 20.0:
                     return hit[1]
 
@@ -520,12 +642,16 @@ class HubAggregator:
         if fetch_since is not None and month_start_ms < fetch_since:
             fetch_since = month_start_ms
 
+        event_versions: dict[str, float] = {}
         nodes, all_events, quota_reports = self.collect_all_nodes(
             since_ms=fetch_since,
             until_ms=until_ms,
             force=force,
             include_quotas=include_quotas,
+            event_versions=event_versions,
         )
+        # One snapshot for both the dropdown and the cache key, so the two can never diverge
+        members = membership()
 
         node_events = self._filter_by_node(all_events, node_filter)
 
@@ -555,6 +681,15 @@ class HubAggregator:
                 if q_search not in hay:
                     continue
             pre_model_scoped.append(e)
+
+        # Dropdown options ignore the agent filter, so picking one profile never hides the others
+        profile_agents = {agy_profile_agent_id(n) for n, _ in discover_agy_profiles(self.cfg)}
+        profile_agents.update(e["agent"] for e in all_events if is_agy_profile_agent(e["agent"]))
+        profile_agents.update(members)
+        agent_keys = list(SUPPORTED_AGENTS)
+        after_agy = agent_keys.index("agy") + 1
+        agent_keys[after_agy:after_agy] = sorted(profile_agents)
+        available_agents = [{"key": k, "name": format_agent_label(k)} for k in agent_keys]
 
         by_model = _aggregate_groups(pre_model_scoped, "model")
         by_provider = _aggregate_providers(pre_model_scoped)
@@ -601,12 +736,14 @@ class HubAggregator:
             "byModel": by_model,
             "byProvider": by_provider,
             "availableModels": available_models,
+            "availableAgents": available_agents,
             "byNode": by_node,
             "quotas": filtered_quotas if include_quotas else None,
             "syncStats": self._last_sync_stats,
             "settings": self.cfg.to_public_dict(),
         }
-        if not include_quotas:
+        if not include_quotas and not self._events_outdated(event_versions):
+            cache_key = (*cache_key, members)
             with self._dash_cache_lock:
                 if len(self._dash_cache) >= 24:
                     oldest_key = min(self._dash_cache, key=lambda k: self._dash_cache[k][0])
@@ -708,7 +845,7 @@ class HubAggregator:
 def _group_identity(e: dict[str, Any], group_by: str) -> tuple[str, str, str | None]:
     if group_by == "agent":
         ag = e["agent"]
-        return (ag, AGENT_LABELS.get(ag, ag), None)
+        return (ag, format_agent_label(ag), None)
     if group_by == "model":
         m = e["model"]
         return (m.lower(), m, e.get("provider"))

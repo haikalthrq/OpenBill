@@ -97,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
             print("\nShutting down OpenBill...", flush=True)
         finally:
             srv.server_close()
+            srv.quotas.close()
             srv.store.close()
         return 0
 
@@ -129,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
             data = hub.build_quotas_payload(force=True, live_override=not args.no_live)
             print(json.dumps(data, indent=2))
     finally:
+        quotas.close()
         store.close()
     return 0
 
