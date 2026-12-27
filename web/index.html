@@ -81,14 +81,25 @@
         <select id="select-node" class="select select-node">
           <option value="all">All nodes</option>
         </select>
+        <label class="sr-only" for="select-quota-sort">Sort accounts</label>
+        <select id="select-quota-sort" class="select select-quota-sort" title="Sort accounts">
+          <option value="urgency">Sort: Urgency</option>
+          <option value="account">Sort: Account order</option>
+        </select>
         <button type="button" class="btn btn-quiet" id="btn-refresh-quotas">
           <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.75H10.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span id="refresh-quotas-label">Refresh</span>
+        </button>
+        <button type="button" class="btn btn-quiet guide-btn" popovertarget="metric-guide-popover" title="Definitions and thresholds">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6.2 6.3a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.5-1.8 2.6M8 11.8v.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          <span>Definitions</span>
         </button>
         <span class="toolbar-rule" aria-hidden="true"></span>
         <span class="synced" id="sync-status"></span>
       </div>
       <p class="quiet-note" id="quota-subtitle" hidden></p>
+      <div id="quota-next-reset-mobile" class="quota-reset-mobile" hidden></div>
+      <div id="quota-verdict" class="verdict-strip" role="region" aria-label="Quota summary" hidden></div>
 
       <div id="quota-grid">
         <div class="skeleton skeleton-table"></div>
@@ -101,6 +112,10 @@
       <div class="page-head">
         <h1 id="heading-usage" tabindex="-1">Usage &amp; costs</h1>
         <div class="page-actions usage-actions">
+          <button type="button" class="btn btn-quiet guide-btn" popovertarget="metric-guide-popover" title="Definitions and thresholds">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6.2 6.3a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.5-1.8 2.6M8 11.8v.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            <span>Definitions</span>
+          </button>
           <label class="sr-only" for="select-range-usage">Time range</label>
           <select id="select-range-usage" class="select js-range">
             <option value="24h">Last 24 hours</option>
@@ -140,10 +155,12 @@
         </select>
         <div class="segmented" role="group" aria-label="Rank models by" id="model-metric-group">
           <button type="button" data-metric="tokens" aria-pressed="true">Tokens</button>
-          <button type="button" data-metric="cost" aria-pressed="false">Spend</button>
+          <button type="button" data-metric="cost" aria-pressed="false">Est. value</button>
         </div>
       </div>
       <div class="active-filters" data-active-filters></div>
+
+      <div id="provider-mix" class="provider-mix" hidden></div>
 
       <div class="model-viz-grid">
         <div id="model-bars-list">
@@ -154,13 +171,7 @@
           <div class="model-detail-head">
             <div id="model-detail-title"></div>
             <div class="model-detail-actions">
-              <span class="select-with-icon">
-                <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 3h12L9.5 8.3V13l-3-1.5V8.3Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
-                <label class="sr-only" for="select-model">Filter by model</label>
-                <select id="select-model" class="select">
-                  <option value="">Filter by model</option>
-                </select>
-              </span>
+              <button type="button" class="btn btn-outline btn-filter-model" id="btn-filter-model" aria-pressed="false">Filter by this model</button>
               <button type="button" class="link-btn" id="btn-view-history">View in History <span aria-hidden="true">→</span></button>
             </div>
           </div>
@@ -223,7 +234,7 @@
           <span id="label-metric">Metric</span>
           <div class="segmented" role="group" aria-labelledby="label-metric" id="metric-group">
             <button type="button" data-metric="tokens" aria-pressed="true">Tokens</button>
-            <button type="button" data-metric="cost" aria-pressed="false">Spend</button>
+            <button type="button" data-metric="cost" aria-pressed="false">Est. value</button>
           </div>
         </div>
         <div class="field">
@@ -245,9 +256,13 @@
       <div class="active-filters" data-active-filters></div>
 
       <div class="chart-block">
-        <h2 id="chart-title">Daily tokens</h2>
+        <div class="chart-head">
+          <h2 id="chart-title">Daily tokens</h2>
+          <p id="chart-summary" class="chart-summary" hidden></p>
+        </div>
         <div class="chart-legend" id="chart-legend" hidden></div>
         <div class="chart-stage" id="chart-stage"></div>
+        <div class="chart-detail-sheet" id="chart-detail-sheet" role="region" aria-label="Selected period details" hidden></div>
         <div class="chart-tooltip" id="chart-tooltip" hidden></div>
       </div>
 
@@ -269,6 +284,8 @@
                 <th scope="col"><button type="button" class="sort-btn" data-sort="name" aria-description="Sortable" id="col-name">Project</button></th>
                 <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="turns" aria-description="Sortable">Turns</button></th>
                 <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="totalTokens" aria-description="Sortable">Tokens</button></th>
+                <th scope="col" class="num col-wide"><button type="button" class="sort-btn" data-sort="cacheHitPercent" aria-description="Sortable">Cache hit</button></th>
+                <th scope="col" class="num col-wide"><button type="button" class="sort-btn" data-sort="sharePct" aria-description="Sortable">Share</button></th>
                 <th scope="col" class="num" aria-sort="descending"><button type="button" class="sort-btn" data-sort="costUsd" aria-description="Sortable">Est. value</button></th>
               </tr>
             </thead>
@@ -385,6 +402,23 @@
       </form>
     </section>
   </main>
+
+  <div class="popover guide-popover" id="metric-guide-popover" popover="auto" role="dialog" aria-label="Metric definitions and thresholds">
+    <div class="guide-head">
+      <h2>Definitions &amp; thresholds</h2>
+      <button type="button" class="icon-btn guide-close" popovertarget="metric-guide-popover" popovertargetaction="hide" aria-label="Close definitions" autofocus>✕</button>
+    </div>
+    <dl class="guide-list">
+      <div><dt>Est. value</dt><dd>Equivalent cost at public API rates for comparison only — not billed on flat-rate subscriptions.</dd></div>
+      <div><dt>API-mode cost</dt><dd>Direct BYOK or API-mode harness usage; may include catalog price estimates when provider billing is not reported.</dd></div>
+      <div><dt>Burn</dt><dd>Tokens and estimated API-equivalent value consumed in the trailing 5h or 7d window.</dd></div>
+      <div><dt>Cache hit</dt><dd>Cached read tokens divided by total input tokens (fresh + cache read + cache write).</dd></div>
+      <div><dt>Cached</dt><dd>Last successful reading; live data has not refreshed yet (age shown when known).</dd></div>
+      <div><dt>Reset due</dt><dd>The reset window has elapsed; awaiting the next live quota check.</dd></div>
+      <div><dt>Not reported</dt><dd>The provider or node did not report this quota window.</dd></div>
+      <div><dt>Severity</dt><dd><span class="sev-badge sev-danger">Critical</span> under 20% left · <span class="sev-badge sev-warn">Low</span> 20–49% left · <span class="sev-badge sev-ok">Safe</span> 50% or more left.</dd></div>
+    </dl>
+  </div>
 
   <script type="module" src="/app.js"></script>
 </body>
