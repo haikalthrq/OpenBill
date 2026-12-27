@@ -21,6 +21,7 @@ from openbill.config import OpenBillConfig
 from openbill.parsers.antigravity import parse_antigravity_transcript
 from openbill.quotas import (
     AGENT_LABELS,
+    AGY_PROBE_LOCK,
     FIVE_HOUR_MS,
     SEVEN_DAY_MS,
     THIRTY_DAY_MS,
@@ -229,7 +230,8 @@ def probe_wsl_agy_quota(
     else:
         # Quote-free fallback when agy is installed in a custom PATH directory
         args = ["-d", distro, "--exec", "/bin/bash", "-lc", "exec agy usage --json"]
-    res = _run_wsl(args, timeout=timeout)
+    with AGY_PROBE_LOCK:
+        res = _run_wsl(args, timeout=timeout)
     out = _decode_wsl_output(res.stdout).strip()
     if not out:
         return None
