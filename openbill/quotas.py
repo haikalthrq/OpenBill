@@ -7,6 +7,7 @@ Security principle (inspired by milind-soni/OpenMausBot):
     - OpenAI Codex: `codex app-server` `account/read` + `account/rateLimits/read` (+ JSONL fallback)
     - Antigravity : `agy usage --json` (stdin=DEVNULL) + `~/.gemini/google_accounts.json` active email
                     (isolated `~/.agy-profiles/<name>` profiles: same, with HOME/XDG pointed at the profile)
+                    (isolated `~/.codex-profiles/<name>` profiles: Codex probe with CODEX_HOME at the profile)
     - OpenCode    : API/BYOK usage card by default (optional OpenCode Go CLI probe if enabled)
     - Oh-My-Pi    : non-PII `usage_history` (provider, email, used_fraction, resets_at) in `~/.omp/agent/agent.db`
 """
@@ -18,6 +19,7 @@ import os
 import platform
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -33,14 +35,26 @@ from openbill.parsers.antigravity import (
     _resolves_inside,
     agy_profile_agent_id,
     discover_agy_profiles,
+    discover_agy_profiles_checked,
     discover_agy_profiles_in,
     format_agent_label,
     is_agy_profile_agent,
+    is_profile_agent,
     is_contained,
+    is_contained_checked,
     open_profile_file,
 )
 from openbill.pacing import valid_window_duration_sec
 from openbill.parsers.base import parse_timestamp_ms
+from openbill.parsers.codex import (
+    codex_dir_stamp,
+    codex_home_dir,
+    codex_profile_agent_id,
+    discover_codex_profiles,
+    discover_codex_profiles_checked,
+    discover_codex_profiles_in,
+    is_codex_profile_agent,
+)
 from openbill.parsers.opencode import opencode_db_path
 from openbill.schema import sanitize_nonfinite, sqlite_ro_uri
 from openbill.storage import UsageStore
@@ -56,6 +70,22 @@ WEEK_MAX_S = 9 * 86400
 
 # `agy` is a heavy binary: never run two at once (keeps us inside systemd MemoryMax)
 AGY_PROBE_LOCK = threading.Lock()
+# One `codex app-server` at a time, primary and profiles alike
+CODEX_PROBE_LOCK = threading.Lock()
+
+# Nothing Codex would use under a probed profile may lead outside the profile
+_CODEX_PROFILE_ISOLATED_PATHS = (
+    "sessions",
+    "archived_sessions",
+    "log",
+    "tmp",
+    "skills",
+    "rules",
+    "config.toml",
+    "auth.json",
+    "history.jsonl",
+    "version.json",
+)
 
 # Everything `agy` may use under a probed profile's HOME; none of it may lead outside the profile
 _PROFILE_ISOLATED_DIRS = (
@@ -579,13 +609,15 @@ def read_opencode_local_account(active_providers: list[str]) -> dict[str, Any]:
 
 def find_cli_binary(agent: str, cfg: OpenBillConfig) -> str | None:
     custom = cfg.cli_paths.get(agent)
-    if is_agy_profile_agent(agent):
+    if is_profile_agent(agent):
         # Profile keys are lowercased; accept the directory's own casing in cli_paths too
         custom = custom or next((v for k, v in cfg.cli_paths.items() if k.lower() == agent), None)
     if custom and Path(custom).exists():
         return custom
     if is_agy_profile_agent(agent):
         return find_cli_binary("agy", cfg)
+    if is_codex_profile_agent(agent):
+        return find_cli_binary("codex", cfg)
 
     is_win = platform.system().lower() == "windows"
     home = Path.home()
@@ -783,8 +815,11 @@ def probe_agy_profile_cli(
     return None if data is None else {**data, "_identitySource": "filesystem"}
 
 
-def probe_codex_cli(cli: str, timeout: float = 12.0) -> dict[str, Any] | None:
-    """Ask one `codex app-server` process for BOTH `account/rateLimits/read` and `account/read`."""
+def _run_codex_app_server(cli: str, timeout: float, env: dict[str, str] | None) -> dict[str, Any] | None:
+    """Ask one `codex app-server` process for BOTH `account/rateLimits/read` and `account/read`.
+
+    The caller holds `CODEX_PROBE_LOCK`.
+    """
     proc = subprocess.Popen(
         [cli, "app-server"],
         stdin=subprocess.PIPE,
@@ -793,8 +828,13 @@ def probe_codex_cli(cli: str, timeout: float = 12.0) -> dict[str, Any] | None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=env,
         creationflags=_creationflags(),
     )
+    # `readline` ignores the deadline; a hung server must not hold the shared lock forever
+    watchdog = threading.Timer(timeout + 1.0, proc.kill)
+    watchdog.daemon = True
+    watchdog.start()
     try:
         assert proc.stdin and proc.stdout
         proc.stdin.write(json.dumps({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "openbill", "version": "0.1"}}}) + "\n")
@@ -835,7 +875,90 @@ def probe_codex_cli(cli: str, timeout: float = 12.0) -> dict[str, Any] | None:
             return None
         return parse_codex_usage_payload(rl_result, account=parse_codex_account(acc_result))
     finally:
+        watchdog.cancel()
         _kill_proc(proc)
+
+
+def probe_codex_cli(cli: str, timeout: float = 12.0) -> dict[str, Any] | None:
+    with CODEX_PROBE_LOCK:
+        return _run_codex_app_server(cli, timeout, None)  # primary inherits the parent environment
+
+
+def codex_profile_is_isolated(profile_home: Path) -> bool:
+    """True when the profile still exists and nothing Codex would use resolves outside it."""
+    if not _resolves_inside(profile_home, profile_home.parent):
+        return False
+    try:
+        with os.scandir(profile_home) as it:
+            state = [d.name for d in it if d.name.startswith("state_") and ".sqlite" in d.name]
+    except OSError:
+        return False
+    return all(is_contained(profile_home / rel, profile_home) for rel in (*_CODEX_PROFILE_ISOLATED_PATHS, *state))
+
+
+def build_codex_profile_env(profile_home: Path) -> dict[str, str]:
+    """Environment that pins Codex to one profile without inheriting any Codex/OpenAI session or key."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CODEX_", "OPENAI_"))}
+    env["CODEX_HOME"] = str(profile_home)
+    return env
+
+
+def _codex_auth_stat(profile_home: Path) -> os.stat_result | None:
+    """`lstat` of a contained, regular `auth.json`; the file itself is never opened.
+
+    None means confirmed absent or unusable; OSError means its state is unknown.
+    """
+    path = profile_home / "auth.json"
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    contained = is_contained_checked(path, profile_home)
+    if contained == "error":
+        raise OSError(f"cannot check containment: {path}")
+    return st if contained == "inside" else None
+
+
+def _codex_profile_stamp(profile_home: Path) -> list[str]:
+    """`[directory identity, auth.json metadata]` of one incarnation and sign-in of a profile."""
+    dirs = codex_dir_stamp(profile_home)
+    auth = _codex_auth_stat(profile_home)
+    return [
+        dirs,
+        f"{auth.st_dev}:{auth.st_ino}:{auth.st_mtime_ns}:{auth.st_size}" if auth else "",
+    ]
+
+
+def _codex_profile_identity(profile_name: str, profile_home: Path) -> tuple[str, list[str]] | None:
+    """`(canonical path, stamp)` while the profile is still discovered and isolated, else None."""
+    if dict(discover_codex_profiles_in(profile_home.parent)).get(profile_name) != profile_home:
+        return None
+    if not codex_profile_is_isolated(profile_home):
+        return None
+    try:
+        return str(profile_home.resolve()), _codex_profile_stamp(profile_home)
+    except (OSError, RuntimeError):
+        return None
+
+
+def probe_codex_profile_cli(
+    cli: str,
+    *,
+    profile_name: str,
+    profile_home: Path,
+    timeout: float = 12.0,
+) -> dict[str, Any] | None:
+    queued = _codex_profile_identity(profile_name, profile_home)
+    if queued is None:
+        return None
+    with CODEX_PROBE_LOCK:
+        # Built and re-verified after the wait: a queued profile may be gone or altered by now
+        env = build_codex_profile_env(profile_home)
+        if _codex_profile_identity(profile_name, profile_home) != queued:
+            return None
+        return _run_codex_app_server(cli, timeout, env)
 
 
 def probe_claude_cli(cli: str, timeout: float = 18.0) -> dict[str, Any] | None:
@@ -958,6 +1081,7 @@ class QuotaManager:
         self._agent_last_error: dict[str, str | None] = {}
         self._profile_stamps: dict[str, list[str]] = {}
         self._profile_pins: dict[str, list[int]] = {}
+        self._unreadable_profiles: dict[str, Path] = {}
         # Holds the dict, not `self`: a manager dropped without `close()` still releases its FDs
         weakref.finalize(self, _close_pins, self._profile_pins)
         self._load_persisted_cache()
@@ -991,12 +1115,27 @@ class QuotaManager:
             self._agent_last_attempt.clear()
             self._agent_last_error.clear()
 
+    def _primary_codex_is_profile(self) -> bool:
+        """True when `CODEX_HOME` points at a discovered profile, which only its own probe may touch."""
+        profiles = discover_codex_profiles(self.cfg)
+        if not profiles:
+            return False
+        try:
+            primary = codex_home_dir().resolve()
+            return any(home.resolve() == primary for _, home in profiles)
+        except (OSError, RuntimeError):
+            return True  # cannot tell: never launch unsanitized
+
     def _live_targets(self) -> list[tuple[str, Any]]:
         targets: list[tuple[str, Any]] = [
-            ("codex", probe_codex_cli),
             ("claude", probe_claude_cli),
             ("agy", probe_agy_cli),
         ]
+        if not self._primary_codex_is_profile():
+            targets.insert(0, ("codex", probe_codex_cli))
+        for name, home in discover_codex_profiles(self.cfg):
+            probe = partial(probe_codex_profile_cli, profile_name=name, profile_home=home)
+            targets.append((codex_profile_agent_id(name), probe))
         for name, home in discover_agy_profiles(self.cfg):
             probe = partial(
                 probe_agy_profile_cli,
@@ -1013,11 +1152,13 @@ class QuotaManager:
         cli = find_cli_binary(agent, self.cfg)
         now_ms = int(time.time() * 1000)
         try:
+            if agent == "codex" and self._primary_codex_is_profile():
+                return
             if not cli:
                 with self._lock:
                     self._agent_last_error[agent] = f"{agent} CLI not installed on this node"
                 return
-            is_profile = is_agy_profile_agent(agent)
+            is_profile = is_profile_agent(agent)
             before = self._reconcile_profiles().get(agent) if is_profile else None
             if is_profile and before is None:
                 return
@@ -1027,17 +1168,22 @@ class QuotaManager:
                 after = self._reconcile_profiles().get(agent)
                 if after is None:
                     return  # removed meanwhile; reconcile already forgot it
-                (old_dirs, old_email), (new_dirs, new_email) = before[1], after[1]
+                (old_dirs, old_id), (new_dirs, new_id) = before[1], after[1]
                 account = data.get("account") if isinstance(data, dict) else None
                 from_disk = isinstance(data, dict) and data.get("_identitySource") == "filesystem"
-                # Across a sign-in change, only a reading where the CLI itself names the new email is trusted
-                proven = (
-                    not from_disk
-                    and bool(new_email)
-                    and isinstance(account, dict)
-                    and account.get("email") == new_email
-                )
-                if old_dirs != new_dirs or (old_email != new_email and not proven):
+                if is_codex_profile_agent(agent):
+                    # The CLI may have read the previous account before `auth.json` changed, so no email
+                    # proves anything: the next cycle reads cleanly under the new stamp.
+                    proven = False
+                else:
+                    # Across a sign-in change, only a reading where the CLI itself names the new email is trusted
+                    proven = (
+                        not from_disk
+                        and bool(new_id)
+                        and isinstance(account, dict)
+                        and account.get("email") == new_id
+                    )
+                if old_dirs != new_dirs or (old_id != new_id and not proven):
                     return  # replaced or re-logged in mid-probe: this reading is someone else's
             if data is not None:
                 if after is not None:
@@ -1054,7 +1200,8 @@ class QuotaManager:
                     self.store.upsert_quota_cache(agent, "ok", json.dumps(data), now_ms, None)
             else:
                 error = "CLI returned no active subscription quota"
-                if after is not None and not agy_profile_is_isolated(after[0]):
+                isolated = codex_profile_is_isolated if is_codex_profile_agent(agent) else agy_profile_is_isolated
+                if after is not None and not isolated(after[0]):
                     error = "Probe skipped: profile directories resolve outside the profile"
                 with self._lock:
                     if self._closed:
@@ -1123,7 +1270,8 @@ class QuotaManager:
         old = self._profile_pins.pop(agent, [])
         if profile_home is not None and os.name != "nt":
             fds: list[int] = []
-            for path in (profile_home, profile_home / ".gemini"):
+            paths = (profile_home,) if is_codex_profile_agent(agent) else (profile_home, profile_home / ".gemini")
+            for path in paths:
                 try:
                     fds.append(os.open(path, os.O_RDONLY))
                 except OSError:
@@ -1133,16 +1281,32 @@ class QuotaManager:
             os.close(fd)
 
     def _reconcile_profiles(self) -> dict[str, tuple[Path, list[str]]]:
-        """Forget readings of removed or replaced profiles; return `{agent: (home, stamp)}`."""
+        """Forget readings of removed or replaced profiles; return `{agent: (home, stamp)}`.
+
+        A family whose discovery is incomplete never has a missing profile treated as removed.
+        """
         with self._lock:
             if self._closed:
                 return {}
             found: dict[str, tuple[Path, list[str]]] = {}
-            for name, home in discover_agy_profiles(self.cfg):
+            # Discovered but not stampable right now: nothing known about them is dropped
+            unreadable: dict[str, Path] = {}
+            codex_profiles, codex_complete = discover_codex_profiles_checked(self.cfg)
+            for name, home in codex_profiles:
+                try:
+                    found[codex_profile_agent_id(name)] = (home, _codex_profile_stamp(home))
+                except (OSError, RuntimeError):
+                    unreadable[codex_profile_agent_id(name)] = home
+                    codex_complete = False
+            agy_profiles, agy_complete = discover_agy_profiles_checked(self.cfg)
+            for name, home in agy_profiles:
                 try:
                     found[agy_profile_agent_id(name)] = (home, _profile_stamp(home, name))
                 except OSError:
-                    continue
+                    unreadable[agy_profile_agent_id(name)] = home
+                    agy_complete = False
+            self._unreadable_profiles = unreadable
+            complete = {"codex:": codex_complete, "agy:": agy_complete}
 
             replaced: set[str] = set()
             for agent, (home, stamp) in found.items():
@@ -1151,12 +1315,31 @@ class QuotaManager:
                 # The reading's own stamp is checked too: a current `known` must not vouch for an old one
                 if (known and known != stamp) or (data is not None and data.get("_profileStamp") != stamp):
                     replaced.add(agent)
+                    if is_codex_profile_agent(agent):
+                        previous = known if known and known != stamp else data.get("_profileStamp")
+                        if previous and previous[0] == stamp[0]:
+                            # Same directory, new sign-in: only readings older than `auth.json` are another account's
+                            before_ms = int(stamp[1].split(":")[2]) // 1_000_000 if stamp[1] else None
+                            self.store.delete_local_rate_limits(agent, before_ms)
+                        else:
+                            # New directory: a sync may already have recorded the replacement's own reading
+                            self.store.delete_local_rate_limits(agent, keep_dirs=stamp[0])
                 if known != stamp or agent not in self._profile_pins:
                     self._pin_profile(agent, home)
                 self._profile_stamps[agent] = stamp
 
-            seen = {*self._cached_live, *self._agent_last_attempt, *self._agent_last_error, *self._profile_stamps}
-            gone = {ag for ag in seen if is_agy_profile_agent(ag) and ag not in found}
+            persisted = set(self.store.get_quota_cache())
+            local_agents = {r["agent"] for r in self.store.get_local_rate_limits()}
+            seen = {*self._cached_live, *self._agent_last_attempt, *self._agent_last_error, *self._profile_stamps, *persisted, *local_agents}
+            gone = {
+                ag
+                for ag in seen
+                if is_profile_agent(ag) and ag not in found and complete["codex:" if is_codex_profile_agent(ag) else "agy:"]
+            }
+            # A disabled family is not evidence that local history should be deleted
+            for agent in gone:
+                if is_codex_profile_agent(agent) and self.cfg.codex_profiles_enabled:
+                    self.store.delete_local_rate_limits(agent)
             for agent in gone | replaced:
                 self._cached_live.pop(agent, None)
                 self._agent_last_attempt.pop(agent, None)
@@ -1164,7 +1347,8 @@ class QuotaManager:
             for agent in gone:
                 self._profile_stamps.pop(agent, None)
                 self._pin_profile(agent, None)
-            self.store.prune_quota_cache_by_prefix("agy:", set(found) - replaced)
+            for prefix in ("codex:", "agy:"):
+                self.store.prune_quota_cache_by_prefix(prefix, persisted - gone - replaced)
             return found
 
     def get_quotas(
@@ -1196,20 +1380,24 @@ class QuotaManager:
         with self._lock:
             # Re-discovered after the probes, atomically with the cache snapshot
             profiles = {ag: home for ag, (home, _) in self._reconcile_profiles().items()}
+            profiles = dict(sorted({**profiles, **self._unreadable_profiles}.items()))
             live_map = {k: dict(v) for k, v in self._cached_live.items()}
             err_map = dict(self._agent_last_error)
             refreshing = sorted(self._agent_refreshing)
 
         agents = list(SUPPORTED_AGENTS)
-        after_agy = agents.index("agy") + 1
-        agents[after_agy:after_agy] = list(profiles)
+        for base in ("codex", "agy"):
+            at = agents.index(base) + 1
+            agents[at:at] = [ag for ag in profiles if ag.startswith(f"{base}:")]
 
         local_rls = self.store.get_local_rate_limits()
-        codex_local = next((r for r in local_rls if r["agent"] == "codex"), None)
         omp_locals = [r for r in local_rls if r["agent"] == "ohmypi"]
 
         providers: list[dict[str, Any]] = []
         latest_live_ms: int | None = None
+        if self._primary_codex_is_profile():
+            live_map.pop("codex", None)  # a cached primary reading would belong to that profile's card
+            err_map["codex"] = "CODEX_HOME points to a profile; see that profile's card"
 
         for agent in agents:
             w5 = self.store.window_token_summary(agent, now_ms - FIVE_HOUR_MS)
@@ -1258,6 +1446,19 @@ class QuotaManager:
                 if latest_live_ms is None or fm > latest_live_ms:
                     latest_live_ms = fm
 
+            codex_local = None
+            if agent == "codex" or is_codex_profile_agent(agent):
+                # A profile reading older than its latest sign-in may belong to another account
+                try:
+                    auth = _codex_auth_stat(profiles[agent]) if agent in profiles else None
+                    since_ms = auth.st_mtime_ns // 1_000_000 if auth else 0
+                except OSError:
+                    known = self._profile_stamps.get(agent)  # last sign-in that could be read
+                    since_ms = int(known[1].split(":")[2]) // 1_000_000 if known and known[1] else 0
+                codex_local = next(
+                    (r for r in local_rls if r["agent"] == agent and int(r["observed_ms"]) >= since_ms), None
+                )
+
             row = self._build_agent_row(
                 agent=agent,
                 live_enabled=live_enabled,
@@ -1302,6 +1503,15 @@ class QuotaManager:
         default_account: dict[str, Any] | None = None
         if agent == "agy":
             default_account = read_antigravity_local_account()
+        elif profile_home and is_codex_profile_agent(agent):
+            labels = {k.lower(): v for k, v in self.cfg.codex_profile_labels.items()}
+            label = _clean_text(labels.get(profile_home.name.lower()))
+            default_account = {
+                "label": label or f"Profile {profile_home.name}",
+                "email": None,
+                "org": None,
+                "authMode": "Isolated Profile",
+            }
         elif profile_home:
             default_account = read_antigravity_local_account(
                 profile_home, profile_home.name, self.cfg.agy_profile_labels
@@ -1391,7 +1601,7 @@ class QuotaManager:
             }
 
         # 3. Local structured quota logs (Codex JSONL rate_limits)
-        if agent == "codex" and codex_local is not None:
+        if codex_local is not None:
             try:
                 parsed = parse_codex_usage_payload(json.loads(codex_local["payload_json"]))
             except Exception:

@@ -154,7 +154,8 @@ CREATE TABLE IF NOT EXISTS local_rate_limits (
     agent        TEXT NOT NULL,
     provider     TEXT NOT NULL,
     payload_json TEXT NOT NULL,
-    observed_ms  INTEGER NOT NULL
+    observed_ms  INTEGER NOT NULL,
+    source_file  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS quota_cache (
@@ -329,6 +330,16 @@ def _validate_quotas_json(quotas_json: str | None) -> str | None:
         return None
     sanitized = _sanitize_nonfinite_json(parsed)
     return json.dumps(sanitized, separators=(",", ":"), allow_nan=False)
+
+
+def _rate_limit_dirs(payload_json: str) -> str | None:
+    """Profile directory stamp recorded in a local rate-limit payload, if any."""
+    try:
+        payload = json.loads(payload_json)
+    except (TypeError, ValueError):
+        return None
+    dirs = payload.get("_profileDirs") if isinstance(payload, dict) else None
+    return dirs if isinstance(dirs, str) else None
 
 
 def _valid_nonneg_int(value: Any, *, default: int | None = 0, max_val: int = _MAX_SAFE_INT) -> int | None:
@@ -563,6 +574,7 @@ class UsageStore:
                 ("status", "TEXT NOT NULL DEFAULT 'open'"),
             ),
         )
+        _add_missing_columns(self._conn, "local_rate_limits", (("source_file", "TEXT"),))
         _add_missing_columns(
             self._conn,
             "indexed_files",
@@ -1127,19 +1139,30 @@ class UsageStore:
             digest = hashlib.sha256(payload.encode("utf-8")).digest()
             return int.from_bytes(digest[:7], "big")
 
-    def upsert_local_rate_limit(self, key: str, agent: str, provider: str, payload_json: str, observed_ms: int) -> None:
+    def upsert_local_rate_limit(
+        self,
+        key: str,
+        agent: str,
+        provider: str,
+        payload_json: str,
+        observed_ms: int,
+        source_file: str | None = None,
+    ) -> None:
         with self._tx():
             row = self._conn.execute(
-                "SELECT observed_ms FROM local_rate_limits WHERE key = ?", (key,)
+                "SELECT observed_ms, payload_json FROM local_rate_limits WHERE key = ?", (key,)
             ).fetchone()
             if row and int(row["observed_ms"]) > observed_ms:
-                return
+                # A replaced profile directory supersedes its predecessor's reading, however recent
+                old_dirs, new_dirs = _rate_limit_dirs(row["payload_json"]), _rate_limit_dirs(payload_json)
+                if not (old_dirs and new_dirs and old_dirs != new_dirs):
+                    return
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO local_rate_limits (key, agent, provider, payload_json, observed_ms)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO local_rate_limits (key, agent, provider, payload_json, observed_ms, source_file)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (key, agent, provider, payload_json, observed_ms),
+                (key, agent, provider, payload_json, observed_ms, source_file),
             )
 
     def get_local_rate_limits(self) -> list[dict]:
@@ -1148,6 +1171,50 @@ class UsageStore:
                 "SELECT key, agent, provider, payload_json, observed_ms FROM local_rate_limits ORDER BY observed_ms DESC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def prune_local_rate_limits_by_prefix(self, prefix: str, active_agents: set[str]) -> None:
+        """Delete local rate-limit readings of `prefix` agents that are not in `active_agents`."""
+        with self._tx():
+            rows = self._conn.execute("SELECT DISTINCT agent FROM local_rate_limits").fetchall()
+            for agent in [r["agent"] for r in rows]:
+                if agent.startswith(prefix) and agent not in active_agents:
+                    self._conn.execute("DELETE FROM local_rate_limits WHERE agent = ?", (agent,))
+
+    def prune_stale_local_rate_limits(
+        self, agent: str, active_files: set[str], parsed_files: set[str], *, authoritative: bool
+    ) -> None:
+        """Apply a scan: drop `agent` readings whose source file was re-parsed or, if authoritative, is gone.
+
+        A reading with no recorded source is dropped only when an authoritative scan re-parsed every active file.
+        """
+        with self._tx():
+            rows = self._conn.execute("SELECT key, source_file FROM local_rate_limits WHERE agent = ?", (agent,)).fetchall()
+            for row in rows:
+                source = row["source_file"]
+                if source is None:
+                    stale = authoritative and active_files <= parsed_files
+                else:
+                    stale = source in parsed_files or (authoritative and source not in active_files)
+                if stale:
+                    self._conn.execute("DELETE FROM local_rate_limits WHERE key = ?", (row["key"],))
+
+    def delete_local_rate_limits(self, agent: str, before_ms: int | None = None, *, keep_dirs: str | None = None) -> None:
+        """Delete `agent`'s local readings: all of them, or only those observed before `before_ms`.
+
+        With `keep_dirs`, delete only readings not recorded from that profile directory.
+        """
+        with self._tx():
+            if keep_dirs is not None:
+                rows = self._conn.execute(
+                    "SELECT key, payload_json FROM local_rate_limits WHERE agent = ?", (agent,)
+                ).fetchall()
+                for row in rows:
+                    if _rate_limit_dirs(row["payload_json"]) != keep_dirs:
+                        self._conn.execute("DELETE FROM local_rate_limits WHERE key = ?", (row["key"],))
+            elif before_ms is None:
+                self._conn.execute("DELETE FROM local_rate_limits WHERE agent = ?", (agent,))
+            else:
+                self._conn.execute("DELETE FROM local_rate_limits WHERE agent = ? AND observed_ms < ?", (agent, before_ms))
 
     def upsert_quota_cache(
         self,

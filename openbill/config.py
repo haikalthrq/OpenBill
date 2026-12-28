@@ -69,6 +69,9 @@ class OpenBillConfig:
     agy_profiles_enabled: bool = True
     agy_profiles_dir: str = ""  # empty -> ~/.agy-profiles
     agy_profile_labels: dict[str, str] = field(default_factory=dict)
+    codex_profiles_enabled: bool = True
+    codex_profiles_dir: str = ""  # empty -> ~/.codex-profiles
+    codex_profile_labels: dict[str, str] = field(default_factory=dict)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize settings safe for UI display (never returns tokens)."""
@@ -226,6 +229,18 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
         else {}
     )
 
+    codex_env = os.environ.get("OPENBILL_CODEX_PROFILES_ENABLED")
+    codex_enabled = bool(raw.get("codex_profiles_enabled", True))
+    if codex_env is not None:
+        codex_enabled = codex_env.strip().lower() not in ("0", "false", "off", "no")
+    codex_dir = str(raw.get("codex_profiles_dir") or os.environ.get("OPENBILL_CODEX_PROFILES_DIR") or "").strip()
+    codex_labels_raw = raw.get("codex_profile_labels")
+    codex_labels = (
+        {str(k): str(v) for k, v in codex_labels_raw.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(codex_labels_raw, dict)
+        else {}
+    )
+
     return OpenBillConfig(
         node_id=node_id,
         node_name=node_name,
@@ -255,6 +270,9 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
         agy_profiles_enabled=profiles_enabled,
         agy_profiles_dir=profiles_dir,
         agy_profile_labels=profile_labels,
+        codex_profiles_enabled=codex_enabled,
+        codex_profiles_dir=codex_dir,
+        codex_profile_labels=codex_labels,
     )
 
 

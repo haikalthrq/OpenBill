@@ -39,6 +39,7 @@ _WORKSPACE_HINT_RE = re.compile(r"(?:Command Working Directory|Active Workspaces
 
 _PROFILE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}")
 _PROFILE_PREFIX = "agy:"
+_CODEX_PROFILE_PREFIX = "codex:"
 _OPEN_AT = os.open in os.supports_dir_fd
 
 
@@ -58,10 +59,25 @@ def is_agy_profile_agent(agent: str) -> bool:
     return agy_profile_name(agent) is not None
 
 
+def _split_profile_agent(agent: str) -> tuple[str, str] | None:
+    """`(base agent, name)` for a well-formed `agy:<name>` or `codex:<name>` key, else None."""
+    if not isinstance(agent, str):
+        return None
+    for prefix in (_PROFILE_PREFIX, _CODEX_PROFILE_PREFIX):
+        name = agent[len(prefix):]
+        if agent.startswith(prefix) and _PROFILE_NAME_RE.fullmatch(name):
+            return prefix[:-1], name
+    return None
+
+
+def is_profile_agent(agent: str) -> bool:
+    return _split_profile_agent(agent) is not None
+
+
 def format_agent_label(agent: str) -> str:
-    name = agy_profile_name(agent)
-    if name:
-        return f"{AGENT_LABELS['agy']} ({name})"
+    parts = _split_profile_agent(agent)
+    if parts:
+        return f"{AGENT_LABELS[parts[0]]} ({parts[1]})"
     return AGENT_LABELS.get(agent, agent)
 
 
@@ -99,7 +115,7 @@ def is_contained(path: Path, root: Path) -> bool:
 
 
 def open_profile_file(path: Path, profile_home: Path) -> TextIO:
-    """Open a profile file for reading; raise OSError if it is a symlink or leaves the profile."""
+    """Open a profile file for reading; raise OSError if it is a symlink, hard link, or leaves the profile."""
     try:
         root = profile_home.parent.resolve()
         home = profile_home.resolve()
@@ -129,6 +145,8 @@ def open_profile_file(path: Path, profile_home: Path) -> TextIO:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode):
             raise OSError(f"not a regular file: {path}")
+        if opened.st_nlink > 1:  # may be another name for `auth.json`
+            raise OSError(f"hard-linked profile file: {path}")
         if not _OPEN_AT:
             now = path.resolve()
             if not now.is_relative_to(home) or not os.path.samestat(opened, now.stat()):

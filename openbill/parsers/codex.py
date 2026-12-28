@@ -1,4 +1,8 @@
-"""OpenAI Codex local JSONL parser (~/.codex/sessions/**/*.jsonl)."""
+"""OpenAI Codex local JSONL parser (~/.codex/sessions/**/*.jsonl).
+
+Also discovers isolated profiles (`~/.codex-profiles/<name>`), indexed under the `codex:<name>` agent key.
+Only session rollouts are read from a profile; `auth.json` and other credential files are only ever stat'ed.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from openbill.config import OpenBillConfig
+from openbill.parsers.antigravity import (
+    _CODEX_PROFILE_PREFIX,
+    _PROFILE_NAME_RE,
+    _resolves_inside_checked,
+    agy_profile_agent_id,
+    discover_agy_profiles,
+    is_contained_checked,
+    open_profile_file,
+)
 from openbill.parsers.base import (
     SCHEMA_VERSION,
     UsageEvent,
@@ -25,11 +38,143 @@ from openbill.storage import UsageStore
 
 
 _COUNTER_KEYS = ("input", "cached", "cache_write", "output", "reasoning", "total")
+_SESSION_SUBDIRS = ("sessions", "archived_sessions")
+_PROFILE_MARKERS = (*_SESSION_SUBDIRS, "log", "config.toml", "auth.json", "history.jsonl", "version.json")
 
 
 def codex_home_dir() -> Path:
     env_home = os.environ.get("CODEX_HOME")
     return Path(env_home).expanduser() if env_home else (Path.home() / ".codex")
+
+
+def codex_profile_agent_id(name: str) -> str:
+    return f"{_CODEX_PROFILE_PREFIX}{name.lower()}"
+
+
+def codex_profile_name(agent: str) -> str | None:
+    """Return `<name>` for a well-formed `codex:<name>` agent key, else None."""
+    if not isinstance(agent, str) or not agent.startswith(_CODEX_PROFILE_PREFIX):
+        return None
+    name = agent[len(_CODEX_PROFILE_PREFIX):]
+    return name if _PROFILE_NAME_RE.fullmatch(name) else None
+
+
+def is_codex_profile_agent(agent: str) -> bool:
+    return codex_profile_name(agent) is not None
+
+
+def codex_dir_stamp(profile_home: Path) -> str:
+    """Directory identity of one incarnation of a profile. Raises OSError when it cannot be read."""
+    st = profile_home.stat()
+    return f"{st.st_dev}:{st.st_ino}:{getattr(st, 'st_birthtime', '')}"
+
+
+def _has_profile_marker(entry: Path) -> tuple[bool, bool]:
+    """`(found, complete)`: does `entry` hold a contained Codex marker? Metadata only, nothing is opened."""
+    complete = True
+    names = list(_PROFILE_MARKERS)
+    try:
+        with os.scandir(entry) as it:
+            names += [d.name for d in it if d.name.startswith("state_") and d.name.endswith(".sqlite")]
+    except OSError:
+        complete = False
+    found = False
+    for name in names:
+        marker = entry / name
+        try:
+            os.lstat(marker)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            complete = False
+            continue
+        contained = is_contained_checked(marker, entry)
+        if contained == "error":
+            complete = False
+        elif contained == "inside":
+            found = True
+    return found, complete
+
+
+def discover_codex_profiles_in_checked(root: Path) -> tuple[list[tuple[str, Path]], bool]:
+    """Error-aware profile discovery within one profiles root."""
+    root_st = safe_path_status(root)
+    if root_st == "missing":
+        return [], True
+    if root_st != "dir":
+        return [], False
+    try:
+        with os.scandir(root) as it:
+            raw_entries = list(it)
+    except OSError:
+        return [], False
+
+    complete = True
+    sortable: list[tuple[bool, str, str, Path]] = []
+    for de in raw_entries:
+        try:
+            is_sym = de.is_symlink()
+        except OSError:
+            complete = False
+            continue
+        sortable.append((is_sym, de.name.lower(), de.name, Path(de.path)))
+    sortable.sort(key=lambda item: item[:3])
+
+    found: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
+    seen_homes: set[Path] = set()
+    for _, lowered, name, entry in sortable:
+        if not _PROFILE_NAME_RE.fullmatch(name) or lowered == "codex" or lowered in seen_names:
+            continue
+        entry_in = _resolves_inside_checked(entry, root)
+        if entry_in == "error":
+            complete = False
+        if entry_in != "inside":
+            continue
+        has_marker, marker_ok = _has_profile_marker(entry)
+        complete = complete and marker_ok
+        if not has_marker:
+            continue
+        try:
+            real = entry.resolve()
+        except (OSError, RuntimeError):
+            complete = False
+            continue
+        if real in seen_homes:
+            continue
+        seen_names.add(lowered)
+        seen_homes.add(real)
+        found.append((name, entry))
+    return sorted(found, key=lambda item: item[0].lower()), complete
+
+
+def discover_codex_profiles_in(root: Path) -> list[tuple[str, Path]]:
+    profiles, _ = discover_codex_profiles_in_checked(root)
+    return profiles
+
+
+def discover_codex_profiles_checked(cfg: OpenBillConfig) -> tuple[list[tuple[str, Path]], bool]:
+    """Return `(sorted_profiles, discovery_complete)` so permission errors never look like removed profiles."""
+    if not cfg.codex_profiles_enabled:
+        return [], True
+    try:
+        root = Path(cfg.codex_profiles_dir).expanduser() if cfg.codex_profiles_dir else Path.home() / ".codex-profiles"
+    except RuntimeError:
+        return [], False
+    return discover_codex_profiles_in_checked(root)
+
+
+def discover_codex_profiles(cfg: OpenBillConfig) -> list[tuple[str, Path]]:
+    """Return sorted `(profile_name, profile_home)` pairs for isolated Codex profiles."""
+    profiles, _ = discover_codex_profiles_checked(cfg)
+    return profiles
+
+
+def discover_all_profile_agents(cfg: OpenBillConfig) -> list[str]:
+    """Agent keys of every local isolated profile: `codex:*` first, then `agy:*`."""
+    return [codex_profile_agent_id(n) for n, _ in discover_codex_profiles(cfg)] + [
+        agy_profile_agent_id(n) for n, _ in discover_agy_profiles(cfg)
+    ]
 
 
 def _extract_codex_usage(obj: dict[str, Any]) -> dict[str, int]:
@@ -52,6 +197,9 @@ def parse_codex_file(
     custom_pricing: dict[str, dict[str, float]] | None = None,
     *,
     raise_on_error: bool = False,
+    agent: str = "codex",
+    event_id_prefix: str = "codex",
+    profile_home: Path | None = None,
 ) -> tuple[list[UsageEvent], tuple[dict[str, Any], int] | None]:
     """Parse one Codex session rollout JSONL file.
 
@@ -87,7 +235,10 @@ def parse_codex_file(
     has_seen_session_meta = False
 
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
+        opener = (
+            open_profile_file(path, profile_home) if profile_home else path.open("r", encoding="utf-8", errors="replace")
+        )
+        with opener as fh:
             for idx, raw_line in enumerate(fh):
                 line = raw_line.strip()
                 if not line:
@@ -170,7 +321,7 @@ def parse_codex_file(
                     if ts_ms is None:
                         flags.append("missing_timestamp_fallback")
                         try:
-                            ts_ms = int(path.stat().st_mtime * 1000)
+                            ts_ms = int(os.fstat(fh.fileno()).st_mtime * 1000)
                         except OSError:
                             ts_ms = int(time.time() * 1000)
 
@@ -305,8 +456,8 @@ def parse_codex_file(
                     billable_seq += 1
                     events.append(
                         UsageEvent(
-                            event_id=f"codex:{canonical_session_id}:t{billable_seq}",
-                            agent="codex",
+                            event_id=f"{event_id_prefix}:{canonical_session_id}:t{billable_seq}",
+                            agent=agent,
                             provider=resolved_provider,
                             model=model,
                             project_key=proj_key,
@@ -349,34 +500,69 @@ def parse_codex_file(
     return events, latest_rl
 
 
-def sync_codex(store: UsageStore, cfg: OpenBillConfig) -> dict[str, Any]:
-    home = codex_home_dir()
-    dirs: list[Path] = []
-    scan_complete = True
-    for cand in (home / "sessions", home / "archived_sessions"):
-        st = safe_path_status(cand)
-        if st == "dir":
-            dirs.append(cand)
-        elif st == "error":
-            scan_complete = False
-    if not dirs:
-        return {"files_scanned": 0, "files_updated": 0, "events": 0, "scanComplete": scan_complete}
+def _session_dirs_checked(profile_home: Path) -> tuple[list[tuple[str, Path]], bool]:
+    """`(dir_tag, path)` of the profile's session dirs that stay inside the profile."""
+    dirs: dict[Path, tuple[str, Path]] = {}
+    complete = True
+    for sub in _SESSION_SUBDIRS:
+        cand = profile_home / sub
+        res = _resolves_inside_checked(cand, profile_home)
+        if res == "inside":
+            try:
+                dirs.setdefault(cand.resolve(), (sub, cand))
+            except (OSError, RuntimeError):
+                complete = False
+        elif res == "error":
+            complete = False
+    return list(dirs.values()), complete
 
+
+def _sync_session_dirs(
+    store: UsageStore,
+    cfg: OpenBillConfig,
+    agent: str,
+    roots: list[tuple[str, Path]],
+    profile_home: Path | None = None,
+    *,
+    discovery_ok: bool = True,
+) -> tuple[dict[str, Any], list[tuple[dict[str, Any], int, str]], set[str], set[str]]:
+    """Incrementally index one agent's session dirs (`codex` or `codex:<name>`)."""
     pricing_tag = f"{PRICING_VERSION}:{custom_pricing_fingerprint(cfg.custom_pricing)}"
-    indexed = store.get_indexed_files_meta("codex")
+    indexed = store.get_indexed_files_meta(agent)
     active: set[str] = set()
     to_commit: list[dict[str, Any]] = []
-    rate_limits: list[tuple[dict[str, Any], int]] = []
+    rate_limits: list[tuple[dict[str, Any], int, str]] = []
+    scan_complete = discovery_ok
     read_errors = 0
     now_ms = int(time.time() * 1000)
 
-    for root in dirs:
+    for dir_tag, root in roots:
         paths, ok = safe_walk_suffix(root, ".jsonl")
         if not ok:
             scan_complete = False
         for path in paths:
+            if profile_home:
+                try:
+                    is_link = path.is_symlink()
+                except OSError:
+                    read_errors += 1
+                    continue
+                if is_link:
+                    continue
+                contained = is_contained_checked(path, profile_home)
+                if contained == "error":
+                    read_errors += 1
+                if contained != "inside":
+                    continue
             sf = str(path)
             active.add(sf)
+            if profile_home:
+                try:
+                    if path.lstat().st_nlink > 1:
+                        continue  # never opened; whatever was indexed before it was linked is kept
+                except OSError:
+                    read_errors += 1
+                    continue
             try:
                 st = path.stat()
             except OSError:
@@ -392,7 +578,14 @@ def sync_codex(store: UsageStore, cfg: OpenBillConfig) -> dict[str, Any]:
             ):
                 continue
             try:
-                evts, rl = parse_codex_file(path, cfg.custom_pricing, raise_on_error=True)
+                evts, rl = parse_codex_file(
+                    path,
+                    cfg.custom_pricing,
+                    raise_on_error=True,
+                    agent=agent,
+                    event_id_prefix=f"{agent}:{dir_tag}" if profile_home else agent,
+                    profile_home=profile_home,
+                )
             except OSError:
                 read_errors += 1
                 continue
@@ -408,24 +601,106 @@ def sync_codex(store: UsageStore, cfg: OpenBillConfig) -> dict[str, Any]:
                 }
             )
             if rl is not None:
-                rate_limits.append(rl)
+                rate_limits.append((*rl, sf))
 
     authoritative = scan_complete and read_errors == 0
     total_events, _ = store.replace_files_batch(
-        "codex", to_commit, active_files=active if authoritative else None
+        agent, to_commit, active_files=active if authoritative else None
     )
-    for rl_dict, rl_ts in rate_limits:
-        limit_id = str(rl_dict.get("limit_id") or "codex")
-        store.upsert_local_rate_limit(
-            key=f"codex:{limit_id}",
-            agent="codex",
-            provider="openai",
-            payload_json=json.dumps(rl_dict),
-            observed_ms=rl_ts,
-        )
-    return {
+    stats = {
         "files_scanned": len(active),
         "files_updated": len(to_commit),
         "events": total_events,
         "scanComplete": authoritative,
     }
+    return stats, rate_limits, active, {item["source_file"] for item in to_commit}
+
+
+def sync_codex(store: UsageStore, cfg: OpenBillConfig) -> dict[str, Any]:
+    profile_list, profiles_ok = discover_codex_profiles_checked(cfg)
+    profiles: dict[str, Path] = {codex_profile_agent_id(name): home for name, home in profile_list}
+    primary_ok = True
+    owned: list[Path] = []
+    for home in profiles.values():
+        try:
+            owned.append(home.resolve())
+        except (OSError, RuntimeError):
+            profiles_ok = primary_ok = False
+
+    home = codex_home_dir()
+    dirs: list[tuple[str, Path]] = []
+    home_owned = False  # the whole primary home belongs to a profile
+    if owned:
+        try:
+            home_owned = home.resolve() in owned
+        except (OSError, RuntimeError):
+            primary_ok = False
+    excluded = home_owned  # the home, or at least one session dir, belongs to a profile
+    for sub in _SESSION_SUBDIRS:
+        cand = home / sub
+        st = safe_path_status(cand)
+        if st == "dir":
+            if owned:
+                try:
+                    real = cand.resolve()
+                except (OSError, RuntimeError):
+                    primary_ok = False
+                    continue
+                if home_owned or any(real.is_relative_to(o) for o in owned):
+                    excluded = True
+                    continue
+            dirs.append((sub, cand))
+        elif st == "error":
+            primary_ok = False
+
+    stats: dict[str, Any] = {"files_scanned": 0, "files_updated": 0, "events": 0, "scanComplete": profiles_ok and primary_ok}
+    results: list[tuple[str, tuple[dict[str, Any], list[tuple[dict[str, Any], int, str]], set[str], set[str]]]] = []
+    # Without any primary dir, cached primary history is kept unless a profile now owns it
+    if dirs or excluded:
+        results.append(("codex", _sync_session_dirs(store, cfg, "codex", dirs, discovery_ok=primary_ok)))
+    dir_stamps: dict[str, str] = {}
+    for agent, profile_home in profiles.items():
+        try:
+            dir_stamps[agent] = codex_dir_stamp(profile_home)  # taken before the files are read
+        except OSError:
+            pass
+        roots, roots_ok = _session_dirs_checked(profile_home)
+        # Partial discovery makes every profile scan additive: nothing indexed or observed is dropped
+        ok = roots_ok and profiles_ok
+        results.append((agent, _sync_session_dirs(store, cfg, agent, roots, profile_home, discovery_ok=ok)))
+
+    for agent, (res, rate_limits, active, parsed) in results:
+        for key in ("files_scanned", "files_updated", "events"):
+            stats[key] += res[key]
+        if not res["scanComplete"]:
+            stats["scanComplete"] = False
+        store.prune_stale_local_rate_limits(agent, active, parsed, authoritative=res["scanComplete"])
+        for rl_dict, rl_ts, source_file in rate_limits:
+            if agent in dir_stamps:
+                rl_dict = {**rl_dict, "_profileDirs": dir_stamps[agent]}
+            store.upsert_local_rate_limit(
+                key=f"{agent}:{rl_dict.get('limit_id') or 'codex'}",
+                agent=agent,
+                provider="openai",
+                payload_json=json.dumps(rl_dict),
+                observed_ms=rl_ts,
+                source_file=source_file,
+            )
+
+    # Profiles that are gone: prune only after clean enumeration, and only files confirmed missing
+    if profiles_ok:
+        for agent in store.get_indexed_agents(_CODEX_PROFILE_PREFIX):
+            if agent not in profiles:
+                keep: set[str] = set()
+                for sf in store.get_indexed_files(agent):
+                    st = safe_path_status(Path(sf))
+                    if st == "error":
+                        stats["scanComplete"] = False
+                    if st != "missing":
+                        keep.add(sf)
+                store.prune_missing_files(agent, keep)
+        # A profile with no indexed session file left has no local rate-limit reading either
+        store.prune_local_rate_limits_by_prefix(
+            _CODEX_PROFILE_PREFIX, set(store.get_indexed_agents(_CODEX_PROFILE_PREFIX))
+        )
+    return stats

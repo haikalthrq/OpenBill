@@ -16,6 +16,7 @@ const AGENT_NAMES = {
   ohmypi: "Oh-My-Pi",
 };
 const AGY_PROFILE_PREFIX = "agy:";
+const CODEX_PROFILE_PREFIX = "codex:";
 const FAMILY_SHADES = 5;
 const OTHER_COLOR = "var(--chart-other)";
 const TOP_MODELS = 5;
@@ -142,18 +143,20 @@ function modelColor(key) {
   return modelColorMap.get(key) ?? `var(--fam-${modelFamily(key)}-1)`;
 }
 
-// Isolated Antigravity profiles (`agy:<name>`) share the Google family, one shade each
+// Isolated profiles (`codex:<name>`, `agy:<name>`) share their provider family, one shade each
 let profileColorMap = new Map();
 
 function agentLabel(ag) {
   if (typeof ag !== "string") return "";
   if (ag.startsWith(AGY_PROFILE_PREFIX)) return `${AGENT_NAMES.agy} (${ag.slice(AGY_PROFILE_PREFIX.length)})`;
+  if (ag.startsWith(CODEX_PROFILE_PREFIX)) return `${AGENT_NAMES.codex} (${ag.slice(CODEX_PROFILE_PREFIX.length)})`;
   return Object.hasOwn(AGENT_NAMES, ag) ? AGENT_NAMES[ag] : ag;
 }
 
 function agentColor(ag) {
   if (typeof ag !== "string") return undefined;
   if (ag.startsWith(AGY_PROFILE_PREFIX)) return profileColorMap.get(ag) ?? "var(--fam-google-2)";
+  if (ag.startsWith(CODEX_PROFILE_PREFIX)) return profileColorMap.get(ag) ?? "var(--fam-openai-2)";
   return Object.hasOwn(AGENT_COLORS, ag) ? AGENT_COLORS[ag] : undefined;
 }
 
@@ -646,16 +649,22 @@ function renderAgentOptions(availableAgents) {
     || (state.quotasNode != null && state.quotasNode !== state.node);
   for (const card of (!staleQuotas && state.quotas?.providers) || []) {
     const agent = card?.agent;
-    if (typeof agent !== "string" || !agent.startsWith(AGY_PROFILE_PREFIX)) continue;
-    if (options.some((a) => a.key === agent)) continue;
+    if (typeof agent !== "string") continue;
+    const prefix = [CODEX_PROFILE_PREFIX, AGY_PROFILE_PREFIX].find((p) => agent.startsWith(p));
+    if (!prefix || options.some((a) => a.key === agent)) continue;
     const after = options.reduce(
-      (at, a, i) => (a.key === "agy" || a.key.startsWith(AGY_PROFILE_PREFIX) ? i : at),
+      (at, a, i) => (a.key === prefix.slice(0, -1) || a.key.startsWith(prefix) ? i : at),
       options.length - 1,
     );
     options.splice(after + 1, 0, { key: agent, name: agentLabel(agent) });
   }
-  const profiles = options.filter((a) => a.key.startsWith(AGY_PROFILE_PREFIX));
-  profileColorMap = new Map(profiles.map((a, i) => [a.key, `var(--fam-google-${(i % (FAMILY_SHADES - 1)) + 2})`]));
+  profileColorMap = new Map(
+    [[CODEX_PROFILE_PREFIX, "openai"], [AGY_PROFILE_PREFIX, "google"]].flatMap(([prefix, family]) =>
+      options
+        .filter((a) => a.key.startsWith(prefix))
+        .map((a, i) => [a.key, `var(--fam-${family}-${(i % (FAMILY_SHADES - 1)) + 2})`]),
+    ),
+  );
 
   // Keep the current choice selectable even when this response no longer lists it
   if (state.agent !== "all" && !options.some((a) => a.key === state.agent)) {
@@ -996,8 +1005,9 @@ function brandIcon(agent) {
 
 function quotaOrder(p) {
   const agent = String(p.agent);
-  const order = ["claude", "codex", "agy", "agy:", "opencode", "ohmypi"];
-  const at = order.indexOf(agent.startsWith(AGY_PROFILE_PREFIX) ? "agy:" : agent);
+  const order = ["claude", "codex", "codex:", "agy", "agy:", "opencode", "ohmypi"];
+  const prefix = [CODEX_PROFILE_PREFIX, AGY_PROFILE_PREFIX].find((x) => agent.startsWith(x));
+  const at = order.indexOf(prefix ?? agent);
   const role = ROLE_ORDER.indexOf(String(p.nodeRole).toLowerCase());
   return (at < 0 ? order.length : at) * 10 + (role < 0 ? ROLE_ORDER.length : role);
 }
@@ -1152,9 +1162,8 @@ function isLiveSource(source) {
 
 function normalizeMergeAgent(agent) {
   const raw = String(agent ?? "").trim();
-  if (raw.startsWith(AGY_PROFILE_PREFIX)) {
-    return `${AGY_PROFILE_PREFIX}${raw.slice(AGY_PROFILE_PREFIX.length).trim()}`;
-  }
+  const prefix = [CODEX_PROFILE_PREFIX, AGY_PROFILE_PREFIX].find((p) => raw.startsWith(p));
+  if (prefix) return `${prefix}${raw.slice(prefix.length).trim()}`;
   return raw.toLowerCase();
 }
 
@@ -1753,7 +1762,8 @@ function quotaUsageCell(p, nodeById, now = Date.now()) {
 /** Where the identity came from: plan auth mode, isolated profile or WSL distro. */
 function authSourceTag(p) {
   const agent = String(p.agent ?? "");
-  if (agent.startsWith(AGY_PROFILE_PREFIX)) return `Profile ${agent.slice(AGY_PROFILE_PREFIX.length)}`;
+  const prefix = [CODEX_PROFILE_PREFIX, AGY_PROFILE_PREFIX].find((x) => agent.startsWith(x));
+  if (prefix) return `Profile ${agent.slice(prefix.length)}`;
   if (String(p.nodeRole).toLowerCase() === "wsl") return firstNonEmpty(p.account?.source, p.nodeName, "WSL");
   return firstNonEmpty(p.account?.authMode);
 }
@@ -1997,6 +2007,7 @@ function isIdleRow(p) {
   const ws = p.windowStats || {};
   if (p.billingKind === "api") return !finiteNum(ws.last30dTurns) && !p.refreshing;
   return !String(p.agent).startsWith(AGY_PROFILE_PREFIX)
+    && !String(p.agent).startsWith(CODEX_PROFILE_PREFIX)
     && !p.fiveHour?.available && !p.weekly?.available
     && !p.account && !p.staleError && !p.refreshing
     && !finiteNum(ws.last30dTurns) && !finiteNum(ws.last7dTurns);

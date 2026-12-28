@@ -14,8 +14,8 @@ from typing import Any
 from openbill.aggregator import _SSL_CTX
 from openbill.config import OpenBillConfig
 from openbill.parsers import sync_all_agents
-from openbill.parsers.antigravity import agy_profile_agent_id, discover_agy_profiles
 from openbill.parsers.base import SCHEMA_VERSION
+from openbill.parsers.codex import discover_all_profile_agents
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint
 from openbill.quotas import QuotaManager
 from openbill.storage import UsageStore
@@ -42,10 +42,10 @@ def post_ingest_payload(url: str, token: str, payload: dict[str, Any], timeout: 
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def _agy_profile_signature(store: UsageStore, cfg: OpenBillConfig) -> int:
-    """Fingerprint of local `agy:*` profiles (on disk and with events); 0 when there are none."""
-    on_disk = sorted(agy_profile_agent_id(name) for name, _ in discover_agy_profiles(cfg))
-    with_events = store.get_event_agents("agy:")
+def _profile_signature(store: UsageStore, cfg: OpenBillConfig) -> int:
+    """Fingerprint of local `agy:*`/`codex:*` profiles (on disk and with events); 0 when there are none."""
+    on_disk = sorted(discover_all_profile_agents(cfg))
+    with_events = store.get_event_agents("agy:") + store.get_event_agents("codex:")
     if not on_disk and not with_events:
         return 0
     digest = hashlib.sha256(json.dumps([on_disk, with_events]).encode("utf-8")).digest()
@@ -135,7 +135,7 @@ def push_once(
     reconcile_key = f"{target_url}::reconcile_gen::{cfg.node_id}"
     pending_key = f"{target_url}::agy_profiles_pending"
 
-    signature = _agy_profile_signature(store, cfg)
+    signature = _profile_signature(store, cfg)
     ver_sig = _version_signature(cfg)
     local_total_count = store.count_events()
     local_reconcile_gen = store.get_reconcile_gen("local")

@@ -38,11 +38,10 @@ from openbill.pacing import (
 )
 from openbill.parsers import sync_all_agents
 from openbill.parsers.antigravity import (
-    agy_profile_agent_id,
-    discover_agy_profiles,
     format_agent_label,
-    is_agy_profile_agent,
+    is_profile_agent,
 )
+from openbill.parsers.codex import discover_all_profile_agents
 from openbill.quotas import QuotaManager, _iso_from_ms
 from openbill.storage import UsageStore
 from openbill.wsl import sync_wsl_nodes
@@ -391,7 +390,7 @@ class HubAggregator:
                     "profileAgents": [
                         p["key"]
                         for p in advertised
-                        if isinstance(p, dict) and is_agy_profile_agent(p.get("key"))
+                        if isinstance(p, dict) and is_profile_agent(p.get("key"))
                     ]
                     if isinstance(advertised, list)
                     else None,
@@ -635,7 +634,7 @@ class HubAggregator:
         return nodes, all_events, quota_reports
 
     def _prune_removed_profiles(self, res: dict[str, Any]) -> dict[str, Any]:
-        """Drop `agy:*` cards that a later-started events fetch no longer advertises."""
+        """Drop `codex:*` / `agy:*` cards that a later-started events fetch no longer advertises."""
         report = res["quotas"]
         with self._remote_lock:
             latest = self._remote_cache.get(res["id"]) or {}
@@ -645,7 +644,7 @@ class HubAggregator:
         return {
             **report,
             "providers": [
-                p for p in _providers_of(report) if not is_agy_profile_agent(p["agent"]) or p["agent"] in advertised
+                p for p in _providers_of(report) if not is_profile_agent(p["agent"]) or p["agent"] in advertised
             ],
         }
 
@@ -677,7 +676,7 @@ class HubAggregator:
             else:
                 agents.update(advertised)
         agents.update(
-            p["agent"] for r in reports for p in _providers_of(r) if is_agy_profile_agent(p["agent"])
+            p["agent"] for r in reports for p in _providers_of(r) if is_profile_agent(p["agent"])
         )
         return agents
 
@@ -758,13 +757,16 @@ class HubAggregator:
             remote_topology,
         )
 
+        # Idle local profiles change no events, so they need their own place in the cache key
+        local_profiles = tuple(sorted(discover_all_profile_agents(self.cfg)))
+
         def membership() -> tuple[str, ...]:
             return tuple(sorted(self._quota_profile_agents()))
 
         if not force and not include_quotas:
             self.ensure_local_synced(force=False, blocking=False)
             with self._dash_cache_lock:
-                hit = self._dash_cache.get((*cache_key, membership()))
+                hit = self._dash_cache.get((*cache_key, local_profiles, membership()))
                 if hit and (time.monotonic() - hit[0]) < 20.0:
                     return hit[1]
 
@@ -849,12 +851,13 @@ class HubAggregator:
         )
 
         # Dropdown options ignore the agent filter so picking one profile never hides others
-        profile_agents = {agy_profile_agent_id(n) for n, _ in discover_agy_profiles(self.cfg)}
-        profile_agents.update(e["agent"] for e in all_events if is_agy_profile_agent(e["agent"]))
+        profile_agents = set(local_profiles)
+        profile_agents.update(e["agent"] for e in all_events if is_profile_agent(e["agent"]))
         profile_agents.update(members)
         agent_keys = list(SUPPORTED_AGENTS)
-        after_agy = agent_keys.index("agy") + 1
-        agent_keys[after_agy:after_agy] = sorted(profile_agents)
+        for base in ("codex", "agy"):
+            at = agent_keys.index(base) + 1
+            agent_keys[at:at] = sorted(a for a in profile_agents if a.startswith(f"{base}:"))
         available_agents = [{"key": k, "name": format_agent_label(k)} for k in agent_keys]
 
         by_model = _aggregate_groups(pre_model_scoped, "model")
@@ -942,7 +945,7 @@ class HubAggregator:
             "settings": self.cfg.to_public_dict(),
         }
         if not include_quotas and not self._events_outdated(event_versions):
-            full_cache_key = (*cache_key, members)
+            full_cache_key = (*cache_key, local_profiles, members)
             with self._dash_cache_lock:
                 if len(self._dash_cache) >= 24:
                     oldest_key = min(self._dash_cache, key=lambda k: self._dash_cache[k][0])

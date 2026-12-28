@@ -367,7 +367,7 @@ class TestQuotaHistoryEndToEnd(unittest.TestCase):
         cfg = OpenBillConfig(
             node_id="hub", node_name="Hub", node_role="hub", host="127.0.0.1", port=0,
             ingest_token="synthetic-ingest-token", live_probes_enabled=False, wsl_enabled=False,
-            agy_profiles_enabled=False,
+            agy_profiles_enabled=False, codex_profiles_enabled=False,
             cache_db_path=str(Path(td.name) / "hub.db"), config_path=str(Path(td.name) / "hub.json"),
         )
         self.srv = create_server(cfg, mode="hub", auto_sync=False)
@@ -534,7 +534,7 @@ class TestPushedQuotaAcquisitionTime(unittest.TestCase):
     def test_events_only_push_preserves_quota_time_on_cards(self) -> None:
         cfg = OpenBillConfig(
             node_id="hub", node_name="Hub", node_role="hub", host="127.0.0.1", port=0,
-            live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False,
+            live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False,
             cache_db_path=str(self.db), config_path=str(Path(self._td.name) / "hub.json"),
         )
         srv = create_server(cfg, mode="hub", auto_sync=False)
