@@ -7,6 +7,7 @@ inside WSL and without waking stopped WSL VMs during periodic background syncs.
 
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 import os
 import platform
@@ -18,7 +19,13 @@ from pathlib import Path
 from typing import Any
 
 from openbill.config import OpenBillConfig
-from openbill.parsers.antigravity import parse_antigravity_transcript
+from openbill.parsers.antigravity import (
+    parse_antigravity_transcript,
+    read_transcript_lineage_key,
+    resolve_forked_transcript_steps,
+)
+from openbill.parsers.base import SCHEMA_VERSION, safe_list_antigravity_transcripts, safe_path_status
+from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint
 from openbill.quotas import (
     AGENT_LABELS,
     AGY_PROBE_LOCK,
@@ -114,17 +121,23 @@ def _run_wsl(args: list[str], timeout: float = 8.0) -> subprocess.CompletedProce
         raise
 
 
-def list_installed_wsl_distros() -> list[str]:
-    """List installed non-Docker WSL distros without starting any stopped VM."""
+def list_installed_wsl_distros_checked() -> tuple[list[str], bool]:
+    """List installed non-Docker WSL distros, distinguishing enumeration error from empty list."""
     if platform.system().lower() != "windows":
-        return []
+        return [], True
     try:
         res = _run_wsl(["-l", "-q"], timeout=5.0)
     except Exception:
-        return []
+        return [], False
     if res.returncode != 0:
-        return []
-    return _parse_distro_lines(_decode_wsl_output(res.stdout))
+        return [], False
+    return _parse_distro_lines(_decode_wsl_output(res.stdout)), True
+
+
+def list_installed_wsl_distros() -> list[str]:
+    """List installed non-Docker WSL distros without starting any stopped VM."""
+    distros, _ = list_installed_wsl_distros_checked()
+    return distros
 
 
 def list_running_wsl_distros() -> set[str]:
@@ -140,12 +153,17 @@ def list_running_wsl_distros() -> set[str]:
     return set(_parse_distro_lines(_decode_wsl_output(res.stdout)))
 
 
-def target_wsl_distros(cfg: OpenBillConfig) -> list[str]:
+def target_wsl_distros_checked(cfg: OpenBillConfig) -> tuple[list[str], bool]:
     if platform.system().lower() != "windows" or not cfg.wsl_enabled:
-        return []
+        return [], True
     if cfg.wsl_distros:
-        return [d.strip() for d in cfg.wsl_distros if d and d.strip()]
-    return list_installed_wsl_distros()
+        return [d.strip() for d in cfg.wsl_distros if d and d.strip()], True
+    return list_installed_wsl_distros_checked()
+
+
+def target_wsl_distros(cfg: OpenBillConfig) -> list[str]:
+    distros, _ = target_wsl_distros_checked(cfg)
+    return distros
 
 
 def wsl_node_id(distro: str) -> str:
@@ -153,41 +171,74 @@ def wsl_node_id(distro: str) -> str:
     return f"wsl-{slug}"
 
 
-def discover_wsl_brain_dirs(distro: str) -> tuple[str, list[Path]]:
-    """Find Antigravity brain directories inside a running WSL distro via UNC path."""
+def discover_wsl_brain_dirs_checked(distro: str) -> tuple[str, list[Path], bool]:
+    """Find Antigravity brain directories inside a running WSL distro with explicit error propagation.
+
+    Returns `(linux_user, brain_dirs, discovery_complete)`. Any `PermissionError`/OSError on a
+    home root, user directory, or brain candidate sets `discovery_complete = False` rather than
+    passing an unrelated user directory as a fake brain directory.
+    """
     home_roots = (
         Path(f"\\\\wsl.localhost\\{distro}\\home"),
         Path(f"\\\\wsl$\\{distro}\\home"),
     )
     linux_user = ""
     found: list[Path] = []
+    complete = True
+    any_root_checked = False
     for home_root in home_roots:
-        try:
-            if not home_root.is_dir():
-                continue
-            children = sorted(p for p in home_root.iterdir() if p.is_dir() and not p.name.startswith("."))
-        except OSError:
+        h_status = safe_path_status(home_root)
+        if h_status == "error":
+            complete = False
             continue
+        if h_status != "dir":
+            continue
+        any_root_checked = True
+        try:
+            with os.scandir(home_root) as it:
+                entries = list(it)
+        except OSError:
+            complete = False
+            continue
+        children: list[Path] = []
+        for e in sorted(entries, key=lambda de: de.name):
+            if e.name.startswith("."):
+                continue
+            p = Path(e.path)
+            c_st = safe_path_status(p)
+            if c_st == "dir":
+                children.append(p)
+            elif c_st == "error":
+                complete = False
         for user_dir in children:
             for rel in (
                 Path(".gemini") / "antigravity-cli" / "brain",
                 Path(".gemini") / "antigravity" / "brain",
             ):
                 cand = user_dir / rel
-                try:
-                    if cand.is_dir():
-                        if not linux_user:
-                            linux_user = user_dir.name
-                        if cand not in found:
-                            found.append(cand)
-                except OSError:
-                    continue
+                st = safe_path_status(cand)
+                if st == "dir":
+                    if not linux_user:
+                        linux_user = user_dir.name
+                    if cand not in found:
+                        found.append(cand)
+                elif st == "error":
+                    complete = False
         if found:
             break
         if not linux_user and children:
             linux_user = children[0].name
             break
+    return linux_user, found, (complete and any_root_checked)
+
+
+def discover_wsl_brain_dirs(distro: str) -> tuple[str, list[Path]]:
+    """Find Antigravity brain directories inside a running WSL distro via UNC path."""
+    linux_user, found, _ = discover_wsl_brain_dirs_checked(distro)
     return linux_user, found
+
+
+_DEFAULT_DISCOVER_WSL_BRAIN_DIRS = discover_wsl_brain_dirs
 
 
 def find_wsl_agy_binary(distro: str, linux_user: str = "") -> str | None:
@@ -228,7 +279,6 @@ def probe_wsl_agy_quota(
     if agy_bin:
         args = ["-d", distro, "--exec", agy_bin, "usage", "--json"]
     else:
-        # Quote-free fallback when agy is installed in a custom PATH directory
         args = ["-d", distro, "--exec", "/bin/bash", "-lc", "exec agy usage --json"]
     with AGY_PROBE_LOCK:
         res = _run_wsl(args, timeout=timeout)
@@ -283,13 +333,16 @@ def _build_wsl_quota_payload(
 
     window_stats = {
         "last5hTurns": int(w5.get("turns") or 0),
+        "last5hUnpricedTurns": int(w5.get("unpriced_turns") or 0),
         "last5hTokens": _sum_tok(w5),
         "last5hCostUsd": round(float(w5.get("cost_usd") or 0.0), 4),
         "last7dTurns": int(w7.get("turns") or 0),
+        "last7dUnpricedTurns": int(w7.get("unpriced_turns") or 0),
         "last7dTokens": _sum_tok(w7),
         "last7dCostUsd": round(float(w7.get("cost_usd") or 0.0), 4),
         "apiScope": "30d" if int(w30.get("turns") or 0) > 0 else "all",
         "last30dTurns": int(w30.get("turns") or 0),
+        "last30dUnpricedTurns": int(w30.get("unpriced_turns") or 0),
         "last30dTokens": _sum_tok(w30),
         "last30dCostUsd": round(float(w30.get("cost_usd") or 0.0), 4),
         "activeProviders": ["google"],
@@ -300,6 +353,8 @@ def _build_wsl_quota_payload(
 
     fallback_label = (custom_label or "").strip() or (f"WSL {distro} ({linux_user})" if linux_user else f"WSL {distro}")
     fallback_account = {"label": fallback_label, "plan": "Antigravity", "source": f"WSL {distro}"}
+    obs_iso = _iso_from_ms(live_fetched_ms)
+    now_iso = _iso_from_ms(now_ms)
 
     if live_data:
         provider_row = {
@@ -309,8 +364,8 @@ def _build_wsl_quota_payload(
             "nodeId": node_id,
             "nodeName": node_name,
             "nodeRole": "wsl",
-            "billingKind": "quota",
-            "source": "live-cli",
+            "billingKind": "subscription",
+            "source": "live_cli",
             "plan": live_data.get("plan") or "Antigravity",
             "account": live_data.get("account") or fallback_account,
             "fiveHour": live_data.get("fiveHour") or closed_window(),
@@ -318,10 +373,12 @@ def _build_wsl_quota_payload(
             "extra": live_data.get("extra") or [],
             "groups": live_data.get("groups") or [],
             "windowStats": window_stats,
+            "windowStatsAt": now_iso,
             "note": None,
             "error": last_error,
             "refreshing": False,
-            "fetchedAt": _iso_from_ms(live_fetched_ms),
+            "observedAt": obs_iso,
+            "fetchedAt": obs_iso,
         }
     else:
         provider_row = {
@@ -331,8 +388,8 @@ def _build_wsl_quota_payload(
             "nodeId": node_id,
             "nodeName": node_name,
             "nodeRole": "wsl",
-            "billingKind": "quota",
-            "source": "local-est",
+            "billingKind": "subscription",
+            "source": "estimated",
             "plan": "Antigravity",
             "account": fallback_account,
             "fiveHour": closed_window(),
@@ -340,10 +397,12 @@ def _build_wsl_quota_payload(
             "extra": [],
             "groups": [],
             "windowStats": window_stats,
+            "windowStatsAt": now_iso,
             "note": f"WSL {distro} transcript estimate (no live quota reading yet)",
             "error": last_error,
             "refreshing": False,
-            "fetchedAt": _iso_from_ms(live_fetched_ms),
+            "observedAt": obs_iso,
+            "fetchedAt": obs_iso,
         }
 
     return {
@@ -369,13 +428,30 @@ def sync_wsl_nodes(
 
     Anti-wake guarantee: unless `wake_wsl=True`, stopped WSL distros are NEVER touched so
     WSL2 VMs stay completely asleep with zero RAM overhead.
+    Source-scoped transactional reconciliation ensures truncated, forked, or deleted WSL
+    transcripts never leave stale or orphaned rows behind.
     """
-    distros = target_wsl_distros(cfg)
+    distros, enum_ok = target_wsl_distros_checked(cfg)
+    if not enum_ok:
+        return [
+            {
+                "nodeId": "wsl",
+                "nodeName": "WSL",
+                "distro": "",
+                "running": True,
+                "skippedWake": False,
+                "scanComplete": False,
+                "enumerationError": True,
+                "filesUpdated": 0,
+                "eventsSynced": 0,
+            }
+        ]
     if not distros:
         return []
 
     running = list_running_wsl_distros()
     now_ms = int(time.time() * 1000)
+    pricing_tag = f"{PRICING_VERSION}:{custom_pricing_fingerprint(cfg.custom_pricing)}"
     results: list[dict[str, Any]] = []
 
     for distro in distros:
@@ -397,52 +473,159 @@ def sync_wsl_nodes(
             )
             continue
 
-        linux_user, brain_dirs = discover_wsl_brain_dirs(distro)
+        if discover_wsl_brain_dirs is _DEFAULT_DISCOVER_WSL_BRAIN_DIRS:
+            linux_user, brain_dirs, discover_ok = discover_wsl_brain_dirs_checked(distro)
+        else:
+            linux_user, brain_dirs = discover_wsl_brain_dirs(distro)
+            discover_ok = bool(brain_dirs)
         index_agent = f"wsl:{nid}:agy"
-        indexed = store.get_indexed_files(index_agent)
-        files_updated = 0
-        new_events: list[dict[str, Any]] = []
+        indexed = store.get_indexed_files_meta(index_agent)
         active_files: set[str] = set()
+        scan_complete = discover_ok and bool(brain_dirs)
+        read_errors = 0
+
+        discovered: list[tuple[Path, str, os.stat_result, str, bool]] = []
+        lineage_groups: dict[str, list[Path]] = defaultdict(list)
+        quarantined_lkeys: set[str] = set()
+        unknown_lineage_error = not discover_ok
 
         for root in brain_dirs:
-            try:
-                paths = list(root.glob("*/.system_generated/logs/transcript.jsonl"))
-            except OSError:
-                continue
+            paths, root_ok = safe_list_antigravity_transcripts(root)
+            if not root_ok:
+                scan_complete = False
+                unknown_lineage_error = True
             for path in paths:
                 sf = str(path)
                 active_files.add(sf)
+                prev = indexed.get(sf)
+                cached_lkey = (prev.get("lineage_key") or "") if prev is not None else ""
                 try:
                     st = path.stat()
                 except OSError:
+                    read_errors += 1
+                    if cached_lkey:
+                        quarantined_lkeys.add(cached_lkey)
+                    else:
+                        unknown_lineage_error = True
                     continue
-                prev = indexed.get(sf)
-                if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+                unchanged = bool(
+                    prev is not None
+                    and prev["mtime_ns"] == st.st_mtime_ns
+                    and prev["size_bytes"] == st.st_size
+                    and prev["schema_version"] == SCHEMA_VERSION
+                    and prev["pricing_version"] == pricing_tag
+                )
+                if unchanged and prev is not None:
+                    lkey = cached_lkey
+                else:
+                    try:
+                        lkey = read_transcript_lineage_key(path, raise_on_error=True)
+                    except OSError:
+                        read_errors += 1
+                        if cached_lkey:
+                            quarantined_lkeys.add(cached_lkey)
+                        else:
+                            unknown_lineage_error = True
+                        continue
+                if lkey:
+                    lineage_groups[lkey].append(path)
+                discovered.append((path, sf, st, lkey, unchanged))
+
+        shared_by_sf: dict[str, set[tuple[int, Any, str, str]]] = {}
+        force_resync_sfs: set[str] = set()
+        aborted_lineage_sfs: set[str] = set()
+        if unknown_lineage_error:
+            aborted_lineage_sfs.update(sf for _, sf, _, _, _ in discovered)
+        else:
+            for _, sf, _, lkey, _ in discovered:
+                if lkey and lkey in quarantined_lkeys:
+                    aborted_lineage_sfs.add(sf)
+            for lkey, group_paths in lineage_groups.items():
+                if lkey in quarantined_lkeys or len(group_paths) < 2:
                     continue
-                parsed = parse_antigravity_transcript(path, cfg.projects_roots, cfg.custom_pricing)
-                for ev in parsed:
-                    new_events.append(
-                        {
-                            "event_id": f"{nid}:{ev.event_id}",
-                            "agent": ev.agent,
-                            "provider": ev.provider,
-                            "model": ev.model,
-                            "project_key": ev.project_key,
-                            "project_name": ev.project_name,
-                            "session_id": ev.session_id,
-                            "ts_ms": ev.ts_ms,
-                            "input_tokens": ev.input_tokens,
-                            "cache_read_tokens": ev.cache_read_tokens,
-                            "cache_write_tokens": ev.cache_write_tokens,
-                            "output_tokens": ev.output_tokens,
-                            "reasoning_tokens": ev.reasoning_tokens,
-                            "cost_usd": ev.cost_usd,
-                            "cost_source": ev.cost_source,
-                            "billing_mode": ev.billing_mode,
-                        }
-                    )
-                store.upsert_indexed_file(index_agent, sf, st.st_mtime_ns, st.st_size, now_ms)
-                files_updated += 1
+                group_sfs = {str(p) for p in group_paths}
+                if any(not unchanged for _, sf, _, _, unchanged in discovered if sf in group_sfs):
+                    try:
+                        shared_by_sf.update(resolve_forked_transcript_steps(group_paths))
+                    except OSError:
+                        read_errors += 1
+                        aborted_lineage_sfs.update(group_sfs)
+                        continue
+                    force_resync_sfs.update(group_sfs)
+
+        file_entries_by_lkey: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        failed_lkeys: set[str] = set()
+        standalone_entries: list[dict[str, Any]] = []
+        for path, sf, st, lkey, unchanged in discovered:
+            if sf in aborted_lineage_sfs:
+                continue
+            if unchanged and sf not in force_resync_sfs:
+                continue
+            in_group = bool(lkey and sf in force_resync_sfs)
+            if in_group and lkey in failed_lkeys:
+                continue
+            try:
+                parsed = parse_antigravity_transcript(
+                    path,
+                    cfg.projects_roots,
+                    cfg.custom_pricing,
+                    shared_step_fps=shared_by_sf.get(sf),
+                    raise_on_error=True,
+                )
+            except OSError:
+                read_errors += 1
+                if in_group:
+                    failed_lkeys.add(lkey)
+                continue
+            ev_dicts = [
+                {
+                    "event_id": f"{nid}:{ev.event_id}",
+                    "agent": ev.agent,
+                    "provider": ev.provider,
+                    "model": ev.model,
+                    "project_key": ev.project_key,
+                    "project_name": ev.project_name,
+                    "session_id": ev.session_id,
+                    "ts_ms": ev.ts_ms,
+                    "input_tokens": ev.input_tokens,
+                    "cache_read_tokens": ev.cache_read_tokens,
+                    "cache_write_tokens": ev.cache_write_tokens,
+                    "output_tokens": ev.output_tokens,
+                    "reasoning_tokens": ev.reasoning_tokens,
+                    "cost_usd": ev.cost_usd,
+                    "cost_source": ev.cost_source,
+                    "billing_mode": ev.billing_mode,
+                    "request_id": ev.request_id,
+                    "source_id": ev.source_id,
+                    "cache_write_5m_tokens": ev.cache_write_5m_tokens,
+                    "cache_write_1h_tokens": ev.cache_write_1h_tokens,
+                    "pricing_version": ev.pricing_version,
+                    "schema_version": ev.schema_version,
+                    "data_quality_flags": ev.data_quality_flags,
+                    "rank_score": ev.rank_score,
+                }
+                for ev in parsed
+            ]
+            entry = {
+                "source_file": sf,
+                "mtime_ns": st.st_mtime_ns,
+                "size_bytes": st.st_size,
+                "events": ev_dicts,
+                "schema_version": SCHEMA_VERSION,
+                "pricing_version": pricing_tag,
+                "lineage_key": lkey,
+            }
+            if in_group:
+                file_entries_by_lkey[lkey].append(entry)
+            else:
+                standalone_entries.append(entry)
+
+        file_entries = list(standalone_entries)
+        for lkey, entries in file_entries_by_lkey.items():
+            if lkey not in failed_lkeys:
+                file_entries.extend(entries)
+
+        authoritative_scan = scan_complete and read_errors == 0
 
         # Probe WSL agy quota with 5m TTL cache in SQLite quota_cache
         cache_key = f"{nid}:agy"
@@ -485,19 +668,24 @@ def sync_wsl_nodes(
             except Exception as exc:
                 last_error = f"WSL probe failed: {str(exc)[:120]}"
 
-        # Only register node when WSL actually has agy transcripts or live quota data
         existing_nodes = {n["node_id"]: n for n in store.get_pushed_nodes()}
-        has_any_data = bool(new_events or active_files or live_data or nid in existing_nodes)
+        has_any_data = bool(file_entries or active_files or live_data or nid in existing_nodes)
+        events_synced = 0
+        pruned_files = 0
         if has_any_data:
-            # Persist new events first so burn stats include them
-            if new_events:
-                store.ingest_pushed_batch(
+            # Atomically persist updated files + indexed_files + pruned stale files BEFORE computing window_stats.
+            # Pass `active_files` ONLY on a 100% authoritative scan (zero directory/file errors) so partial
+            # reads never wipe valid legacy cached events.
+            if file_entries or authoritative_scan:
+                events_synced, pruned_files = store.replace_pushed_files_batch(
                     node_id=nid,
                     node_name=nname,
                     node_role="wsl",
-                    events=new_events,
-                    quotas_json=None,
+                    index_agent=index_agent,
+                    entries=file_entries,
+                    active_files=active_files if authoritative_scan else None,
                     pushed_ms=now_ms,
+                    quotas_json=None,
                 )
             quota_payload = _build_wsl_quota_payload(
                 store,
@@ -529,8 +717,10 @@ def sync_wsl_nodes(
                 "skippedWake": False,
                 "hasData": has_any_data,
                 "filesScanned": len(active_files),
-                "filesUpdated": files_updated,
-                "eventsSynced": len(new_events),
+                "filesUpdated": len(file_entries),
+                "filesPruned": pruned_files,
+                "eventsSynced": events_synced,
+                "scanComplete": authoritative_scan,
                 "quotaRefreshed": quota_refreshed,
             }
         )

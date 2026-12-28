@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import threading
 import time
@@ -61,6 +62,16 @@ def _check_bearer(headers: Any, expected_token: str, *, allow_empty: bool = True
         return False
     provided = auth[7:].strip()
     return hmac.compare_digest(provided, expected_token)
+
+
+def _sanitize_nonfinite(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_nonfinite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_nonfinite(v) for v in obj]
+    return obj
 
 
 class OpenBillServer(ThreadingHTTPServer):
@@ -127,7 +138,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
         return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
 
     def _send_json(self, data: Any, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
-        raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(data, separators=(",", ":"), allow_nan=False).encode("utf-8")
         use_gzip = len(raw) >= 1024 and self._accepts_gzip()
         body = gzip.compress(raw, compresslevel=5) if use_gzip else raw
         self.send_response(status)
@@ -286,6 +297,7 @@ class OpenBillHandler(BaseHTTPRequestHandler):
                 model_filter=q1("model", "all"),
                 search=q1("q", ""),
                 tz_offset_min=_safe_int(q1("tz"), 0) or 0,
+                tz_name=q1("tzName", "") or None,
                 force=_safe_bool(q1("refresh"), False),
                 include_quotas=_safe_bool(q1("includeQuotas"), False),
             )
@@ -314,7 +326,18 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             rng = q1("range", "30d")
             agent = q1("agent", "all")
             model = q1("model", "all")
-            csv_text = self.server.hub.build_csv(node_filter=node, rng=rng, agent_filter=agent, model_filter=model)
+            search = q1("q", "")
+            tz_offset = _safe_int(q1("tz"), 0) or 0
+            tz_name = q1("tzName", "") or None
+            csv_text = self.server.hub.build_csv(
+                node_filter=node,
+                rng=rng,
+                agent_filter=agent,
+                model_filter=model,
+                search=search,
+                tz_offset_min=tz_offset,
+                tz_name=tz_name,
+            )
             fname = f"openbill-{node}-{rng}.csv"
             self._send_bytes(
                 csv_text.encode("utf-8"),
@@ -374,21 +397,74 @@ class OpenBillHandler(BaseHTTPRequestHandler):
                 return
             node_name = str(body.get("nodeName") or node_id).strip()[:120]
             node_role = str(body.get("nodeRole") or "pc").strip().lower()[:24]
-            events = body.get("events") if isinstance(body.get("events"), list) else []
+            raw_replace = body.get("replaceAll", False)
+            if not isinstance(raw_replace, bool):
+                self._send_json({"error": "invalid_replace_all"}, status=400)
+                return
+            has_commit_key = "commitBatch" in body
+            raw_commit = body.get("commitBatch", False)
+            if not isinstance(raw_commit, bool):
+                self._send_json({"error": "invalid_commit_batch"}, status=400)
+                return
+            has_batch_key = "replaceBatchId" in body
+            raw_batch_id = body.get("replaceBatchId")
+            batch_id: str | None = None
+            if raw_batch_id is not None:
+                if not isinstance(raw_batch_id, str) or not raw_batch_id.strip() or len(raw_batch_id.strip()) > 128:
+                    self._send_json({"error": "invalid_replace_batch_id"}, status=400)
+                    return
+                batch_id = raw_batch_id.strip()
+            if (raw_replace or batch_id is not None) and "events" not in body:
+                self._send_json({"error": "missing_events_in_replacement"}, status=400)
+                return
+            raw_events = body.get("events", [])
+            if not isinstance(raw_events, list):
+                self._send_json({"error": "invalid_events"}, status=400)
+                return
+            has_expected_key = "expectedRows" in body
+            raw_expected = body.get("expectedRows")
+            expected_rows: int | None = None
+            if raw_expected is not None:
+                if isinstance(raw_expected, bool) or not isinstance(raw_expected, int) or raw_expected < 0:
+                    self._send_json({"error": "invalid_expected_rows"}, status=400)
+                    return
+                expected_rows = raw_expected
+            staged_fields_present = has_commit_key or has_expected_key or (has_batch_key and batch_id is None)
+            if (staged_fields_present or raw_commit or expected_rows is not None) and batch_id is None:
+                self._send_json({"error": "staged_commit_requires_replace_batch_id"}, status=400)
+                return
+
             quotas_obj = body.get("quotas")
-            quotas_json = json.dumps(quotas_obj, separators=(",", ":")) if isinstance(quotas_obj, dict) else None
-            count = self.server.store.ingest_pushed_batch(
-                node_id=node_id,
-                node_name=node_name,
-                node_role=node_role,
-                pushed_ms=int(time.time() * 1000),
-                events=events,
-                quotas_json=quotas_json,
-                replace_all=bool(body.get("replaceAll", False)),
-            )
+            quotas_json: str | None = None
+            sanitized_quotas: dict[str, Any] | None = None
             if isinstance(quotas_obj, dict):
-                self._record_pushed_quota_history(quotas_obj, node_id, node_name, node_role)
-            self._send_json({"ok": True, "nodeId": node_id, "ingested": count})
+                sanitized_quotas = _sanitize_nonfinite(quotas_obj)
+                quotas_json = json.dumps(sanitized_quotas, separators=(",", ":"), allow_nan=False)
+            staged_kwargs: dict[str, Any] = {}
+            if has_batch_key:
+                staged_kwargs["replace_batch_id"] = batch_id
+            if has_commit_key:
+                staged_kwargs["commit_batch"] = raw_commit
+            if has_expected_key and (expected_rows is not None or batch_id is None):
+                staged_kwargs["expected_rows"] = expected_rows
+            try:
+                stats = self.server.store.ingest_pushed_batch_detailed(
+                    node_id=node_id,
+                    node_name=node_name,
+                    node_role=node_role,
+                    pushed_ms=int(time.time() * 1000),
+                    events=raw_events,
+                    quotas_json=quotas_json,
+                    replace_all=raw_replace,
+                    staged_fields_present=staged_fields_present,
+                    **staged_kwargs,
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            if isinstance(sanitized_quotas, dict):
+                self._record_pushed_quota_history(sanitized_quotas, node_id, node_name, node_role)
+            self._send_json({"ok": True, "nodeId": node_id, **stats})
             return
 
         if self.server.mode == "collector":

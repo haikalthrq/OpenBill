@@ -8,12 +8,15 @@ import json
 import time
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any
 
 from openbill.aggregator import _SSL_CTX
 from openbill.config import OpenBillConfig
 from openbill.parsers import sync_all_agents
 from openbill.parsers.antigravity import agy_profile_agent_id, discover_agy_profiles
+from openbill.parsers.base import SCHEMA_VERSION
+from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint
 from openbill.quotas import QuotaManager
 from openbill.storage import UsageStore
 from openbill.wsl import sync_wsl_nodes
@@ -32,7 +35,7 @@ def post_ingest_payload(url: str, token: str, payload: dict[str, Any], timeout: 
         "Content-Encoding": "gzip",
         "Accept": "application/json",
         "Authorization": f"Bearer {token}",
-        "User-Agent": "OpenBill/0.1",
+        "User-Agent": "OpenBill/0.2",
     }
     req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
@@ -49,6 +52,55 @@ def _agy_profile_signature(store: UsageStore, cfg: OpenBillConfig) -> int:
     return int.from_bytes(digest[:7], "big")  # fits SQLite's signed 64-bit INTEGER
 
 
+def _version_signature(cfg: OpenBillConfig) -> int:
+    """Fingerprint of schema version + pricing catalog version + custom pricing overrides."""
+    payload = f"{SCHEMA_VERSION}|{PRICING_VERSION}|{custom_pricing_fingerprint(cfg.custom_pricing)}"
+    digest = hashlib.sha256(payload.encode("utf-8")).digest()
+    return int.from_bytes(digest[:7], "big")
+
+
+def _get_node_watermark(store: UsageStore, target_url: str, node_id: str) -> int:
+    """Read node-scoped watermark, falling back to legacy URL-only watermark on first upgrade."""
+    scoped_key = f"{target_url}::node::{node_id}"
+    wm = store.get_push_watermark(scoped_key)
+    if wm > 0:
+        return wm
+    return store.get_push_watermark(target_url)
+
+
+def _verify_ingest_ack(
+    res: dict[str, Any],
+    *,
+    expected_node_id: str | None = None,
+    is_staged_commit: bool = False,
+    expected_rows: int | None = None,
+) -> None:
+    if not isinstance(res, dict) or res.get("ok") is not True:
+        raise RuntimeError(f"ingest_rejected_response: {res!r}")
+    if expected_node_id is not None:
+        ack_node = res.get("nodeId")
+        if not isinstance(ack_node, str) or ack_node != expected_node_id:
+            raise RuntimeError(f"ingest_node_mismatch: expected={expected_node_id!r} got={ack_node!r}")
+    rejected = res.get("rejected")
+    if isinstance(rejected, bool) or not isinstance(rejected, int) or rejected != 0:
+        raise RuntimeError(f"ingest_rejected_events: rejected={rejected!r}")
+    ingested = res.get("ingested")
+    if isinstance(ingested, bool) or not isinstance(ingested, int) or ingested < 0:
+        raise RuntimeError(f"ingest_invalid_ingested_count: ingested={ingested!r}")
+    if is_staged_commit:
+        if res.get("committed") is not True:
+            raise RuntimeError(f"staged_batch_not_committed: committed={res.get('committed')!r}")
+        committed_rows = res.get("committedRows")
+        if (
+            isinstance(committed_rows, bool)
+            or not isinstance(committed_rows, int)
+            or (expected_rows is not None and committed_rows != expected_rows)
+        ):
+            raise RuntimeError(
+                f"staged_commit_count_mismatch: expected={expected_rows} committed={committed_rows!r}"
+            )
+
+
 def push_once(
     store: UsageStore,
     cfg: OpenBillConfig,
@@ -60,23 +112,51 @@ def push_once(
     live_quotas: bool = True,
     wake_wsl: bool = False,
 ) -> dict[str, Any]:
-    """Run one incremental sync + gzipped push cycle to the remote OpenBill Hub."""
+    """Run one incremental sync + gzipped push cycle to the remote OpenBill Hub.
+
+    Full replacements use an atomic staged batch protocol (`replaceBatchId` + `commitBatch` +
+    `expectedRows`) while also setting `replaceAll: idx == 0` for legacy Hub compatibility.
+    Schema/pricing upgrades, local canonical ID swaps/deletions (`reconcile_gen`), or profile
+    changes automatically trigger an atomic reconciliation push so the Hub stays exact.
+    """
     t0 = time.perf_counter()
     sync_stats = sync_all_agents(store, cfg)
+    local_scan_complete = bool(sync_stats.get("scanComplete", True))
+    pricing_tag = f"{PRICING_VERSION}:{custom_pricing_fingerprint(cfg.custom_pricing)}"
 
-    watermark = 0 if full_backfill else store.get_push_watermark(target_url)
-    # The signature lives in its own `push_watermarks` row (no schema change). When the profile set
-    # differs from the last push, resend everything: new profiles may hold old history, removed
-    # ones must disappear from the Hub.
+    wm_key_primary = f"{target_url}::node::{cfg.node_id}"
+    inited_key = f"{target_url}::inited::{cfg.node_id}"
+    watermark = 0 if full_backfill else _get_node_watermark(store, target_url, cfg.node_id)
+    is_initialized = (not full_backfill) and (store.get_push_watermark(inited_key) != 0 or watermark > 0)
+
     signature_key = f"{target_url}::agy-profiles"
-    signature = _agy_profile_signature(store, cfg)
-    profiles_changed = watermark > 0 and signature != store.get_push_watermark(signature_key)
-    # Set while a `replaceAll` or initial backfill is in flight: an interrupted one leaves the Hub
-    # partial, even if the profile set has since reverted to the recorded signature
+    version_key = f"{target_url}::version::{cfg.node_id}"
+    count_key = f"{target_url}::count::{cfg.node_id}"
+    reconcile_key = f"{target_url}::reconcile_gen::{cfg.node_id}"
     pending_key = f"{target_url}::agy_profiles_pending"
+
+    signature = _agy_profile_signature(store, cfg)
+    ver_sig = _version_signature(cfg)
+    local_total_count = store.count_events()
+    local_reconcile_gen = store.get_reconcile_gen("local")
+    local_has_stale = store.has_stale_version_events(SCHEMA_VERSION, pricing_tag)
+
+    profiles_changed = is_initialized and signature != store.get_push_watermark(signature_key)
+    version_changed = is_initialized and ver_sig != store.get_push_watermark(version_key)
+    reconcile_changed = is_initialized and local_reconcile_gen != store.get_push_watermark(reconcile_key)
+    prev_count = store.get_push_watermark(count_key)
+    count_shrunk = is_initialized and prev_count > 0 and local_total_count < prev_count
     interrupted = store.get_push_watermark(pending_key) != 0
-    replace_all = full_backfill or profiles_changed or interrupted
-    since_ms = None if replace_all or watermark <= 0 else max(0, watermark - OVERLAP_MS)
+
+    replace_all = (
+        full_backfill
+        or profiles_changed
+        or version_changed
+        or reconcile_changed
+        or count_shrunk
+        or interrupted
+    )
+    since_ms = None if (replace_all or not is_initialized) else max(0, watermark - OVERLAP_MS)
     raw_events = store.query_events(since_ms=since_ms)
 
     # Strip local filesystem project_path before leaving this machine
@@ -88,9 +168,11 @@ def push_once(
     total_pushed = 0
     total_chunks = 0
     chunks = [events[i : i + CHUNK_SIZE] for i in range(0, len(events), CHUNK_SIZE)] if events else [[]]
-    mark_pending = replace_all or watermark == 0
+    batch_id = uuid.uuid4().hex if replace_all else None
+    mark_pending = replace_all or not is_initialized
     if mark_pending:
         store.set_push_watermark(pending_key, 1, int(time.time() * 1000))
+
     for idx, chunk in enumerate(chunks):
         is_last = idx == len(chunks) - 1
         body: dict[str, Any] = {
@@ -100,18 +182,34 @@ def push_once(
             "events": chunk,
             "replaceAll": replace_all and idx == 0,
         }
+        if batch_id is not None:
+            body["replaceBatchId"] = batch_id
+            body["commitBatch"] = is_last
+            if is_last:
+                body["expectedRows"] = len(events)
         if is_last:
             body["quotas"] = quota_payload
         res = post_ingest_payload(target_url, token, body)
-        total_pushed += int(res.get("ingested", len(chunk)))
+        _verify_ingest_ack(
+            res,
+            expected_node_id=cfg.node_id,
+            is_staged_commit=(batch_id is not None and is_last),
+            expected_rows=len(events) if (batch_id is not None and is_last) else None,
+        )
+        total_pushed += int(res["ingested"])
         total_chunks += 1
 
     now_ms = int(time.time() * 1000)
     max_ts = max((int(e["ts_ms"]) for e in raw_events), default=watermark)
-    if max_ts > 0:
-        store.set_push_watermark(target_url, max_ts, now_ms)
-    # Recorded only after every chunk succeeded, so a failed reconcile is retried
+    store.set_push_watermark(inited_key, 1, now_ms)
+    store.set_push_watermark(wm_key_primary, max(0, max_ts), now_ms)
+    store.set_push_watermark(target_url, max(0, max_ts), now_ms)
     store.set_push_watermark(signature_key, signature, now_ms)
+    store.set_push_watermark(reconcile_key, local_reconcile_gen, now_ms)
+    # Only record version synchronized when ALL local sources completed cleanly and no stale rows remain!
+    if local_scan_complete and not local_has_stale:
+        store.set_push_watermark(version_key, ver_sig, now_ms)
+    store.set_push_watermark(count_key, local_total_count, now_ms)
     if mark_pending:
         store.set_push_watermark(pending_key, 0, now_ms)
 
@@ -126,15 +224,42 @@ def push_once(
             nid = str(pn["node_id"])
             sync_info = wsl_sync_by_id.get(nid, {})
             is_running = bool(sync_info.get("running", False))
+            wsl_scan_complete = bool(sync_info.get("scanComplete", False))
             wm_key = f"{target_url}::{nid}"
-            wsl_wm = 0 if full_backfill else store.get_push_watermark(wm_key)
+            wsl_inited_key = f"{target_url}::{nid}::inited"
+            wsl_ver_key = f"{target_url}::{nid}::version"
+            wsl_pend_key = f"{target_url}::{nid}::pending"
+            wsl_cnt_key = f"{target_url}::{nid}::count"
+            wsl_rgen_key = f"{target_url}::{nid}::reconcile_gen"
 
-            # Skip pushing a stopped WSL distro once it has already been backfilled to the Hub
-            if not is_running and wsl_wm > 0 and not full_backfill:
+            wsl_wm = 0 if full_backfill else store.get_push_watermark(wm_key)
+            wsl_inited = (not full_backfill) and (store.get_push_watermark(wsl_inited_key) != 0 or wsl_wm > 0)
+            wsl_reconcile_gen = store.get_reconcile_gen(f"pushed:{nid}")
+            wsl_has_stale = store.has_stale_pushed_version_events(nid, SCHEMA_VERSION, pricing_tag)
+            wsl_ver_changed = wsl_inited and ver_sig != store.get_push_watermark(wsl_ver_key)
+            wsl_rgen_changed = wsl_inited and wsl_reconcile_gen != store.get_push_watermark(wsl_rgen_key)
+            wsl_interrupted = store.get_push_watermark(wsl_pend_key) != 0
+            wsl_total_count = store.count_pushed_events(nid)
+            wsl_prev_cnt = store.get_push_watermark(wsl_cnt_key)
+            wsl_shrunk = wsl_inited and wsl_prev_cnt > 0 and wsl_total_count < wsl_prev_cnt
+            wsl_pruned = int(sync_info.get("filesPruned") or 0) > 0
+
+            # If WSL is stopped and already backfilled, do NOT prematurely push stale pre-upgrade
+            # cached rows and mark the new pricing version complete; wait until WSL starts and reprices!
+            if not is_running and wsl_inited and not full_backfill and not wsl_interrupted:
                 wsl_pushed.append({"nodeId": nid, "running": False, "eventsPushed": 0, "skipped": True})
                 continue
 
-            wsl_since = None if wsl_wm <= 0 else max(0, wsl_wm - OVERLAP_MS)
+            wsl_replace = (
+                full_backfill
+                or (wsl_ver_changed and is_running)
+                or wsl_rgen_changed
+                or wsl_interrupted
+                or wsl_shrunk
+                or wsl_pruned
+            )
+
+            wsl_since = None if (wsl_replace or not wsl_inited) else max(0, wsl_wm - OVERLAP_MS)
             wsl_raw = store.query_pushed_events(node_id=nid, since_ms=wsl_since)
             wsl_events = [
                 {
@@ -152,6 +277,10 @@ def push_once(
                     wsl_quotas = None
 
             w_chunks = [wsl_events[i : i + CHUNK_SIZE] for i in range(0, len(wsl_events), CHUNK_SIZE)] if wsl_events else [[]]
+            w_batch_id = uuid.uuid4().hex if wsl_replace else None
+            if wsl_replace or not wsl_inited:
+                store.set_push_watermark(wsl_pend_key, 1, now_ms)
+
             w_pushed = 0
             for w_idx, w_chunk in enumerate(w_chunks):
                 is_last = w_idx == len(w_chunks) - 1
@@ -160,17 +289,34 @@ def push_once(
                     "nodeName": pn["node_name"],
                     "nodeRole": "wsl",
                     "events": w_chunk,
-                    "replaceAll": bool(full_backfill and w_idx == 0),
+                    "replaceAll": bool(wsl_replace and w_idx == 0),
                 }
+                if w_batch_id is not None:
+                    w_body["replaceBatchId"] = w_batch_id
+                    w_body["commitBatch"] = is_last
+                    if is_last:
+                        w_body["expectedRows"] = len(wsl_events)
                 if is_last and wsl_quotas is not None:
                     w_body["quotas"] = wsl_quotas
                 w_res = post_ingest_payload(target_url, token, w_body)
-                w_pushed += int(w_res.get("ingested", len(w_chunk)))
-                total_pushed += int(w_res.get("ingested", len(w_chunk)))
+                _verify_ingest_ack(
+                    w_res,
+                    expected_node_id=nid,
+                    is_staged_commit=(w_batch_id is not None and is_last),
+                    expected_rows=len(wsl_events) if (w_batch_id is not None and is_last) else None,
+                )
+                w_pushed += int(w_res["ingested"])
+                total_pushed += int(w_res["ingested"])
                 total_chunks += 1
 
             w_max_ts = max((int(e["ts_ms"]) for e in wsl_raw), default=wsl_wm)
-            store.set_push_watermark(wm_key, max(w_max_ts, 1), now_ms)
+            store.set_push_watermark(wsl_inited_key, 1, now_ms)
+            store.set_push_watermark(wm_key, max(0, w_max_ts), now_ms)
+            store.set_push_watermark(wsl_rgen_key, wsl_reconcile_gen, now_ms)
+            if is_running and wsl_scan_complete and not wsl_has_stale:
+                store.set_push_watermark(wsl_ver_key, ver_sig, now_ms)
+            store.set_push_watermark(wsl_cnt_key, wsl_total_count, now_ms)
+            store.set_push_watermark(wsl_pend_key, 0, now_ms)
             wsl_pushed.append({"nodeId": nid, "running": is_running, "eventsPushed": w_pushed, "skipped": False})
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -178,6 +324,7 @@ def push_once(
         "ok": True,
         "eventsPushed": total_pushed,
         "chunks": total_chunks,
+        "replaceAll": replace_all,
         "elapsedMs": elapsed_ms,
         "syncMs": sync_stats.get("elapsedMs"),
         "wslNodes": wsl_pushed,

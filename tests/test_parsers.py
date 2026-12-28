@@ -199,9 +199,12 @@ class TestParsersAndNormalization(unittest.TestCase):
         self.assertEqual(free_src, "free")
         self.assertEqual(free_usd, 0.0)
 
-        gpt63_usd, gpt63_src = estimate_cost_usd("gpt-6.3-astra", 1_000_000, 0, 0, 1_000_000)
+        # Official GPT-6.3 Astra: <=272K ($8/$40) and >272K long-context ($16/$60)
+        gpt63_short, gpt63_src = estimate_cost_usd("gpt-6.3-astra", 100_000, 0, 0, 100_000)
         self.assertEqual(gpt63_src, "estimated")
-        self.assertAlmostEqual(gpt63_usd or 0.0, 17.5, places=5)
+        self.assertAlmostEqual(gpt63_short or 0.0, 4.8, places=5)
+        gpt63_long, _ = estimate_cost_usd("gpt-6.3-astra", 1_000_000, 0, 0, 1_000_000)
+        self.assertAlmostEqual(gpt63_long or 0.0, 76.0, places=5)
 
 
 if __name__ == "__main__":

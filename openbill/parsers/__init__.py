@@ -19,19 +19,20 @@ _SYNC_LOCK = threading.Lock()
 
 
 def sync_all_agents(store: UsageStore, cfg: OpenBillConfig) -> dict[str, Any]:
-    """Incrementally sync all 5 local agent stores into SQLite cache."""
+    """Incrementally sync all 5 local agent stores into SQLite cache.
+
+    Each agent parses outside the DB lock and commits its file updates & prunes in
+    isolated explicit SQLite transactions (rollback on any failure; zero cross-thread leakage).
+    """
     with _SYNC_LOCK:
         t0 = time.perf_counter()
-        store.begin_batch()
-        try:
-            stats = {
-                "claude": sync_claude(store, cfg),
-                "codex": sync_codex(store, cfg),
-                "agy": sync_antigravity(store, cfg),
-                "opencode": sync_opencode(store, cfg),
-                "ohmypi": sync_ohmypi(store, cfg),
-            }
-        finally:
-            store.commit_batch()
+        stats = {
+            "claude": sync_claude(store, cfg),
+            "codex": sync_codex(store, cfg),
+            "agy": sync_antigravity(store, cfg),
+            "opencode": sync_opencode(store, cfg),
+            "ohmypi": sync_ohmypi(store, cfg),
+        }
+        all_complete = all(bool(s.get("scanComplete", True)) for s in stats.values())
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-        return {"elapsedMs": elapsed_ms, "agents": stats}
+        return {"elapsedMs": elapsed_ms, "scanComplete": all_complete, "agents": stats}

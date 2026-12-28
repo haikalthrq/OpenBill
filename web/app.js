@@ -244,6 +244,25 @@ function fmtUsd(n) {
   return usdFmt.format(v);
 }
 
+function isFullyUnpriced(row) {
+  if (!row || !Number.isFinite(row.unpricedTurns) || row.unpricedTurns <= 0) return false;
+  const turns = finiteNum(row.turns);
+  return turns > 0 && row.unpricedTurns >= turns;
+}
+
+function fmtRowUsd(row, field = "costUsd") {
+  if (isFullyUnpriced(row)) return "Unpriced";
+  const base = fmtUsd(nonNegative(row?.[field]));
+  if (Number.isFinite(row?.unpricedTurns) && row.unpricedTurns > 0) return `${base}*`;
+  return base;
+}
+
+function unpricedTooltipSuffix(row) {
+  if (!row || !Number.isFinite(row.unpricedTurns) || row.unpricedTurns <= 0) return "";
+  if (isFullyUnpriced(row)) return ` · ${fmtExact(row.unpricedTurns)} unpriced (no catalog rate)`;
+  return ` · ${fmtExact(row.unpricedTurns)} unpriced turns excluded`;
+}
+
 /** One fixed decimal; never shows a non-zero share as 0.0%. */
 function fmtShare(pct) {
   const v = finiteNum(pct);
@@ -655,17 +674,32 @@ function renderAgentOptions(availableAgents) {
 }
 
 function updateExportLink() {
+  const tzOffset = -new Date().getTimezoneOffset();
+  let tzName = "";
+  try {
+    tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    tzName = "";
+  }
   const params = new URLSearchParams({
     node: state.node,
     range: state.range,
     agent: state.agent,
     model: state.model,
+    tz: String(tzOffset),
   });
+  if (tzName) params.set("tzName", tzName);
   document.getElementById("btn-export-csv").href = `/api/export.csv?${params}`;
 }
 
 async function loadDashboard({ refresh = false } = {}) {
   const tzOffset = -new Date().getTimezoneOffset();
+  let tzName = "";
+  try {
+    tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    tzName = "";
+  }
   const reqNode = state.node;
   const params = new URLSearchParams({
     node: reqNode,
@@ -677,6 +711,7 @@ async function loadDashboard({ refresh = false } = {}) {
     tz: String(tzOffset),
     refresh: refresh ? "1" : "0",
   });
+  if (tzName) params.set("tzName", tzName);
   updateExportLink();
   const reqLiveRev = state.liveMutationRev;
   const seq = ++state.requestSeq;
@@ -2248,6 +2283,21 @@ function apiUsageHtml(api, nodeName) {
               const models = asList(ws.topModels).filter((m) => m && typeof m.model === "string").slice(0, 3);
               const acctFull = accountLabel(p);
               const subline = [nodeName(p), acctFull, providers].filter(Boolean).join(" · ");
+              const billedTurns = finiteNum(ws.last30dBilledTurns);
+              const billedUnpriced = finiteNum(ws.last30dBilledUnpricedTurns);
+              const unknownBilling = finiteNum(ws.last30dUnknownBillingTurns);
+              const hasBilledField = Number.isFinite(ws.last30dBilledCostUsd);
+              const billedVal = hasBilledField ? finiteNum(ws.last30dBilledCostUsd) : finiteNum(ws.last30dCostUsd);
+              const planVal = finiteNum(ws.last30dPlanEquivalentUsd);
+              const allApiUnpriced = hasBilledField && (
+                (billedTurns > 0 && billedUnpriced >= billedTurns)
+                || (billedTurns === 0 && unknownBilling > 0)
+              );
+              const partialApiUnpriced = billedUnpriced > 0 || unknownBilling > 0;
+              const apiCostDisplay = allApiUnpriced
+                ? "Unpriced"
+                : `${fmtUsd(billedVal)}${partialApiUnpriced ? "*" : ""}`;
+              const apiSubNote = planVal > 0 ? `${scope} · ~${fmtUsd(planVal)} plan` : scope;
               return `
                 <tr>
                   <th scope="row">
@@ -2259,7 +2309,7 @@ function apiUsageHtml(api, nodeName) {
                       </span>
                     </span>
                   </th>
-                  <td data-label="${scope} API-mode cost"><span class="api-metric"><strong>${fmtUsd(ws.last30dCostUsd)}</strong><span class="muted">${scope}</span></span></td>
+                  <td data-label="${scope} API-mode cost"><span class="api-metric"><strong>${escapeHtml(apiCostDisplay)}</strong><span class="muted">${escapeHtml(apiSubNote)}</span></span></td>
                   <td data-label="${scope} tokens"><span class="api-metric"><strong>${fmtCompact(ws.last30dTokens)}</strong><span class="muted">${plural(ws.last30dTurns, "turn")}</span></span></td>
                   <td data-label="Top models">
                     <span class="chips">${models.length
@@ -2349,30 +2399,52 @@ function renderKpis(totals, budget, byNode) {
     </div>
     <div class="kpi-card">
       <span class="kpi-label">API-mode cost</span>
-      <span class="kpi-value">${fmtUsd(totals.billedCostUsd)}</span>
+      <span class="kpi-value">${escapeHtml(fmtGroupApiCost(totals))}</span>
       <span class="kpi-note">Direct / est.</span>
-      <span class="kpi-sub kpi-plan"><span>Plan equivalent</span><strong>~${fmtUsd(totals.planEquivalentUsd)}</strong></span>
+      <span class="kpi-sub kpi-plan"><span>Plan equivalent</span><strong>${fmtGroupPlanCost(totals) === "Unpriced" ? "Unpriced" : `~${escapeHtml(fmtGroupPlanCost(totals))}`}</strong></span>
       <span class="kpi-note">Est. · Not billed</span>
       <span class="kpi-note${unpriced > 0 ? " is-warn" : ""}">${coverageNote}</span>
     </div>
   `);
 
-  // Budget meters
+  // Budget meters (API-billed spend; unknown/partial coverage qualified explicitly)
   const bWrap = document.getElementById("budget-bar-container");
   const items = [];
-  if (budget?.monthly?.limitUsd) items.push({ title: "Month to date", ...budget.monthly });
-  if (budget?.daily?.limitUsd) items.push({ title: "Today", ...budget.daily });
+  if (budget?.monthly?.limitUsd) items.push({ title: "Month to date · API spend", ...budget.monthly });
+  if (budget?.daily?.limitUsd) items.push({ title: "Today · API spend", ...budget.daily });
   bWrap.hidden = !items.length;
   swapHtml(bWrap, items.map((b) => {
-    const tone = b.state === "reached" ? "tone-danger" : b.state === "near" ? "tone-warn" : "tone-neutral";
-    const stateText = b.state === "reached" ? " · budget reached" : b.state === "near" ? " · near budget" : "";
-    const barPct = clampPct(b.percent);
-    const shownPct = finiteNum(b.rawPercent ?? b.percent);
+    const isUnknown = b.state === "unknown" || b.spentUsd === null;
+    const unpCnt = finiteNum(b.unpricedTurns);
+    const unkBillCnt = finiteNum(b.unknownBillingTurns);
+    const missingCnt = unpCnt + unkBillCnt;
+    const isPartial = !isUnknown && (b.coverageComplete === false || missingCnt > 0);
+    const missingLabel = unpCnt > 0 && unkBillCnt > 0
+      ? `${fmtExact(unpCnt)} unpriced, ${fmtExact(unkBillCnt)} unknown billing`
+      : unkBillCnt > 0
+        ? `${fmtExact(unkBillCnt)} unknown billing`
+        : `${fmtExact(unpCnt)} unpriced`;
+    const tone = b.state === "reached" ? "tone-danger" : (b.state === "near" || isUnknown || isPartial) ? "tone-warn" : "tone-neutral";
+    const stateText = isUnknown
+      ? ` · spend unknown (${missingLabel})`
+      : b.state === "reached"
+        ? " · budget reached"
+        : b.state === "near"
+          ? " · near budget"
+          : isPartial
+            ? ` · partial (${missingLabel})`
+            : "";
+    const barPct = isUnknown ? 0 : clampPct(b.percent);
+    const shownPct = isUnknown ? null : finiteNum(b.rawPercent ?? b.percent);
+    const planNote = finiteNum(b.planEquivalentUsd) > 0 ? ` · ~${fmtUsd(b.planEquivalentUsd)} plan-equiv` : "";
+    const rightSummary = isUnknown
+      ? `Unpriced of ${fmtUsd(b.limitUsd)}${planNote}`
+      : `${fmtUsd(b.spentUsd)}${isPartial ? "*" : ""} of ${fmtUsd(b.limitUsd)} (${shownPct}%)${planNote}`;
     return `
       <div class="budget-item">
         <div class="budget-top">
           <span><strong>${escapeHtml(b.title)}</strong>${stateText}</span>
-          <span class="tabular">${fmtUsd(b.spentUsd)} of ${fmtUsd(b.limitUsd)} (${shownPct}%)</span>
+          <span class="tabular">${rightSummary}</span>
         </div>
         <div class="meter ${tone}" role="meter" aria-label="${escapeHtml(b.title)} budget" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(barPct)}"><i style="width:${barPct}%"></i></div>
       </div>
@@ -2394,20 +2466,21 @@ function renderKpis(totals, budget, byNode) {
     <ul class="device-list">
       ${devices.map((n) => {
         const pct = grand > 0 ? (finiteNum(n.totalTokens) / grand) * 100 : 0;
-        const info = `${fmtCompact(n.totalTokens)} tokens · ${fmtUsd(n.costUsd)}`;
+        const nCost = fmtRowUsd(n);
+        const info = `${fmtCompact(n.totalTokens)} tokens · ${nCost}${unpricedTooltipSuffix(n)}`;
         return `
           <li>
             <button type="button" class="device-row" data-device="${escapeHtml(n.key)}" data-fk="device:${escapeHtml(n.key)}" aria-pressed="${state.node === n.key}" title="${escapeHtml(`Filter to ${n.name}: ${info} (${fmtShare(pct)})`)}">
               <span class="device-name">${statusDot(liveNode(n))}${escapeHtml(deviceName(n))}</span>
               <span class="bar-track" aria-hidden="true">${barFill(pct)}</span>
-              <span class="device-meta tabular">${fmtCompact(n.totalTokens)} <span class="muted">· ${fmtUsd(n.costUsd)}</span></span>
+              <span class="device-meta tabular">${fmtCompact(n.totalTokens)} <span class="muted">· ${escapeHtml(nCost)}</span></span>
               <span class="device-pct">${fmtShare(pct)}</span>
             </button>
           </li>
         `;
       }).join("")}
     </ul>
-    ${selected ? `<p class="quiet-note">Showing ${escapeHtml(deviceName(selected))} only: ${fmtCompact(selected.totalTokens)} tokens · ${fmtUsd(selected.costUsd)}. <button type="button" class="link-btn" data-device="all" data-fk="device:all">Show all nodes</button></p>` : ""}
+    ${selected ? `<p class="quiet-note">Showing ${escapeHtml(deviceName(selected))} only: ${fmtCompact(selected.totalTokens)} tokens · ${escapeHtml(fmtRowUsd(selected))}. <button type="button" class="link-btn" data-device="all" data-fk="device:all">Show all nodes</button></p>` : ""}
   ` : "");
 
   renderActiveFilters();
@@ -2591,6 +2664,16 @@ function renderDonut(ranked, shares, valOf, isCost, qualifiers) {
     return;
   }
   const fmtVal = (v) => (isCost ? fmtUsd(v) : fmtCompact(v));
+  const fmtBucketTotal = (b) => {
+    if (!isCost) return fmtCompact(totalOf(b));
+    const unp = finiteNum(b?.unpricedTurns);
+    const val = totalOf(b);
+    const priced = Number.isFinite(Number(b?.pricedTurns))
+      ? finiteNum(b.pricedTurns)
+      : Math.max(0, finiteNum(b?.turns) - unp);
+    if (unp > 0 && priced === 0) return "Unpriced";
+    return unp > 0 ? `${fmtUsd(val)}*` : fmtUsd(val);
+  };
   const top = ranked.slice(0, DONUT_SLICES);
   let rest = ranked.slice(DONUT_SLICES);
   // A filtered model from the tail gets its own slice, taken out of Other
@@ -2715,12 +2798,14 @@ function renderModelInsights(byModel, byProvider, availableModels) {
           ${compositionBar(m)}
         </span>
         <span class="model-num model-tokens tabular">${fmtCompact(nonNegative(m.totalTokens))}</span>
-        <span class="model-num model-cost tabular">${fmtUsd(nonNegative(m.costUsd))}</span>
+        <span class="model-num model-cost tabular">${fmtRowUsd(m)}</span>
         <span class="model-pct tabular">${tenthsLabel(share, val)}</span>
       </button>
     </li>
   `;
-  const other = rest.length ? Object.fromEntries(["totalTokens", "costUsd", ...COMPOSITION.map(([, f]) => f)].map((f) => [f, sumRest(f)])) : null;
+  const other = rest.length
+    ? Object.fromEntries(["turns", "pricedTurns", "unpricedTurns", "totalTokens", "costUsd", ...COMPOSITION.map(([, f]) => f)].map((f) => [f, sumRest(f)]))
+    : null;
 
   swapHtml(list, `
     ${isCost && ranked.every((m) => valOf(m) <= 0) ? `<p class="quiet-note">No priced spend in this window. Switch to Tokens to compare models.</p>` : ""}
@@ -2738,7 +2823,7 @@ function renderModelInsights(byModel, byProvider, availableModels) {
         valOf(m),
         `<span class="swatch" style="background:${modelColor(m.key)}" aria-hidden="true"></span>${modelHtml(m.name)}${qualifiers.has(m.key) ? `<span class="muted">${escapeHtml(qualifiers.get(m.key))}</span>` : ""}`,
         `data-model="${escapeHtml(m.key)}" data-fk="model:${escapeHtml(m.key)}" aria-pressed="${m.key === selectedKey}"`,
-        `${m.name} — ${fmtCompact(m.totalTokens)} tokens · ${fmtUsd(m.costUsd)}`,
+        `${m.name} — ${fmtCompact(m.totalTokens)} tokens · ${fmtRowUsd(m)}${unpricedTooltipSuffix(m)}`,
       )).join("")}
       ${other ? row(
         other,
@@ -2746,7 +2831,7 @@ function renderModelInsights(byModel, byProvider, availableModels) {
         rest.reduce((acc, m) => acc + valOf(m), 0),
         `<span class="model-name">Other <span class="muted">(${rest.length} ${rest.length === 1 ? "model" : "models"})</span></span>`,
         `data-model-toggle data-fk="model-toggle"`,
-        `${rest.length} more models — ${fmtCompact(other.totalTokens)} tokens · ${fmtUsd(other.costUsd)}`,
+        `${rest.length} more models — ${fmtCompact(other.totalTokens)} tokens · ${fmtRowUsd(other)}${unpricedTooltipSuffix(other)}`,
         "model-item-other",
       ) : ""}
     </ul>
@@ -2767,8 +2852,11 @@ function renderModelDetail(m, qualifiers) {
   const unavailable = state.selectedModel && state.selectedModel !== m.key
     ? `<p class="quiet-note">${escapeHtml(modelText(state.selectedModel))} has no usage in this range.</p>`
     : "";
+  const costLabel = isFullyUnpriced(m)
+    ? "Unpriced (no catalog rate)"
+    : `${fmtUsd(nonNegative(m.costUsd))} est. API equiv.${Number.isFinite(m.unpricedTurns) && m.unpricedTurns > 0 ? ` (${fmtExact(m.unpricedTurns)} unpriced excluded)` : ""}`;
   const meta = [
-    `${fmtUsd(nonNegative(m.costUsd))} est. API equiv.`,
+    costLabel,
     plural(m.turns, "turn"),
     m.subtitle ? fmtProvider(m.subtitle) : "",
     qualifiers.get(m.key) || "",
@@ -2881,7 +2969,7 @@ function clearPinnedBucket({ restoreFocus = false } = {}) {
   }
 }
 
-function renderChartDetailSheet(sheet, idx, buckets, interval, partsOf, totalOf, fmtVal, stacked) {
+function renderChartDetailSheet(sheet, idx, buckets, interval, partsOf, totalOf, fmtVal, stacked, fmtBucketTotal = null, isCost = false) {
   if (!sheet) return;
   if (idx === null || idx < 0 || idx >= buckets.length) {
     sheet.hidden = true;
@@ -2892,6 +2980,8 @@ function renderChartDetailSheet(sheet, idx, buckets, interval, partsOf, totalOf,
   const focusKey = sheet.contains(document.activeElement) ? document.activeElement.dataset.fk : null;
   const b = buckets[idx];
   const rows = partsOf(b).sort((x, y) => y.val - x.val);
+  const unpriced = isCost ? finiteNum(b.unpricedTurns) : 0;
+  const displayTotal = fmtBucketTotal ? fmtBucketTotal(b) : fmtVal(totalOf(b));
   const atStart = idx === 0;
   const atEnd = idx === buckets.length - 1;
   sheet.hidden = false;
@@ -2903,19 +2993,25 @@ function renderChartDetailSheet(sheet, idx, buckets, interval, partsOf, totalOf,
         <span class="muted">· ${plural(b.turns, "turn")}</span>
       </div>
       <div class="detail-sheet-controls">
-        <span class="detail-sheet-total tabular">${fmtVal(totalOf(b))}</span>
+        <span class="detail-sheet-total tabular">${escapeHtml(displayTotal)}</span>
         <button type="button" class="icon-btn detail-sheet-nav" data-step-chart-detail="-1" data-fk="detail:prev" aria-label="Previous period"${atStart ? " disabled" : ""}>‹</button>
         <button type="button" class="icon-btn detail-sheet-nav" data-step-chart-detail="1" data-fk="detail:next" aria-label="Next period"${atEnd ? " disabled" : ""}>›</button>
         <button type="button" class="icon-btn detail-sheet-close" data-close-chart-detail data-fk="detail:close" aria-label="Close period details">✕</button>
       </div>
     </div>
-    ${rows.length ? `<div class="detail-sheet-rows">
+    ${rows.length || unpriced > 0 ? `<div class="detail-sheet-rows">
       ${rows.map((r) => `
         <div class="detail-sheet-row">
           <span class="legend-item">${stacked ? `<span class="swatch" style="background:${r.color}"></span>` : ""}${r.html}</span>
           <span class="tabular">${fmtVal(r.val)}</span>
         </div>
       `).join("")}
+      ${unpriced > 0 ? `
+        <div class="detail-sheet-row muted">
+          <span>Unpriced turns (excluded from cost)</span>
+          <span class="tabular">${fmtExact(unpriced)}</span>
+        </div>
+      ` : ""}
     </div>` : `<p class="quiet-note">No series breakdown for this period.</p>`}
   `;
   if (focusKey) {
@@ -2958,6 +3054,16 @@ function renderChart(periods) {
     ].filter((p) => p.val > 0);
   };
   const fmtVal = (v) => (isCost ? fmtUsd(v) : fmtCompact(v));
+  const fmtBucketTotal = (b) => {
+    if (!isCost) return fmtCompact(totalOf(b));
+    const unp = finiteNum(b?.unpricedTurns);
+    const val = totalOf(b);
+    const priced = Number.isFinite(Number(b?.pricedTurns))
+      ? finiteNum(b.pricedTurns)
+      : Math.max(0, finiteNum(b?.turns) - unp);
+    if (unp > 0 && priced === 0) return "Unpriced";
+    return unp > 0 ? `${fmtUsd(val)}*` : fmtUsd(val);
+  };
 
   document.getElementById("chart-title").textContent = `${own(INTERVAL_NAMES, interval, "Daily")} ${isCost ? "est. value" : "tokens"}`;
 
@@ -2977,9 +3083,14 @@ function renderChart(periods) {
     if (summaryEl) { summaryEl.hidden = true; summaryEl.textContent = ""; }
     lastChartCtx = null;
     state.pinnedBucket = null;
-    renderChartDetailSheet(sheet, null, buckets, interval, partsOf, totalOf, fmtVal, stacked);
+    renderChartDetailSheet(sheet, null, buckets, interval, partsOf, totalOf, fmtVal, stacked, fmtBucketTotal, isCost);
     const hasTurns = buckets.some((b) => finiteNum(b.turns) > 0);
-    const emptyMsg = isCost && hasTurns ? "No priced spend in this time window." : "No usage events in this time window.";
+    const totalUnpriced = buckets.reduce((acc, b) => acc + finiteNum(b.unpricedTurns), 0);
+    const emptyMsg = isCost && hasTurns
+      ? (totalUnpriced > 0
+        ? `No priced spend in this time window (${fmtExact(totalUnpriced)} unpriced turns excluded).`
+        : "No priced spend in this time window.")
+      : "No usage events in this time window.";
     stage.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
     return;
   }
@@ -3009,9 +3120,9 @@ function renderChart(periods) {
   const todayIdx = interval === "day" ? buckets.findIndex((b) => String(b.start || "").slice(0, 10) === todayIso) : -1;
   if (summaryEl) {
     const parts = [
-      `Peak ${fmtVal(peakVal)} (${formatBucketDetailLabel(buckets[peakIdx].start, interval)})`,
+      `Peak ${fmtBucketTotal(buckets[peakIdx])} (${formatBucketDetailLabel(buckets[peakIdx].start, interval)})`,
       `${avgIsActiveOnly ? "Avg (active)" : "Avg"} ${fmtVal(avgVal)}`,
-      todayIdx >= 0 ? `Today ${fmtVal(vals[todayIdx])}` : "",
+      todayIdx >= 0 ? `Today ${fmtBucketTotal(buckets[todayIdx])}` : "",
     ].filter(Boolean);
     summaryEl.textContent = parts.join(" · ");
     summaryEl.hidden = false;
@@ -3114,7 +3225,9 @@ function renderChart(periods) {
 
   const hits = buckets.map((b, i) => {
     const pinned = pinnedIdx === i;
-    return `<rect class="chart-bar-hit${pinned ? " is-pinned" : ""}" data-bidx="${i}" data-start="${escapeHtml(String(b.start || ""))}" x="${(padL + i * barStep).toFixed(1)}" y="${plotTop}" width="${barStep.toFixed(1)}" height="${plotH}" tabindex="${i === chartFocus ? 0 : -1}" role="button" aria-pressed="${pinned}" aria-label="${escapeHtml(`${formatBucketLabel(b.start, interval)}: ${fmtVal(totalOf(b))}${isCost ? "" : " tokens"}, ${plural(b.turns, "turn")}. Press Enter or click for details.`)}"/>`;
+    const unp = isCost ? finiteNum(b.unpricedTurns) : 0;
+    const unpNote = unp > 0 ? ` (${fmtExact(unp)} unpriced)` : "";
+    return `<rect class="chart-bar-hit${pinned ? " is-pinned" : ""}" data-bidx="${i}" data-start="${escapeHtml(String(b.start || ""))}" x="${(padL + i * barStep).toFixed(1)}" y="${plotTop}" width="${barStep.toFixed(1)}" height="${plotH}" tabindex="${i === chartFocus ? 0 : -1}" role="button" aria-pressed="${pinned}" aria-label="${escapeHtml(`${formatBucketLabel(b.start, interval)}: ${fmtBucketTotal(b)}${isCost ? unpNote : " tokens"}, ${plural(b.turns, "turn")}. Press Enter or click for details.`)}"/>`;
   }).join("");
 
   stage.innerHTML = `
@@ -3128,7 +3241,7 @@ function renderChart(periods) {
     </svg>
   `;
 
-  renderChartDetailSheet(sheet, pinnedIdx, buckets, interval, partsOf, totalOf, fmtVal, stacked);
+  renderChartDetailSheet(sheet, pinnedIdx, buckets, interval, partsOf, totalOf, fmtVal, stacked, fmtBucketTotal, isCost);
 
   const canHover = window.matchMedia("(hover: hover)").matches && window.innerWidth > 768;
   const block = stage.closest(".chart-block");
@@ -3140,6 +3253,7 @@ function renderChart(periods) {
     }
     const b = buckets[Number(rect.dataset.bidx)];
     const rows = partsOf(b).sort((x, y) => y.val - x.val);
+    const unp = isCost ? finiteNum(b.unpricedTurns) : 0;
     tooltip.innerHTML = `
       <div class="tooltip-title">${escapeHtml(formatBucketDetailLabel(b.start, interval))} · ${plural(b.turns, "turn")}</div>
       ${rows.map((r) => `
@@ -3148,9 +3262,15 @@ function renderChart(periods) {
           <span class="tabular">${fmtVal(r.val)}</span>
         </div>
       `).join("")}
+      ${unp > 0 ? `
+        <div class="tooltip-row muted">
+          <span>Unpriced turns</span>
+          <span class="tabular">${fmtExact(unp)}</span>
+        </div>
+      ` : ""}
       <div class="tooltip-row tooltip-total">
         <span>Total</span>
-        <span class="tabular">${fmtVal(totalOf(b))}</span>
+        <span class="tabular">${escapeHtml(fmtBucketTotal(b))}</span>
       </div>
     `;
     tooltip.hidden = false;
@@ -3194,7 +3314,7 @@ function renderChart(periods) {
       : { start: b.start, interval, groupBy, metric: state.metric, node: state.node, range: state.range };
     tooltip.hidden = true;
     syncPinVisuals(pinnedIdx);
-    renderChartDetailSheet(sheet, pinnedIdx, buckets, interval, partsOf, totalOf, fmtVal, stacked);
+    renderChartDetailSheet(sheet, pinnedIdx, buckets, interval, partsOf, totalOf, fmtVal, stacked, fmtBucketTotal, isCost);
   };
   stage.querySelector(".chart-svg")?.addEventListener("pointerleave", () => { tooltip.hidden = true; });
   rects.forEach((rect, i) => {
@@ -3275,6 +3395,24 @@ function pageList(page, pages) {
   return [1, "…", page - 1, page, page + 1, "…", pages];
 }
 
+function fmtGroupApiCost(g) {
+  if (isFullyUnpriced(g)) return "Unpriced";
+  const bTurns = finiteNum(g.billedTurns);
+  const bUnp = finiteNum(g.billedUnpricedTurns);
+  const uTurns = finiteNum(g.unknownBillingTurns);
+  if ((bTurns > 0 && bUnp >= bTurns) || (bTurns === 0 && uTurns > 0)) return "Unpriced";
+  const suffix = bUnp > 0 || uTurns > 0 ? "*" : "";
+  return `${fmtUsd(g.billedCostUsd)}${suffix}`;
+}
+
+function fmtGroupPlanCost(g) {
+  if (isFullyUnpriced(g)) return "Unpriced";
+  const pTurns = finiteNum(g.planTurns);
+  const pUnp = finiteNum(g.planUnpricedTurns);
+  if (pTurns > 0 && pUnp >= pTurns) return "Unpriced";
+  return `${fmtUsd(g.planEquivalentUsd)}${pUnp > 0 ? "*" : ""}`;
+}
+
 function rowDetailHtml(g, groupBy, wholeTokens) {
   const allIn = finiteNum(g.inputTokens) + finiteNum(g.cacheReadTokens) + finiteNum(g.cacheWriteTokens);
   const topModels = asList(g.topModels);
@@ -3286,8 +3424,11 @@ function rowDetailHtml(g, groupBy, wholeTokens) {
     ["Cache read / write", `${fmtCompact(g.cacheReadTokens)} / ${fmtCompact(g.cacheWriteTokens)}`],
     ["Output", fmtCompact(g.outputTokens)],
     ["Share of tokens", fmtShare(wholeTokens > 0 ? (finiteNum(g.totalTokens) / wholeTokens) * 100 : 0)],
-    ["API-mode cost", fmtUsd(g.billedCostUsd)],
-    ["Plan equivalent", fmtUsd(g.planEquivalentUsd)],
+    ["API-mode cost", fmtGroupApiCost(g)],
+    ["Plan equivalent", fmtGroupPlanCost(g)],
+    ...(Number.isFinite(g.unpricedTurns) && g.unpricedTurns > 0
+      ? [["Pricing coverage", isFullyUnpriced(g) ? `0% priced (${fmtExact(g.unpricedTurns)} unpriced)` : `${fmtExact(Math.max(0, finiteNum(g.turns) - g.unpricedTurns))} priced · ${fmtExact(g.unpricedTurns)} unpriced excluded`]]
+      : []),
     groupBy === "model"
       ? ["Average per turn", fmtCompact(g.avgTokensPerTurn)]
       : ["Top models", topModels.map(modelText).join(", ") || "None recorded"],
@@ -3357,7 +3498,7 @@ function renderTable(groups = [], totals = {}) {
         <td class="num col-wide cell-cache">${clampPct(g.cacheHitPercent).toFixed(1)}%</td>
         <td class="num col-wide" title="${fmtExact(g.outputTokens)}">${fmtCompact(g.outputTokens)}</td>
         <td class="num cell-tokens ${metricClass("totalTokens")}" title="${fmtExact(g.totalTokens)}">${fmtCompact(g.totalTokens)}</td>
-        <td class="num cell-value ${metricClass("costUsd")}" title="Plan-equiv ${fmtUsd(g.planEquivalentUsd)} · API ${fmtUsd(g.billedCostUsd)}">${fmtUsd(g.costUsd)}</td>
+        <td class="num cell-value ${metricClass("costUsd")}" title="${escapeHtml(isFullyUnpriced(g) ? `All ${fmtExact(g.turns)} turns unpriced — excluded from USD totals` : `Plan-equiv ${fmtGroupPlanCost(g)} · API ${fmtGroupApiCost(g)}${unpricedTooltipSuffix(g)}`)}">${fmtRowUsd(g)}</td>
         <td class="num col-wide cell-share">${fmtShare(sharePct)}</td>
       </tr>
       <tr class="row-detail" id="row-detail-${i}"${open ? "" : " hidden"}>

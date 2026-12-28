@@ -10,10 +10,67 @@ from pathlib import Path
 from typing import Any
 
 from openbill.config import OpenBillConfig
-from openbill.parsers.base import UsageEvent, infer_provider_from_model, parse_timestamp_ms, safe_int
-from openbill.pricing import estimate_cost_usd
+from openbill.parsers.base import (
+    SCHEMA_VERSION,
+    UsageEvent,
+    infer_provider_from_model,
+    join_quality_flags,
+    parse_timestamp_ms,
+    parse_timestamp_ms_info,
+    safe_cost_usd,
+    safe_int,
+    safe_path_status,
+    safe_walk_suffix,
+)
+from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import normalize_project
+from openbill.schema import sqlite_ro_uri
 from openbill.storage import UsageStore
+
+
+_OMP_PLAN_PROVIDERS = frozenset(
+    {
+        "openai-codex",
+        "google-antigravity",
+        "anthropic-oauth",
+        "github-copilot",
+    }
+)
+_OMP_API_PROVIDERS = frozenset(
+    {
+        "openrouter",
+        "openai",
+        "anthropic",
+        "google",
+        "google-ai",
+        "gemini",
+        "deepseek",
+        "xai",
+        "mistral",
+        "groq",
+        "together",
+        "fireworks",
+        "bedrock",
+        "aws-bedrock",
+        "vertex",
+        "google-vertex",
+        "azure",
+        "perplexity",
+        "cerebras",
+        "sambanova",
+        "nvidia",
+        "moonshot",
+        "qwen",
+        "venice",
+        "chutes",
+        "deepinfra",
+        "replicate",
+        "cohere",
+        "ai21",
+        "huggingface",
+        "openai-compatible",
+    }
+)
 
 
 def omp_agent_dir() -> Path:
@@ -26,31 +83,44 @@ def omp_agent_dir() -> Path:
 def parse_omp_session_file(
     path: Path,
     custom_pricing: dict[str, dict[str, float]] | None = None,
+    *,
+    raise_on_error: bool = False,
 ) -> list[UsageEvent]:
     session_id = path.stem
     parent_slug = path.parent.name
     source_file = str(path)
+    pricing_tag = f"{PRICING_VERSION}:{custom_pricing_fingerprint(custom_pricing)}"
     cwd = ""
     current_model = "unknown"
     current_provider = "ohmypi"
     events: list[UsageEvent] = []
+    parse_errors = 0
+    valid_lines = 0
+    last_nonblank_malformed = False
 
     try:
-        with path.open("r", encoding="utf-8", errors="ignore") as fh:
-            for idx, line in enumerate(fh):
-                line = line.strip()
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, raw_line in enumerate(fh):
+                line = raw_line.strip()
                 if not line:
                     continue
                 try:
                     obj = json.loads(line)
                 except Exception:
+                    parse_errors += 1
+                    last_nonblank_malformed = True
                     continue
+                valid_lines += 1
+                last_nonblank_malformed = False
                 if not isinstance(obj, dict):
                     continue
 
                 rec_type = obj.get("type")
-                if rec_type == "session" and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
-                    cwd = obj["cwd"].strip()
+                if rec_type == "session":
+                    if isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                        cwd = obj["cwd"].strip()
+                    if isinstance(obj.get("id"), str) and obj["id"].strip():
+                        session_id = obj["id"].strip()
                 elif rec_type == "model_change":
                     if isinstance(obj.get("model"), str) and obj["model"].strip():
                         current_model = obj["model"].strip()
@@ -64,11 +134,19 @@ def parse_omp_session_file(
                     if not isinstance(usage, dict):
                         continue
 
+                    flags: list[str] = []
                     fresh_in = safe_int(usage.get("input"))
                     cache_read = safe_int(usage.get("cacheRead"))
                     cache_write = safe_int(usage.get("cacheWrite"))
-                    out_tok = safe_int(usage.get("output"))
+                    raw_out = safe_int(usage.get("output"))
                     reasoning = safe_int(usage.get("reasoningTokens"))
+                    # Verified against live OMP JSONL: `usage.output` already includes `reasoningTokens`.
+                    if reasoning > raw_out:
+                        out_tok = reasoning
+                        flags.append("reasoning_exceeded_output")
+                    else:
+                        out_tok = raw_out
+
                     if (fresh_in + cache_read + cache_write + out_tok) == 0:
                         continue
 
@@ -76,17 +154,20 @@ def parse_omp_session_file(
                     provider = str(msg.get("provider") or obj.get("provider") or current_provider).strip().lower()
                     provider = provider or infer_provider_from_model(model, "ohmypi")
 
-                    ts_ms = parse_timestamp_ms(obj.get("timestamp")) or parse_timestamp_ms(msg.get("timestamp"))
+                    ts_ms, naive_ts = parse_timestamp_ms_info(obj.get("timestamp"))
                     if ts_ms is None:
+                        ts_ms, naive_ts = parse_timestamp_ms_info(msg.get("timestamp"))
+                    if naive_ts:
+                        flags.append("naive_timestamp_utc")
+                    if ts_ms is None:
+                        flags.append("missing_timestamp_fallback")
                         try:
                             ts_ms = int(path.stat().st_mtime * 1000)
                         except OSError:
                             ts_ms = int(time.time() * 1000)
 
-                    reported_cost: float | None = None
                     cost_obj = usage.get("cost")
-                    if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float)) and cost_obj["total"] > 0:
-                        reported_cost = float(cost_obj["total"])
+                    reported_cost = safe_cost_usd(cost_obj.get("total")) if isinstance(cost_obj, dict) else None
 
                     cost_usd, cost_source = estimate_cost_usd(
                         model=model,
@@ -97,14 +178,28 @@ def parse_omp_session_file(
                         reasoning=reasoning,
                         reported_cost_usd=reported_cost,
                         custom_pricing=custom_pricing,
+                        ts_ms=ts_ms,
                     )
+                    if cost_source == "unpriced":
+                        flags.append("unpriced_model")
 
                     proj_key, proj_name = normalize_project(cwd, fallback_label=parent_slug)
-                    billing_mode = "plan" if provider in ("openai-codex", "google-antigravity", "anthropic-oauth") else (
-                        "api" if reported_cost is not None else "plan"
-                    )
+                    # Determine billing mode strictly from provider/harness semantics (INDEPENDENT of cost_source!)
+                    if reported_cost is not None:
+                        billing_mode = "api"
+                    elif provider in _OMP_PLAN_PROVIDERS:
+                        billing_mode = "plan"
+                    elif provider in _OMP_API_PROVIDERS:
+                        billing_mode = "api"
+                    else:
+                        billing_mode = "unknown"
+                        flags.append("billing_unknown")
 
-                    entry_id = str(obj.get("id") or idx)
+                    raw_entry_id = str(obj.get("id") or "").strip()
+                    entry_id = raw_entry_id or f"line-{idx}"
+                    if not raw_entry_id:
+                        flags.append("fallback_line_id")
+
                     events.append(
                         UsageEvent(
                             event_id=f"ohmypi:{session_id}:{entry_id}",
@@ -125,10 +220,20 @@ def parse_omp_session_file(
                             cost_source=cost_source,
                             billing_mode=billing_mode,
                             source_file=source_file,
+                            request_id=raw_entry_id,
+                            source_id=f"{path.stem}:{entry_id}",
+                            pricing_version=pricing_tag,
+                            schema_version=SCHEMA_VERSION,
+                            data_quality_flags=join_quality_flags(flags),
+                            rank_score=out_tok,
                         )
                     )
     except OSError:
+        if raise_on_error:
+            raise
         return []
+    if raise_on_error and (last_nonblank_malformed or (parse_errors > 0 and valid_lines == 0)):
+        raise OSError(f"incomplete_or_corrupt_jsonl: {path}")
     return events
 
 
@@ -138,7 +243,7 @@ def sync_omp_usage_history(store: UsageStore, agent_dir: Path) -> int:
     if not db_path.exists():
         return 0
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+        con = sqlite3.connect(sqlite_ro_uri(db_path), uri=True, timeout=3.0)
         con.row_factory = sqlite3.Row
     except sqlite3.Error:
         return 0
@@ -203,36 +308,72 @@ def sync_omp_usage_history(store: UsageStore, agent_dir: Path) -> int:
     return saved
 
 
-def sync_ohmypi(store: UsageStore, cfg: OpenBillConfig) -> dict[str, int]:
+def sync_ohmypi(store: UsageStore, cfg: OpenBillConfig) -> dict[str, Any]:
     agent_dir = omp_agent_dir()
-    if not agent_dir.exists():
-        return {"files_scanned": 0, "files_updated": 0, "events": 0}
+    agent_st = safe_path_status(agent_dir)
+    if agent_st == "missing":
+        return {"files_scanned": 0, "files_updated": 0, "events": 0, "scanComplete": True}
+    if agent_st != "dir":
+        return {"files_scanned": 0, "files_updated": 0, "events": 0, "scanComplete": False}
 
     sync_omp_usage_history(store, agent_dir)
 
     sess_dir = agent_dir / "sessions"
-    if not sess_dir.exists():
-        return {"files_scanned": 0, "files_updated": 0, "events": 0}
+    sess_st = safe_path_status(sess_dir)
+    if sess_st == "missing":
+        return {"files_scanned": 0, "files_updated": 0, "events": 0, "scanComplete": True}
+    if sess_st != "dir":
+        return {"files_scanned": 0, "files_updated": 0, "events": 0, "scanComplete": False}
 
-    indexed = store.get_indexed_files("ohmypi")
+    pricing_tag = f"{PRICING_VERSION}:{custom_pricing_fingerprint(cfg.custom_pricing)}"
+    indexed = store.get_indexed_files_meta("ohmypi")
+    paths, scan_complete = safe_walk_suffix(sess_dir, ".jsonl")
     active: set[str] = set()
-    updated = 0
-    total_events = 0
+    to_commit: list[dict[str, Any]] = []
+    read_errors = 0
     now_ms = int(time.time() * 1000)
 
-    for path in sess_dir.rglob("*.jsonl"):
+    for path in paths:
         sf = str(path)
         active.add(sf)
         try:
             st = path.stat()
         except OSError:
+            read_errors += 1
             continue
         prev = indexed.get(sf)
-        if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+        if (
+            prev is not None
+            and prev["mtime_ns"] == st.st_mtime_ns
+            and prev["size_bytes"] == st.st_size
+            and prev["schema_version"] == SCHEMA_VERSION
+            and prev["pricing_version"] == pricing_tag
+        ):
             continue
-        evts = parse_omp_session_file(path, cfg.custom_pricing)
-        total_events += store.replace_file_events("ohmypi", sf, st.st_mtime_ns, st.st_size, now_ms, evts)
-        updated += 1
+        try:
+            evts = parse_omp_session_file(path, cfg.custom_pricing, raise_on_error=True)
+        except OSError:
+            read_errors += 1
+            continue
+        to_commit.append(
+            {
+                "source_file": sf,
+                "mtime_ns": st.st_mtime_ns,
+                "size_bytes": st.st_size,
+                "indexed_at_ms": now_ms,
+                "events": evts,
+                "schema_version": SCHEMA_VERSION,
+                "pricing_version": pricing_tag,
+            }
+        )
 
-    store.prune_missing_files("ohmypi", active)
-    return {"files_scanned": len(active), "files_updated": updated, "events": total_events}
+    authoritative = scan_complete and read_errors == 0
+    total_events, _ = store.replace_files_batch(
+        "ohmypi", to_commit, active_files=active if authoritative else None
+    )
+    return {
+        "files_scanned": len(active),
+        "files_updated": len(to_commit),
+        "events": total_events,
+        "scanComplete": authoritative,
+    }

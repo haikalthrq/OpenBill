@@ -318,7 +318,14 @@ class TestAutoPushReconcile(_ProfileCase):
                 events=body["events"],
                 replace_all=body["replaceAll"],
             )
-            return {"ingested": len(body["events"])}
+            return {
+                "ok": True,
+                "nodeId": body["nodeId"],
+                "ingested": len(body["events"]),
+                "rejected": 0,
+                "committed": bool(body.get("commitBatch", True)),
+                "committedRows": body.get("expectedRows", len(body["events"])),
+            }
 
         def push() -> list[bool]:
             bodies.clear()
@@ -797,7 +804,14 @@ class TestReviewRegressions(_ProfileCase):
                 events=body["events"],
                 replace_all=body["replaceAll"],
             )
-            return {"ingested": len(body["events"])}
+            return {
+                "ok": True,
+                "nodeId": body["nodeId"],
+                "ingested": len(body["events"]),
+                "rejected": 0,
+                "committed": bool(body.get("commitBatch", True)),
+                "committedRows": body.get("expectedRows", len(body["events"])),
+            }
 
         def fake_sync(s: UsageStore, c: OpenBillConfig) -> dict:
             sync_antigravity(s, c)
@@ -922,7 +936,14 @@ class TestEdgeRegressions(_ProfileCase):
                 events=body["events"],
                 replace_all=body["replaceAll"],
             )
-            return {"ingested": len(body["events"])}
+            return {
+                "ok": True,
+                "nodeId": body["nodeId"],
+                "ingested": len(body["events"]),
+                "rejected": 0,
+                "committed": bool(body.get("commitBatch", True)),
+                "committedRows": body.get("expectedRows", len(body["events"])),
+            }
 
         def fake_sync(s: UsageStore, c: OpenBillConfig) -> dict:
             sync_antigravity(s, c)

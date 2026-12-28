@@ -42,6 +42,7 @@ from openbill.parsers.antigravity import (
 from openbill.pacing import valid_window_duration_sec
 from openbill.parsers.base import parse_timestamp_ms
 from openbill.parsers.opencode import opencode_db_path
+from openbill.schema import sanitize_nonfinite, sqlite_ro_uri
 from openbill.storage import UsageStore
 
 
@@ -543,7 +544,7 @@ def read_opencode_local_account(active_providers: list[str]) -> dict[str, Any]:
     email: str | None = None
     if db_path.exists():
         try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            con = sqlite3.connect(sqlite_ro_uri(db_path), uri=True, timeout=2.0)
             for sql in (
                 "SELECT email FROM control_account WHERE active = 1 AND email IS NOT NULL LIMIT 1",
                 "SELECT email FROM account WHERE email IS NOT NULL LIMIT 1",
@@ -979,7 +980,7 @@ class QuotaManager:
                 if isinstance(data, dict):
                     self._cached_live[ag] = {
                         "status": r["status"],
-                        "data": data,
+                        "data": sanitize_nonfinite(data),
                         "fetched_ms": int(r["fetched_ms"]),
                         "error": r.get("error_text"),
                     }
@@ -1218,6 +1219,7 @@ class QuotaManager:
             api_scope = "30d" if int(w30.get("turns") or 0) > 0 else "all"
             window_stats = {
                 "last5hTurns": int(w5.get("turns") or 0),
+                "last5hUnpricedTurns": int(w5.get("unpriced_turns") or 0),
                 "last5hTokens": int(
                     (w5.get("input_tokens") or 0)
                     + (w5.get("cache_read_tokens") or 0)
@@ -1226,6 +1228,7 @@ class QuotaManager:
                 ),
                 "last5hCostUsd": round(float(w5.get("cost_usd") or 0.0), 4),
                 "last7dTurns": int(w7.get("turns") or 0),
+                "last7dUnpricedTurns": int(w7.get("unpriced_turns") or 0),
                 "last7dTokens": int(
                     (w7.get("input_tokens") or 0)
                     + (w7.get("cache_read_tokens") or 0)
@@ -1235,8 +1238,14 @@ class QuotaManager:
                 "last7dCostUsd": round(float(w7.get("cost_usd") or 0.0), 4),
                 "apiScope": api_scope,
                 "last30dTurns": int(w_all.get("turns") or 0),
+                "last30dUnpricedTurns": int(w_all.get("unpriced_turns") or 0),
+                "last30dBilledTurns": int(w_all.get("billed_turns") or 0),
+                "last30dBilledUnpricedTurns": int(w_all.get("billed_unpriced_turns") or 0),
+                "last30dUnknownBillingTurns": int(w_all.get("unknown_billing_turns") or 0),
                 "last30dTokens": int(w_all.get("tokens") or 0),
                 "last30dCostUsd": round(float(w_all.get("cost_usd") or 0.0), 4),
+                "last30dBilledCostUsd": round(float(w_all.get("billed_cost_usd") or 0.0), 4),
+                "last30dPlanEquivalentUsd": round(float(w_all.get("plan_equivalent_usd") or 0.0), 4),
                 "activeProviders": w_all.get("providers") or [],
                 "topModel": w_all.get("topModel"),
                 "topModels": w_all.get("topModels") or [],
@@ -1263,16 +1272,18 @@ class QuotaManager:
             )
             providers.append(row)
 
-        return {
-            "nodeId": self.cfg.node_id,
-            "nodeName": self.cfg.node_name,
-            "nodeRole": self.cfg.node_role,
-            "liveProbesEnabled": live_enabled,
-            "refreshing": refreshing,
-            "fetchedAt": _iso_from_ms(now_ms),
-            "liveCachedAt": _iso_from_ms(latest_live_ms),
-            "providers": providers,
-        }
+        return sanitize_nonfinite(
+            {
+                "nodeId": self.cfg.node_id,
+                "nodeName": self.cfg.node_name,
+                "nodeRole": self.cfg.node_role,
+                "liveProbesEnabled": live_enabled,
+                "refreshing": refreshing,
+                "fetchedAt": _iso_from_ms(now_ms),
+                "liveCachedAt": _iso_from_ms(latest_live_ms),
+                "providers": providers,
+            }
+        )
 
     def _build_agent_row(
         self,
@@ -1335,16 +1346,17 @@ class QuotaManager:
                 "source": "live_cli" if live_enabled else "cached_cli",
                 "observedAt": _iso_from_ms(obs_ms),
                 "staleError": last_error,
-                "fiveHour": _apply_expired_reset(data["fiveHour"], now_ms),
-                "weekly": _apply_expired_reset(data["weekly"], now_ms),
+                "fiveHour": _apply_expired_reset(data.get("fiveHour") if isinstance(data.get("fiveHour"), dict) else closed_window(), now_ms),
+                "weekly": _apply_expired_reset(data.get("weekly") if isinstance(data.get("weekly"), dict) else closed_window(), now_ms),
                 "extra": data.get("extra", []),
                 "groups": [
                     {
                         **g,
-                        "fiveHour": _apply_expired_reset(g["fiveHour"], now_ms),
-                        "weekly": _apply_expired_reset(g["weekly"], now_ms),
+                        "fiveHour": _apply_expired_reset(g.get("fiveHour") if isinstance(g.get("fiveHour"), dict) else closed_window(), now_ms),
+                        "weekly": _apply_expired_reset(g.get("weekly") if isinstance(g.get("weekly"), dict) else closed_window(), now_ms),
                     }
                     for g in data.get("groups", [])
+                    if isinstance(g, dict)
                 ],
                 "codexCredits": bool(data.get("codexCredits", False)),
             }

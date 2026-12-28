@@ -10,6 +10,7 @@ from pathlib import Path
 from openbill import __version__
 from openbill.aggregator import HubAggregator
 from openbill.config import default_data_dir, load_config
+from openbill.migrate import rollback_migration, run_migration
 from openbill.pusher import run_pusher_loop
 from openbill.quotas import QuotaManager
 from openbill.server import create_server
@@ -71,6 +72,16 @@ def main(argv: list[str] | None = None) -> int:
     p_quota = sub.add_parser("quota", help="Print JSON quota & reset-window report to stdout and exit")
     p_quota.add_argument("--no-live", action="store_true", help="Read local logs only without running CLI probes")
 
+    p_mig = sub.add_parser("migrate", help="Safe historical DB migration, dry-run reconciliation, and rollback")
+    mig_group = p_mig.add_mutually_exclusive_group(required=True)
+    mig_group.add_argument("--dry-run", action="store_true", help="Run read-only shadow migration & print reconciliation JSON")
+    mig_group.add_argument("--apply", action="store_true", help="Create verified WAL backup and apply migration live")
+    mig_group.add_argument("--rollback", metavar="BACKUP_PATH", help="Verify and restore a previous backup database")
+    p_mig.add_argument("--db", help="Explicit SQLite database path (overrides config cache_db_path)")
+    p_mig.add_argument("--force-target", action="store_true", help="Allow rollback into a different target DB path than recorded in manifest")
+    p_mig.add_argument("--backup-dir", help="Custom directory for migration backups (with --apply)")
+    p_mig.add_argument("--report", help="Optional path to write JSON reconciliation report")
+
     args = parser.parse_args(argv)
     cmd = args.command or "serve"
     cfg = load_config(args.config)
@@ -118,6 +129,22 @@ def main(argv: list[str] | None = None) -> int:
             once=bool(args.once),
             wake_wsl=bool(args.wake_wsl),
         )
+
+    if cmd == "migrate":
+        if args.db:
+            cfg.cache_db_path = str(Path(args.db).expanduser())
+        if args.rollback:
+            res = rollback_migration(cfg.cache_db_path, args.rollback, force_target=bool(args.force_target))
+            print(json.dumps(res, indent=2))
+            return 0
+        res = run_migration(
+            cfg,
+            apply=bool(args.apply),
+            backup_dir=args.backup_dir,
+            report_path=args.report,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
 
     store = UsageStore(cfg.cache_db_path)
     quotas = QuotaManager(store, cfg)
