@@ -120,9 +120,36 @@ def parse_opencode_db(
         return []
 
     try:
-        sess_cols = {r[1] for r in con.execute("PRAGMA table_info(session)").fetchall()}
+        tables = {
+            r[0]
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "message" in tables:
+            msg_table = "message"
+            sess_table = "session" if "session" in tables else None
+        elif "session_message" in tables:
+            msg_table = "session_message"
+            sess_table = "session_v2" if "session_v2" in tables else ("session" if "session" in tables else None)
+        else:
+            return []
+
+        has_project = "project" in tables
+        sess_cols = (
+            {r[1] for r in con.execute(f"PRAGMA table_info({sess_table})").fetchall()}
+            if sess_table
+            else set()
+        )
         sess_created_sel = "s.time_created AS sess_created" if "time_created" in sess_cols else "NULL AS sess_created"
         proj_id_sel = "s.project_id AS proj_id" if "project_id" in sess_cols else "NULL AS proj_id"
+        sess_dir_sel = "s.directory AS sess_dir" if "directory" in sess_cols else "NULL AS sess_dir"
+        sess_join = f"LEFT JOIN {sess_table} s ON s.id = m.session_id" if sess_table else ""
+        if has_project and "project_id" in sess_cols:
+            proj_join = "LEFT JOIN project p ON p.id = s.project_id"
+            proj_sel = "p.worktree AS proj_worktree, p.name AS proj_name"
+        else:
+            proj_join = ""
+            proj_sel = "NULL AS proj_worktree, NULL AS proj_name"
+
         rows = con.execute(
             f"""
             SELECT m.id AS msg_id,
@@ -131,12 +158,11 @@ def parse_opencode_db(
                    m.data AS msg_data,
                    {sess_created_sel},
                    {proj_id_sel},
-                   s.directory AS sess_dir,
-                   p.worktree AS proj_worktree,
-                   p.name AS proj_name
-            FROM message m
-            LEFT JOIN session s ON s.id = m.session_id
-            LEFT JOIN project p ON p.id = s.project_id
+                   {sess_dir_sel},
+                   {proj_sel}
+            FROM {msg_table} m
+            {sess_join}
+            {proj_join}
             WHERE m.data LIKE '%"tokens"%'
             """
         ).fetchall()

@@ -160,6 +160,24 @@ class TestParsersAndNormalization(unittest.TestCase):
             self.assertEqual(oc_events[0].input_tokens, 500)
             self.assertEqual(oc_events[0].cache_read_tokens, 9000)
 
+            # OpenCode v2 SQLite schema (session_v2 + session_message)
+            oc_v2_db = Path(td) / "opencode_v2.db"
+            con_v2 = sqlite3.connect(str(oc_v2_db))
+            con_v2.executescript("""
+                CREATE TABLE project (id TEXT, worktree TEXT, name TEXT);
+                CREATE TABLE session_v2 (id TEXT, project_id TEXT, directory TEXT, time_created INTEGER);
+                CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+            """)
+            con_v2.execute("INSERT INTO project VALUES ('p1', 'D:/My Files/Personal Project/OpenBill', 'OpenBill')")
+            con_v2.execute("INSERT INTO session_v2 VALUES ('s2', 'p1', 'D:/My Files/Personal Project/OpenBill', 1791828060000)")
+            con_v2.execute("INSERT INTO session_message VALUES ('m2', 's2', 'assistant', 1, 1791828060868, 1791828060900, ?)", (json.dumps(msg),))
+            con_v2.commit()
+            con_v2.close()
+            oc_v2_events = parse_opencode_db(oc_v2_db, raise_on_error=True)
+            self.assertEqual(len(oc_v2_events), 1)
+            self.assertEqual(oc_v2_events[0].project_key, "openbill")
+            self.assertEqual(oc_v2_events[0].cache_read_tokens, 9000)
+
             # Oh-My-Pi session + agent.db
             omp_dir = Path(td) / "omp_agent"
             sess_f = omp_dir / "sessions" / "--D--My Files-Personal Project-OpenBill--" / "s1.jsonl"
