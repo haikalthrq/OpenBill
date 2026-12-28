@@ -330,7 +330,7 @@ class TestAntigravityOrderedPrefixAndFaultTolerance(unittest.TestCase):
             p_b = write_conv("conv-b", [root_prompt, shared_turn, user_b, identical_post])
 
             store = UsageStore(root / "cache.db")
-            cfg = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", agy_profiles_enabled=False, cache_db_path=str(root / "cache.db"))
+            cfg = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "cache.db"))
             try:
                 with mock.patch("openbill.parsers.antigravity.antigravity_brain_dirs", return_value=[brain]):
                     sync_antigravity(store, cfg)
@@ -470,7 +470,7 @@ class TestAtomicStagedPushReconcileAndWsl(unittest.TestCase):
             now_ms = int(time.time() * 1000)
             hub_cfg = OpenBillConfig(
                 node_id="vps", node_name="VPS", node_role="vps", host="127.0.0.1", port=0,
-                ingest_token="tok-123", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False,
+                ingest_token="tok-123", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False,
                 cache_db_path=str(root / "hub.db"),
             )
             srv = create_server(hub_cfg, mode="hub", auto_sync=False)
@@ -523,7 +523,7 @@ class TestAtomicStagedPushReconcileAndWsl(unittest.TestCase):
                 l1 = {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-26T10:00:10Z", "model": "gemini-4-neon-high", "input_tokens": 500, "output_tokens": 50, "content": "Hi"}
                 p_a.write_text(json.dumps(l0) + "\n" + json.dumps(l1) + "\n", encoding="utf-8")
 
-                pc_cfg = OpenBillConfig(node_id="pc-real", node_name="PC", node_role="pc", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(root / "pc_real.db"))
+                pc_cfg = OpenBillConfig(node_id="pc-real", node_name="PC", node_role="pc", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "pc_real.db"))
                 pc_store = UsageStore(pc_cfg.cache_db_path)
                 pc_quotas = QuotaManager(pc_store, pc_cfg)
                 try:
@@ -661,7 +661,7 @@ class TestDashboardConsistencyUnpricedBudgetAndTimezones(unittest.TestCase):
 
             cfg = OpenBillConfig(
                 node_id="pc", node_name="PC", node_role="pc", live_probes_enabled=False,
-                wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(Path(td) / "pc.db"),
+                wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(Path(td) / "pc.db"),
             )
             cfg.budget.monthly_usd = 10.0
             cfg.budget.daily_usd = 10.0
@@ -766,7 +766,7 @@ class TestHistoricalMigrationAndRollbackGuards(unittest.TestCase):
             orig_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
             cfg = OpenBillConfig(
                 node_id="pc", node_name="PC", node_role="pc",
-                wsl_enabled=False, agy_profiles_enabled=False,
+                wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False,
                 cache_db_path=str(db_path), config_path=str(root / "custom.json"),
             )
 
@@ -832,7 +832,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
             new_db = root / "fresh.db"
             cfg_fresh = OpenBillConfig(
                 node_id="pc", node_name="PC", node_role="pc",
-                wsl_enabled=False, agy_profiles_enabled=False,
+                wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False,
                 cache_db_path=str(new_db),
             )
             with self.assertRaises(ValueError):
@@ -909,7 +909,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
             # P2-G: Incomplete reindex MUST NOT mark schema_meta.pricing_version as complete!
             cfg_inc = OpenBillConfig(
                 node_id="pc", node_name="PC", node_role="pc",
-                wsl_enabled=False, agy_profiles_enabled=False,
+                wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False,
                 cache_db_path=str(hash_db),
             )
             with mock.patch("openbill.migrate.sync_all_agents", return_value={"elapsedMs": 1.0, "scanComplete": False}):
@@ -990,7 +990,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            pc_cfg = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(root / "pc.db"))
+            pc_cfg = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "pc.db"))
             pc_store = UsageStore(pc_cfg.cache_db_path)
             hub_store = UsageStore(root / "hub.db")
             quotas = QuotaManager(pc_store, pc_cfg)
@@ -1095,7 +1095,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
             write_tr("conv-c", [s0, s1, p_a, done])
             write_tr("conv-d", [s0, s1, p_b, done])
 
-            cfg = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(root / "agy.db"))
+            cfg = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "agy.db"))
             store = UsageStore(cfg.cache_db_path)
             try:
                 with mock.patch("openbill.parsers.antigravity.antigravity_brain_dirs", return_value=[brain]):
@@ -1152,7 +1152,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
             tr2 = write_tr2("long-b", [s0, s1, lp_b, done])
 
             store2 = UsageStore(root / "agy2.db")
-            cfg2 = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(root / "agy2.db"))
+            cfg2 = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "agy2.db"))
             try:
                 with mock.patch("openbill.parsers.antigravity.antigravity_brain_dirs", return_value=[brain2]):
                     sync_antigravity(store2, cfg2)
@@ -1235,7 +1235,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
 
             cfg = OpenBillConfig(
                 node_id="pc", node_name="PC", node_role="pc", live_probes_enabled=False,
-                wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(root / "cache.db"),
+                wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "cache.db"),
             )
             cfg.budget.daily_usd = 5.0
             store = UsageStore(cfg.cache_db_path)
@@ -1502,7 +1502,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
                     "agy", "cached_tr.jsonl", 1, 10, 1000,
                     [UsageEvent("agy:c1:1:0", "agy", "google", "gemini-4-neon-high", "p", "P", "", "c1", 1_798_000_000_000, 100, 0, 0, 10, 0, 0.001, "estimated", "plan", "cached_tr.jsonl")],
                 )
-                cfg_agy = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(root / "hub.db"))
+                cfg_agy = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "hub.db"))
                 with (
                     mock.patch.dict(os.environ, {"ANTIGRAVITY_BRAIN_DIR": str(root / "locked_brain")}),
                     mock.patch("openbill.parsers.base.os.stat", side_effect=PermissionError("denied")),
@@ -1531,7 +1531,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
             # AND rejects non-finite quota floats (1e309) before persistence!
             hub_cfg = OpenBillConfig(
                 node_id="vps", node_name="VPS", node_role="vps", host="127.0.0.1", port=0,
-                ingest_token="tok-p4b", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False,
+                ingest_token="tok-p4b", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False,
                 cache_db_path=str(root / "hub_srv.db"),
             )
             srv = create_server(hub_cfg, mode="hub", auto_sync=False)
@@ -1683,7 +1683,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
                 )
             finally:
                 st_wsl.close()
-            cfg_wsl_on = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=True, wsl_distros=[], agy_profiles_enabled=False, cache_db_path=str(root / "wsl_mig.db"))
+            cfg_wsl_on = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=True, wsl_distros=[], agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "wsl_mig.db"))
             with (
                 mock.patch("openbill.migrate.sync_all_agents", return_value={"elapsedMs": 1.0, "scanComplete": True}),
                 mock.patch("openbill.wsl.platform.system", return_value="Windows"),
@@ -1693,7 +1693,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
             self.assertFalse(rep_enum_fail["complete"])
             self.assertFalse(rep_enum_fail["syncStats"]["wslReindexComplete"])
 
-            cfg_wsl_off = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(root / "wsl_mig.db"))
+            cfg_wsl_off = OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "wsl_mig.db"))
             with mock.patch("openbill.migrate.sync_all_agents", return_value={"elapsedMs": 1.0, "scanComplete": True}):
                 rep_wsl_off = run_migration(cfg_wsl_off, apply=False)
             self.assertTrue(rep_wsl_off["complete"])
@@ -1744,7 +1744,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
 
                 # 2) Local quota_cache containing inf/nan is sanitized cleanly for strict JSON
                 st_p5.upsert_quota_cache("claude", "ok", '{"fiveHour":{"available":true,"usedPercent":Infinity},"extra":[{"v":NaN}]}', 1000, None)
-                qm_p5 = QuotaManager(st_p5, OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, cache_db_path=str(root / "p5.db")))
+                qm_p5 = QuotaManager(st_p5, OpenBillConfig(node_id="pc", node_name="PC", node_role="pc", live_probes_enabled=False, wsl_enabled=False, agy_profiles_enabled=False, codex_profiles_enabled=False, cache_db_path=str(root / "p5.db")))
                 try:
                     q_out = qm_p5.get_quotas(live_override=False)
                     json.dumps(q_out, allow_nan=False)  # Must never raise ValueError!

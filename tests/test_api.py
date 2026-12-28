@@ -50,7 +50,7 @@ class TestHubAndVpsCollector(unittest.TestCase):
                 collector_token="secret-vps-token",
                 live_probes_enabled=False,
                 wsl_enabled=False,
-                agy_profiles_enabled=False,  # hermetic: ignore host ~/.agy-profiles
+                agy_profiles_enabled=False, codex_profiles_enabled=False,  # hermetic: ignore host ~/.agy-profiles
                 cache_db_path=str(Path(td) / "vps.db"),
                 config_path=str(Path(td) / "vps.json"),
             )
@@ -98,7 +98,7 @@ class TestHubAndVpsCollector(unittest.TestCase):
                 port=0,
                 live_probes_enabled=False,
                 wsl_enabled=False,
-                agy_profiles_enabled=False,  # hermetic: ignore host ~/.agy-profiles
+                agy_profiles_enabled=False, codex_profiles_enabled=False,  # hermetic: ignore host ~/.agy-profiles
                 cache_db_path=str(Path(td) / "pc.db"),
                 config_path=str(Path(td) / "pc.json"),
                 remote_nodes=[

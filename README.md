@@ -14,6 +14,14 @@ Inspired by the quota UX & first-party CLI security model of [OpenMausBot](https
 | **OpenCode** | `~/.local/share/opencode/opencode.db` (read-only SQLite) | API / BYOK usage card (optional `opencode_go_probe` if on Go) |
 | **Oh-My-Pi (`omp`)** | `~/.omp/agent/sessions/**/*.jsonl` | API / BYOK usage card (spend, tokens, active providers) |
 
+### Multiple Codex accounts (isolated profiles)
+
+Every `~/.codex-profiles/<name>/` holding a standard Codex marker (`sessions`, `archived_sessions`, `log`, `config.toml`, `auth.json`, `history.jsonl`, `version.json` or `state_*.sqlite`), for example one used by a `codex2` wrapper that sets `CODEX_HOME`, is discovered automatically. It appears on the same node as its own `OpenAI Codex (<name>)` quota card, agent filter option, and token/cost rows, stored under the agent key `codex:<name>`. Names follow the same rules as Antigravity profiles below; `codex` is reserved.
+
+Live checks run `codex app-server` with `CODEX_HOME` set to the profile and all `CODEX_*`/`OPENAI_*` variables removed, one Codex probe at a time. OpenBill reads only session rollouts from a profile; `auth.json` is never opened (only its file metadata is checked, to notice a new sign-in). Symlinks that lead outside a profile are ignored for reads, and a profile whose `sessions`, `archived_sessions`, `config.toml` or `auth.json` do so is not probed.
+
+Optional keys: `codex_profiles_enabled` (default `true`), `codex_profiles_dir` (default `~/.codex-profiles`), and `codex_profile_labels` such as `{ "codex2": "Work account" }`, shown until the first live check reports the account email. The first two can also be set with `OPENBILL_CODEX_PROFILES_ENABLED` and `OPENBILL_CODEX_PROFILES_DIR`. A per-profile binary can be set with `cli_paths["codex:<name>"]`. Adding or removing a profile triggers the same Auto-Push reconciliation described below.
+
 ### Multiple Antigravity accounts (isolated profiles)
 
 Every `~/.agy-profiles/<name>/` that contains `.gemini/antigravity-cli` or `.gemini/antigravity` (for example one used by a wrapper such as `agy2`) is discovered automatically. It appears on the same node as its own `Antigravity (<name>)` quota card, agent filter option, and token/cost rows, stored under the agent key `agy:<name>`. Names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` and are lowercased.

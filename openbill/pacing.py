@@ -26,7 +26,7 @@ QUOTA_WINDOWS = (("fiveHour", "5h"), ("weekly", "weekly"))
 
 # WSL cards report "live-cli"; hyphens are normalized before matching
 _HISTORY_SOURCES = ("live_cli", "cached_cli", "local_log")
-_AGY_PROFILE_PREFIX = "agy:"
+_PROFILE_PREFIXES = ("agy:", "codex:")
 # Mirrors EMAIL_RE in web/app.js
 _EMAIL_RE = re.compile(
     r"[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
@@ -95,8 +95,9 @@ def _norm_text(value: Any) -> str:
 def quota_account_key(node_id: str, agent: str, account: dict[str, Any] | None) -> str:
     """History identity: the signed-in account when it has a real email, otherwise the node."""
     raw = str(agent or "").strip()
-    if raw.startswith(_AGY_PROFILE_PREFIX):
-        norm_agent = f"{_AGY_PROFILE_PREFIX}{raw[len(_AGY_PROFILE_PREFIX):].strip()}"
+    prefix = next((p for p in _PROFILE_PREFIXES if raw.startswith(p)), None)
+    if prefix:
+        norm_agent = f"{prefix}{raw[len(prefix):].strip()}"
     else:
         norm_agent = raw.lower()
     acc = account if isinstance(account, dict) else {}

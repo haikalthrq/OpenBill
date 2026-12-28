@@ -154,7 +154,7 @@ class TestDiscovery(_ProfileCase):
 
     def test_disabled_custom_dir_and_missing_dir(self) -> None:
         self.make_profile("agy2")
-        self.assertEqual(discover_agy_profiles(self.make_cfg(agy_profiles_enabled=False)), [])
+        self.assertEqual(discover_agy_profiles(self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False)), [])
         self.assertEqual(discover_agy_profiles(self.make_cfg(agy_profiles_dir=str(self.root / "nope"))), [])
         custom = self.root / "custom"
         (custom / "p1" / ".gemini" / "antigravity").mkdir(parents=True)
@@ -208,7 +208,7 @@ class TestTranscripts(_ProfileCase):
         _write_transcript(profile / ".gemini" / "antigravity-cli" / "brain", "c", 5)
         store = self.make_store()
         sync_antigravity(store, self.make_cfg())
-        sync_antigravity(store, self.make_cfg(agy_profiles_enabled=False))
+        sync_antigravity(store, self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False))
         self.assertEqual([e["agent"] for e in store.query_events()], ["agy:agy2"])
 
     def test_profile_brain_is_never_double_counted_as_primary(self) -> None:
@@ -382,7 +382,7 @@ class TestIndexingEdges(_ProfileCase):
         primary.parent.mkdir(parents=True)
         _make_symlink_or_skip(self, primary, brain)
         store = self.make_store()
-        sync_antigravity(store, self.make_cfg(agy_profiles_enabled=False))
+        sync_antigravity(store, self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False))
         self.assertEqual([e["agent"] for e in store.query_events()], ["agy"])
         sync_antigravity(store, self.make_cfg())
         self.assertEqual([e["agent"] for e in store.query_events()], ["agy:agy2"])
@@ -859,7 +859,7 @@ class TestReviewRegressions(_ProfileCase):
 
         remote = RemoteNodeConfig(id="r1", name="R1", url=f"http://127.0.0.1:{server.server_address[1]}")
         store = self.make_store("hub.db")
-        cfg = self.make_cfg(agy_profiles_enabled=False, remote_nodes=[remote])
+        cfg = self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False, remote_nodes=[remote])
         hub = HubAggregator(store, cfg, QuotaManager(store, cfg))
         hub._last_local_sync_ms = int(time.time() * 1000)
 
@@ -880,7 +880,7 @@ class TestReviewRegressions(_ProfileCase):
     def test_m4_malformed_quota_payloads_are_ignored(self) -> None:
         store = self.make_store()
         remote = RemoteNodeConfig(id="r1", name="R1", url="http://r1.invalid")
-        cfg = self.make_cfg(agy_profiles_enabled=False, remote_nodes=[remote])
+        cfg = self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False, remote_nodes=[remote])
         for node, payload in (("a", {"providers": 1, "refreshing": 1}), ("b", {"providers": [1, "x", None]})):
             store.ingest_pushed_batch(
                 node_id=node, node_name=node, node_role="pc", pushed_ms=1, events=[], quotas_json=json.dumps(payload)
@@ -905,7 +905,7 @@ class TestEdgeRegressions(_ProfileCase):
 
     def _remote_hub(self, **overrides: object) -> HubAggregator:
         remote = RemoteNodeConfig(id="r1", name="R1", url="http://r1.invalid")
-        cfg = self.make_cfg(agy_profiles_enabled=False, remote_nodes=[remote], **overrides)
+        cfg = self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False, remote_nodes=[remote], **overrides)
         store = self.make_store("hub.db")
         hub = HubAggregator(store, cfg, QuotaManager(store, cfg))
         hub._last_local_sync_ms = int(time.time() * 1000)
@@ -1121,7 +1121,7 @@ class TestFinalPolish(_ProfileCase):
 
     def _remote_hub(self) -> HubAggregator:
         remote = RemoteNodeConfig(id="r1", name="R1", url="http://r1.invalid")
-        cfg = self.make_cfg(agy_profiles_enabled=False, remote_nodes=[remote])
+        cfg = self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False, remote_nodes=[remote])
         store = self.make_store("hub.db")
         hub = HubAggregator(store, cfg, QuotaManager(store, cfg))
         hub._last_local_sync_ms = int(time.time() * 1000)
@@ -1233,7 +1233,7 @@ class TestAgentOptionsScript(unittest.TestCase):
         start = app.index("function renderAgentOptions(")
         function = app[start : app.index("function updateExportLink(", start)]
         script = """
-const AGY_PROFILE_PREFIX = "agy:", FAMILY_SHADES = 5;
+const AGY_PROFILE_PREFIX = "agy:", CODEX_PROFILE_PREFIX = "codex:", FAMILY_SHADES = 5;
 let profileColorMap = new Map();
 const sel = { dataset: {}, writes: 0, value: "", set innerHTML(v) { this.html = v; this.writes += 1; } };
 const document = { getElementById: () => sel };
@@ -1259,7 +1259,7 @@ console.log(JSON.stringify({ keys: [...sel.html.matchAll(/value="([^"]+)"/g)].ma
 
         script = (
             '''
-const AGY_PROFILE_PREFIX = "agy:", FAMILY_SHADES = 5, AGENT_NAMES = { agy: "Antigravity" }, AGENT_COLORS = {};
+const AGY_PROFILE_PREFIX = "agy:", CODEX_PROFILE_PREFIX = "codex:", FAMILY_SHADES = 5, AGENT_NAMES = { agy: "Antigravity" }, AGENT_COLORS = {};
 let profileColorMap = new Map();
 const sel = { dataset: {}, value: "", set innerHTML(v) { this.html = v; } };
 const document = { getElementById: () => sel };
@@ -1354,7 +1354,7 @@ class TestDashboardAndIngest(_ProfileCase):
     def test_idle_pushed_and_remote_profiles_are_selectable(self) -> None:
         store = self.make_store()
         remote = RemoteNodeConfig(id="r1", name="R1", url="http://r1.invalid")
-        cfg = self.make_cfg(agy_profiles_enabled=False, remote_nodes=[remote])
+        cfg = self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False, remote_nodes=[remote])
         store.ingest_pushed_batch(
             node_id="pc",
             node_name="PC",
@@ -1383,7 +1383,7 @@ class TestDashboardAndIngest(_ProfileCase):
 
         # The hub itself has no local profiles: everything about `agy:agy2` comes from the push
         hub_store = self.make_store("hub.db")
-        hub_cfg = self.make_cfg(agy_profiles_enabled=False)
+        hub_cfg = self.make_cfg(agy_profiles_enabled=False, codex_profiles_enabled=False)
         hub_store.ingest_pushed_batch(
             node_id="pc",
             node_name="PC",
