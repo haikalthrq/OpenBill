@@ -245,11 +245,15 @@ class TestProfileContainment(_ProfileCase):
         sync_antigravity(store, cfg)
         self.assertEqual([e["session_id"] for e in store.query_events()], ["own"])
 
-    def test_escaping_google_accounts_is_ignored(self) -> None:
+    def test_escaping_account_metadata_is_ignored(self) -> None:
         profile = self.make_profile("agy2")
-        outside = self.root / "accounts.json"
-        outside.write_text('{"active": "primary@example.com"}', encoding="utf-8")
-        _make_symlink_or_skip(self, (profile / ".gemini" / "google_accounts.json"), outside)
+        outside = self.root / "oauth_token.json"
+        outside.write_text('{"id_token_email": "primary@example.com"}', encoding="utf-8")
+        _make_symlink_or_skip(
+            self,
+            (profile / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified"),
+            outside,
+        )
         account = read_antigravity_local_account(profile, "agy2")
         assert account is not None
         self.assertIsNone(account["email"])
@@ -390,7 +394,11 @@ class TestIndexingEdges(_ProfileCase):
 
 class TestProfileReplacement(_ProfileCase):
     def _sign_in(self, profile: Path, email: str) -> None:
-        (profile / ".gemini" / "google_accounts.json").write_text(json.dumps({"active": email}), encoding="utf-8")
+        cli_dir = profile / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        (cli_dir / "antigravity-oauth-token-unified").write_text(
+            json.dumps({"id_token_email": email}), encoding="utf-8"
+        )
 
     def _probe(self, manager: QuotaManager, during: object = None) -> None:
         def fake_run(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
@@ -527,8 +535,15 @@ class TestProbeIsolation(_ProfileCase):
 
     def test_probe_uses_devnull_env_and_profile_identity(self) -> None:
         profile = self.make_profile("agy2")
-        (self.home / ".gemini").mkdir()
-        (self.home / ".gemini" / "google_accounts.json").write_text('{"active": "main@example.com"}', encoding="utf-8")
+        (self.home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (self.home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified").write_text(
+            '{"id_token_email": "main@example.com"}', encoding="utf-8"
+        )
+        app_dir = self.home / "AppData" / "Roaming" / "Antigravity"
+        app_dir.mkdir(parents=True)
+        (app_dir / "app_storage.json").write_text(
+            '{"agy.onboarding.lastLoginUsername": "desktop@example.com"}', encoding="utf-8"
+        )
         done = subprocess.CompletedProcess([], 0, _usage_json(0.75), "")
         with mock.patch("openbill.quotas.subprocess.run", return_value=done) as run:
             data = probe_agy_profile_cli("/bin/agy", profile_name="agy2", profile_home=profile)
@@ -581,7 +596,16 @@ class TestProbeIsolation(_ProfileCase):
         labelled = read_antigravity_local_account(profile, "agy2", {"agy2": "Work account"})
         assert labelled is not None
         self.assertEqual(labelled["label"], "Work account")
-        (profile / ".gemini" / "google_accounts.json").write_text('{"active": "b@example.com"}', encoding="utf-8")
+        # Legacy Gemini CLI google_accounts.json must NOT be treated as an Antigravity account
+        (profile / ".gemini" / "google_accounts.json").write_text('{"active": "gemini-cli@example.com"}', encoding="utf-8")
+        still_labelled = read_antigravity_local_account(profile, "agy2", {"agy2": "Work account"})
+        assert still_labelled is not None
+        self.assertIsNone(still_labelled["email"])
+        self.assertEqual(still_labelled["label"], "Work account")
+        # Native Antigravity CLI token metadata populates the real account email
+        (profile / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified").write_text(
+            '{"id_token_email": "b@example.com"}', encoding="utf-8"
+        )
         real = read_antigravity_local_account(profile, "agy2", {"agy2": "Work account"})
         assert real is not None
         self.assertEqual(real["email"], "b@example.com")
@@ -650,7 +674,11 @@ class TestQuotaCards(_ProfileCase):
 
 class TestReviewRegressions(_ProfileCase):
     def _sign_in(self, profile: Path, email: str) -> None:
-        (profile / ".gemini" / "google_accounts.json").write_text(json.dumps({"active": email}), encoding="utf-8")
+        cli_dir = profile / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        (cli_dir / "antigravity-oauth-token-unified").write_text(
+            json.dumps({"id_token_email": email}), encoding="utf-8"
+        )
 
     def _row(self, report: dict) -> dict | None:
         return next((p for p in report["providers"] if p["agent"] == "agy:work"), None)
@@ -897,11 +925,13 @@ class TestReviewRegressions(_ProfileCase):
 
 class TestEdgeRegressions(_ProfileCase):
     def _sign_in(self, profile: Path, email: str | None) -> None:
-        path = profile / ".gemini" / "google_accounts.json"
+        cli_dir = profile / ".gemini" / "antigravity-cli"
+        path = cli_dir / "antigravity-oauth-token-unified"
         if email is None:
             path.unlink(missing_ok=True)
         else:
-            path.write_text(json.dumps({"active": email}), encoding="utf-8")
+            cli_dir.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"id_token_email": email}), encoding="utf-8")
 
     def _remote_hub(self, **overrides: object) -> HubAggregator:
         remote = RemoteNodeConfig(id="r1", name="R1", url="http://r1.invalid")
@@ -1113,11 +1143,13 @@ class TestEdgeRegressions(_ProfileCase):
 
 class TestFinalPolish(_ProfileCase):
     def _sign_in(self, profile: Path, email: str | None) -> None:
-        path = profile / ".gemini" / "google_accounts.json"
+        cli_dir = profile / ".gemini" / "antigravity-cli"
+        path = cli_dir / "antigravity-oauth-token-unified"
         if email is None:
             path.unlink(missing_ok=True)
         else:
-            path.write_text(json.dumps({"active": email}), encoding="utf-8")
+            cli_dir.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"id_token_email": email}), encoding="utf-8")
 
     def _remote_hub(self) -> HubAggregator:
         remote = RemoteNodeConfig(id="r1", name="R1", url="http://r1.invalid")

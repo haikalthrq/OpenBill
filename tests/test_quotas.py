@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from openbill.config import OpenBillConfig
 from openbill.quotas import (
@@ -17,6 +19,7 @@ from openbill.quotas import (
     parse_codex_usage_payload,
     parse_omp_history_payload,
     parse_opencode_usage_payload,
+    read_antigravity_local_account,
 )
 from openbill.storage import UsageStore
 
@@ -147,6 +150,66 @@ class TestQuotaParsers(unittest.TestCase):
             self.assertEqual(by_ag["ohmypi"]["billingKind"], "api")
             self.assertEqual(by_ag["ohmypi"]["source"], "api_usage")
             store.close()
+
+    def test_read_antigravity_local_account_ignores_gemini_cli_and_uses_native_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            # Stale Gemini CLI google_accounts.json must be ignored completely
+            (home / ".gemini" / "google_accounts.json").write_text(
+                json.dumps({"active": "stale-gemini-cli@example.com"}), encoding="utf-8"
+            )
+            env = {
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "APPDATA": str(home / "AppData" / "Roaming"),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                self.assertIsNone(read_antigravity_local_account())
+
+                # Desktop app_storage.json (Windows/macOS/Linux unified session) wins over stale google_accounts.json
+                app_dir = home / "AppData" / "Roaming" / "Antigravity"
+                app_dir.mkdir(parents=True)
+                (app_dir / "app_storage.json").write_text(
+                    json.dumps({"agy.onboarding.lastLoginUsername": "desktop-agy@example.com"}),
+                    encoding="utf-8",
+                )
+                (home / ".gemini" / "antigravity-unified-session").write_text("", encoding="utf-8")
+                acc = read_antigravity_local_account()
+                assert acc is not None
+                self.assertEqual(acc["email"], "desktop-agy@example.com")
+                self.assertEqual(acc["authMode"], "Google Account")
+
+                # Unified session marker: standalone unified token beats legacy CLI token
+                (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
+                    json.dumps({"token": "SECRET-DO-NOT-LEAK", "id_token_email": "legacy-cli@example.com"}),
+                    encoding="utf-8",
+                )
+                (home / ".gemini" / "jetski-standalone-oauth-token-unified").write_text(
+                    json.dumps({"token": "SECRET-DO-NOT-LEAK", "unified": True, "id_token_email": "unified@example.com"}),
+                    encoding="utf-8",
+                )
+                acc_unified = read_antigravity_local_account()
+                assert acc_unified is not None
+                self.assertEqual(acc_unified["email"], "unified@example.com")
+                self.assertNotIn("SECRET-DO-NOT-LEAK", json.dumps(acc_unified))
+
+                # Without unified-session marker (e.g. headless Linux VPS CLI + remote SSH standalone token):
+                # legacy CLI token takes precedence over remote jetski standalone token
+                (home / ".gemini" / "antigravity-unified-session").unlink()
+                acc_cli = read_antigravity_local_account()
+                assert acc_cli is not None
+                self.assertEqual(acc_cli["email"], "legacy-cli@example.com")
+
+                # CLI unified token takes top priority in both modes
+                (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified").write_text(
+                    json.dumps({"token": "SECRET", "unified": True, "id_token_email": "cli-unified@example.com"}),
+                    encoding="utf-8",
+                )
+                acc_cli_u = read_antigravity_local_account()
+                assert acc_cli_u is not None
+                self.assertEqual(acc_cli_u["email"], "cli-unified@example.com")
 
 
 if __name__ == "__main__":

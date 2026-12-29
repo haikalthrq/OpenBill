@@ -5,7 +5,8 @@ Security principle (inspired by milind-soni/OpenMausBot):
   Live quota & account identity checks ONLY use each agent's own CLI or non-secret identity labels:
     - Claude Code : `claude` stream-json `initialize` (account) + `get_usage` (5h & 7d quotas)
     - OpenAI Codex: `codex app-server` `account/read` + `account/rateLimits/read` (+ JSONL fallback)
-    - Antigravity : `agy usage --json` (stdin=DEVNULL) + `~/.gemini/google_accounts.json` active email
+    - Antigravity : `agy usage --json` (stdin=DEVNULL) + native Antigravity session metadata
+                    (`antigravity-oauth-token*` `id_token_email` / `Antigravity/app_storage.json`)
                     (isolated `~/.agy-profiles/<name>` profiles: same, with HOME/XDG pointed at the profile)
                     (isolated `~/.codex-profiles/<name>` profiles: Codex probe with CODEX_HOME at the profile)
     - OpenCode    : API/BYOK usage card by default (optional OpenCode Go CLI probe if enabled)
@@ -539,28 +540,119 @@ def parse_omp_history_payload(records: list[dict[str, Any]]) -> dict[str, Any] |
 # Fast local non-secret account identity helpers (0ms file/DB metadata reads)
 # ---------------------------------------------------------------------------
 
+def _read_local_json(path: Path, profile_home: Path | None) -> dict[str, Any] | None:
+    """Read a JSON object safely; for isolated profiles refuse symlinks or escaping paths."""
+    try:
+        if profile_home is None:
+            raw = path.read_text(encoding="utf-8", errors="ignore")
+        else:
+            with open_profile_file(path, profile_home) as fh:
+                raw = fh.read()
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _has_local_file(path: Path, profile_home: Path | None) -> bool:
+    """Check whether a regular file exists safely inside `profile_home` when isolated."""
+    try:
+        if profile_home is None:
+            return path.is_file()
+        with open_profile_file(path, profile_home):
+            return True
+    except Exception:
+        return False
+
+
+def _clean_email(val: Any) -> str | None:
+    email = _clean_text(val, 200)
+    if not email or "@" not in email or any(ch.isspace() for ch in email):
+        return None
+    return email
+
+
+def _antigravity_app_storage_paths(base_home: Path, *, isolated: bool) -> list[Path]:
+    """Candidate Antigravity desktop `app_storage.json` locations under `base_home`."""
+    paths: list[Path] = []
+    if not isolated:
+        for env_key in ("APPDATA", "XDG_CONFIG_HOME"):
+            env_val = os.environ.get(env_key)
+            if not env_val:
+                continue
+            try:
+                resolved = Path(env_val).resolve()
+                if resolved.is_relative_to(base_home.resolve()):
+                    paths.append(resolved / "Antigravity" / "app_storage.json")
+            except (OSError, RuntimeError, ValueError):
+                pass
+    paths.extend(
+        [
+            base_home / "AppData" / "Roaming" / "Antigravity" / "app_storage.json",
+            base_home / "Library" / "Application Support" / "Antigravity" / "app_storage.json",
+            base_home / ".config" / "Antigravity" / "app_storage.json",
+        ]
+    )
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for p in paths:
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(p)
+    return unique
+
+
 def read_antigravity_local_account(
     home_dir: Path | None = None,
     profile_name: str | None = None,
     profile_labels: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Read active Google account email from <home>/.gemini/google_accounts.json (contains emails only, zero secrets).
+    """Read active Antigravity Google account email from native Antigravity metadata (zero secrets).
 
-    Isolated profiles always get an identity: the configured label, else `Profile <name>`.
+    Never reads `~/.gemini/google_accounts.json` (which belongs to Gemini CLI, not Antigravity).
+    Sources checked (never touching OAuth `token` values):
+      - `<home>/.gemini/antigravity-cli/antigravity-oauth-token-unified` (`id_token_email`)
+      - `<home>/.gemini/antigravity-cli/antigravity-oauth-token` (`id_token_email`)
+      - `<home>/.gemini/jetski-standalone-oauth-token-unified` (`id_token_email`)
+      - Antigravity desktop `app_storage.json` (`agy.onboarding.lastLoginUsername`)
+    When `<home>/.gemini/antigravity-unified-session` is present, unified sources take precedence
+    over the legacy CLI token file; otherwise CLI token files take precedence over remote-app
+    standalone tokens. Isolated profiles always get an identity: the configured label, else
+    `Profile <name>`.
     """
-    p = (home_dir or Path.home()) / ".gemini" / "google_accounts.json"
-    try:
-        if home_dir is None:
-            raw = p.read_text(encoding="utf-8", errors="ignore")
-        else:
-            with open_profile_file(p, home_dir) as fh:
-                raw = fh.read()
-        data = json.loads(raw)
-        email = _clean_text(data.get("active"), 200) if isinstance(data, dict) else None
+    base_home = home_dir or Path.home()
+    gemini_dir = base_home / ".gemini"
+    unified_active = _has_local_file(gemini_dir / "antigravity-unified-session", home_dir)
+
+    cli_unified = gemini_dir / "antigravity-cli" / "antigravity-oauth-token-unified"
+    cli_legacy = gemini_dir / "antigravity-cli" / "antigravity-oauth-token"
+    standalone_unified = gemini_dir / "jetski-standalone-oauth-token-unified"
+    app_storages = _antigravity_app_storage_paths(base_home, isolated=home_dir is not None)
+
+    if unified_active:
+        candidates = [
+            (cli_unified, "id_token_email"),
+            (standalone_unified, "id_token_email"),
+            *((p, "agy.onboarding.lastLoginUsername") for p in app_storages),
+            (cli_legacy, "id_token_email"),
+        ]
+    else:
+        candidates = [
+            (cli_unified, "id_token_email"),
+            (cli_legacy, "id_token_email"),
+            *((p, "agy.onboarding.lastLoginUsername") for p in app_storages),
+            (standalone_unified, "id_token_email"),
+        ]
+
+    for path, field in candidates:
+        data = _read_local_json(path, home_dir)
+        if not data:
+            continue
+        email = _clean_email(data.get(field))
         if email:
             return {"label": email, "email": email, "org": None, "authMode": "Google Account"}
-    except Exception:
-        pass
+
     if not profile_name:
         return None
     labels = {k.lower(): v for k, v in (profile_labels or {}).items()}
