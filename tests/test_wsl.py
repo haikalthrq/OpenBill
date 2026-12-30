@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -15,7 +16,15 @@ from openbill.pusher import push_once
 from openbill.quotas import QuotaManager
 from openbill.server import create_server
 from openbill.storage import UsageStore
-from openbill.wsl import _decode_wsl_output, _parse_distro_lines, probe_wsl_agy_quota, sync_wsl_nodes
+from openbill.wsl import (
+    _decode_wsl_output,
+    _parse_distro_lines,
+    discover_wsl_user_home,
+    probe_wsl_agy_account,
+    probe_wsl_agy_quota,
+    read_wsl_antigravity_account,
+    sync_wsl_nodes,
+)
 
 
 class TestWslMonitoring(unittest.TestCase):
@@ -197,6 +206,7 @@ class TestWslMonitoring(unittest.TestCase):
                     mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
                     mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [brain])),
                     mock.patch("openbill.wsl.probe_wsl_agy_quota", return_value=fake_wsl_quota),
+                    mock.patch("openbill.wsl.probe_wsl_agy_account", return_value=None),
                 ):
                     res = push_once(
                         pc_store,
@@ -233,6 +243,202 @@ class TestWslMonitoring(unittest.TestCase):
                 hub_srv.shutdown()
                 hub_srv.server_close()
                 hub_srv.store.close()
+
+
+class TestWslAccountDetection(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "home" / "dev"
+        self.cli_dir = self.home / ".gemini" / "antigravity-cli"
+        self.brain = self.cli_dir / "brain"
+        self.brain.mkdir(parents=True)
+        self.store = UsageStore(self.root / "cache.db")
+        self.addCleanup(self.store.close)
+
+    def _sign_in(self, email: str = "wsl@example.com") -> None:
+        (self.cli_dir / "antigravity-oauth-token").write_text(
+            json.dumps({"token": "SECRET", "id_token_email": email}), encoding="utf-8"
+        )
+
+    def _sync(
+        self,
+        *,
+        labels: dict[str, str] | None = None,
+        cli_email: str | None = None,
+        live: bool = True,
+        status_result: tuple | None = None,
+    ):
+        cfg = OpenBillConfig(
+            node_id="pc",
+            node_name="PC",
+            node_role="pc",
+            cache_db_path=str(self.root / "cache.db"),
+            wsl_enabled=True,
+            wsl_distros=["Debian"],
+            wsl_account_labels=labels or {},
+        )
+        found = None if cli_email is None else {"label": cli_email, "email": cli_email}
+        found = status_result or found
+        quota = {"plan": "Antigravity", "account": {"label": "WSL Debian (dev)"}}
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
+            mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [self.brain])),
+            mock.patch("openbill.wsl.probe_wsl_agy_quota", side_effect=lambda *_a, **_k: dict(quota)),
+            mock.patch("openbill.wsl.probe_wsl_agy_account", return_value=found) as probe_account,
+        ):
+            sync_wsl_nodes(self.store, cfg, live_quotas=live)
+        node = next(n for n in self.store.get_pushed_nodes() if n["node_id"] == "wsl-debian")
+        return json.loads(node["quotas_json"])["providers"][0]["account"], probe_account
+
+    def test_reads_native_token_and_log_from_user_home(self) -> None:
+        log_dir = self.cli_dir / "log"
+        log_dir.mkdir()
+        (log_dir / "cli-1.log").write_text("applyAuthResult: email=log@example.com\n", encoding="utf-8")
+        self.assertEqual(discover_wsl_user_home("Debian", "dev", [self.brain]), self.home)
+        self.assertEqual(read_wsl_antigravity_account("Debian", "dev", [self.brain])["email"], "log@example.com")
+        self._sign_in()
+        self.assertEqual(
+            read_wsl_antigravity_account("Debian", "dev", [self.brain]),
+            {
+                "label": "wsl@example.com",
+                "email": "wsl@example.com",
+                "authMode": "Google Account",
+                "plan": "Antigravity",
+                "source": "WSL Debian",
+            },
+        )
+
+    def test_metadata_email_skips_cli_and_custom_label_wins(self) -> None:
+        self._sign_in()
+        account, probe_account = self._sync()
+        self.assertEqual(account["label"], "wsl@example.com")
+        probe_account.assert_not_called()
+        account, _ = self._sync(labels={"Debian": "Work"})
+        self.assertEqual((account["label"], account["email"]), ("Work", "wsl@example.com"))
+
+    def test_cli_fallback_and_custom_label_without_metadata(self) -> None:
+        account, probe_account = self._sync(labels={"Debian": "Work"}, cli_email="cli@example.com")
+        probe_account.assert_not_called()
+        self.store.delete_quota_cache("wsl-debian:agy")
+        account, probe_account = self._sync(cli_email="cli@example.com")
+        probe_account.assert_called_once_with("Debian", linux_user="dev")
+        self.assertEqual(account["email"], "cli@example.com")
+
+    def test_cached_reading_is_enriched_without_a_new_probe(self) -> None:
+        account, _ = self._sync()
+        self.assertNotIn("email", account)
+        self._sign_in()
+        account, probe_account = self._sync(live=False)
+        self.assertEqual(account["email"], "wsl@example.com")
+        probe_account.assert_not_called()
+
+    def test_several_antigravity_users_are_never_guessed(self) -> None:
+        homes = self.root / "multi" / "home"
+        brains = []
+        for user in ("alice", "bob"):
+            cli_dir = homes / user / ".gemini" / "antigravity-cli"
+            (cli_dir / "brain").mkdir(parents=True)
+            (cli_dir / "antigravity-oauth-token").write_text(
+                json.dumps({"id_token_email": f"{user}@example.com"}), encoding="utf-8"
+            )
+            brains.append(cli_dir / "brain")
+        ok = subprocess.CompletedProcess([], 0, b"Signed in as: bob@example.com\n", b"")
+        with mock.patch("openbill.wsl._wsl_home_roots", return_value=(homes,)):
+            for known in (brains, []):
+                self.assertIsNone(discover_wsl_user_home("Debian", "alice", known))
+                self.assertIsNone(read_wsl_antigravity_account("Debian", "alice", known))
+            with (
+                mock.patch("openbill.wsl.find_wsl_agy_binary", return_value="/home/alice/.local/bin/agy"),
+                mock.patch("openbill.wsl._run_wsl", return_value=ok) as run,
+            ):
+                self.assertEqual(probe_wsl_agy_account("Debian", linux_user="alice")["email"], "bob@example.com")
+            run.assert_called_once_with(
+                ["-d", "Debian", "--exec", "/bin/bash", "-lc", "exec agy remote-control status"], timeout=8.0
+            )
+
+    def test_removed_custom_label_clears_from_a_cached_reading(self) -> None:
+        self._sign_in("dev@example.com")
+        account, _ = self._sync(labels={"Debian": "Work Custom"})
+        self.assertEqual((account["label"], account["email"]), ("Work Custom", "dev@example.com"))
+        account, _ = self._sync(live=False)
+        self.assertEqual((account["label"], account["email"]), ("dev@example.com", "dev@example.com"))
+
+    def _sync_log_only(self, status_result, *, live: bool = True):
+        log_dir = self.cli_dir / "log"
+        log_dir.mkdir(exist_ok=True)
+        (log_dir / "cli-1.log").write_text("applyAuthResult: email=old@example.com\n", encoding="utf-8")
+        account, probe_account = self._sync(live=live, status_result=status_result)
+        if live:
+            probe_account.assert_called_once_with("Debian", linux_user="dev", with_status=True)
+        return account
+
+    def test_log_only_email_is_replaced_by_live_status(self) -> None:
+        new = {"label": "new@example.com", "email": "new@example.com"}
+        self.assertEqual(self._sync_log_only(("ok", new))["email"], "new@example.com")
+        self.assertEqual(self._sync_log_only(None, live=False)["email"], "new@example.com")
+
+    def test_log_only_email_is_cleared_when_signed_out(self) -> None:
+        for live in (True, False):
+            account = self._sync_log_only(("ok", None), live=live)
+            self.assertEqual(account["label"], "WSL Debian (dev)")
+            self.assertNotIn("email", account)
+        self._sign_in("back@example.com")
+        self.assertEqual(self._sync(live=False)[0]["email"], "back@example.com")
+
+    def test_log_only_email_survives_a_status_error(self) -> None:
+        self.assertEqual(self._sync_log_only(("error", None))["email"], "old@example.com")
+
+    def test_probe_wsl_agy_account_reports_status(self) -> None:
+        def done(code: int, out: bytes) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess([], code, out, b"")
+
+        cases = (
+            (done(0, b"Daemon status: inactive\n"), ("ok", None)),
+            (done(1, b""), ("error", None)),
+            (done(0, b"Signed in as: not-an-email\n"), ("error", None)),
+            (subprocess.TimeoutExpired("wsl.exe", 8.0), ("error", None)),
+        )
+        with mock.patch("openbill.wsl.find_wsl_agy_binary", return_value="/usr/bin/agy"):
+            for effect, expected in cases:
+                with mock.patch("openbill.wsl._run_wsl", side_effect=[effect]):
+                    self.assertEqual(probe_wsl_agy_account("Debian", with_status=True), expected)
+
+    def test_stopped_distro_is_never_touched_for_identity(self) -> None:
+        cfg = OpenBillConfig(
+            node_id="pc",
+            node_name="PC",
+            node_role="pc",
+            cache_db_path=str(self.root / "cache.db"),
+            wsl_enabled=True,
+            wsl_distros=["Debian"],
+        )
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value=set()),
+            mock.patch("openbill.wsl.read_wsl_antigravity_account") as read_account,
+            mock.patch("openbill.wsl.probe_wsl_agy_account") as probe_account,
+            mock.patch("openbill.wsl._run_wsl") as run_wsl,
+        ):
+            sync_wsl_nodes(self.store, cfg, live_quotas=True, wake_wsl=False)
+        read_account.assert_not_called()
+        probe_account.assert_not_called()
+        run_wsl.assert_not_called()
+
+    def test_probe_wsl_agy_account_runs_status_and_fails_closed(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, b"Signed in as: cli@example.com\n", b"")
+        bad = subprocess.CompletedProcess([], 1, b"Signed in as: cli@example.com\n", b"")
+        with mock.patch("openbill.wsl.find_wsl_agy_binary", return_value="/usr/bin/agy"):
+            with mock.patch("openbill.wsl._run_wsl", return_value=ok) as run:
+                self.assertEqual(probe_wsl_agy_account("Debian")["email"], "cli@example.com")
+            run.assert_called_once_with(
+                ["-d", "Debian", "--exec", "/usr/bin/agy", "remote-control", "status"], timeout=8.0
+            )
+            for effect in ([bad], subprocess.TimeoutExpired("wsl.exe", 8.0), OSError("no wsl")):
+                with mock.patch("openbill.wsl._run_wsl", side_effect=effect):
+                    self.assertIsNone(probe_wsl_agy_account("Debian"))
 
 
 if __name__ == "__main__":

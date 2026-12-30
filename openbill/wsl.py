@@ -33,7 +33,9 @@ from openbill.quotas import (
     SEVEN_DAY_MS,
     THIRTY_DAY_MS,
     closed_window,
+    parse_agy_remote_control_status,
     parse_antigravity_usage_payload,
+    _read_antigravity_sourced_account,
 )
 from openbill.storage import UsageStore
 
@@ -267,6 +269,129 @@ def find_wsl_agy_binary(distro: str, linux_user: str = "") -> str | None:
     return None
 
 
+def _wsl_home_roots(distro: str) -> tuple[Path, ...]:
+    return (Path(f"\\\\wsl.localhost\\{distro}\\home"), Path(f"\\\\wsl$\\{distro}\\home"))
+
+
+def _wsl_home_is_ambiguous(home_root: Path) -> bool:
+    """True unless at most one user under `home_root` can be shown to hold Antigravity data.
+
+    `wsl.exe` runs as the distro's default user, which the UNC share cannot name.
+    """
+    if safe_path_status(home_root) != "dir":
+        return False
+    try:
+        with os.scandir(home_root) as it:
+            users = [Path(entry.path) for entry in it if not entry.name.startswith(".")]
+    except OSError:
+        return True
+    holders = 0
+    for user in users:
+        statuses = {safe_path_status(user / rel) for rel in (".gemini", ".config/Antigravity")}
+        if "error" in statuses:
+            return True
+        holders += "dir" in statuses
+    return holders > 1
+
+
+def discover_wsl_user_home(distro: str, linux_user: str, brain_dirs: list[Path] | None = None) -> Path | None:
+    """Home directory of the WSL user, from a known brain directory or the distro's UNC share.
+
+    None when several users hold Antigravity data. Callers must already know the distro is
+    running (or may be woken).
+    """
+    for brain in brain_dirs or []:
+        if (
+            brain.name == "brain"
+            and brain.parent.name in ("antigravity", "antigravity-cli")
+            and brain.parent.parent.name == ".gemini"
+        ):
+            home = brain.parents[2]
+            return None if _wsl_home_is_ambiguous(home.parent) else home
+    if not linux_user:
+        return None
+    for home_root in _wsl_home_roots(distro):
+        home = home_root / linux_user
+        if safe_path_status(home) == "dir":
+            return None if _wsl_home_is_ambiguous(home_root) else home
+    return None
+
+
+def _wsl_account(distro: str, email: str) -> dict[str, Any]:
+    return {
+        "label": email,
+        "email": email,
+        "authMode": "Google Account",
+        "plan": "Antigravity",
+        "source": f"WSL {distro}",
+    }
+
+
+def read_wsl_antigravity_account(
+    distro: str, linux_user: str, brain_dirs: list[Path] | None = None, *, with_source: bool = False
+) -> Any:
+    """Signed-in email from the WSL user's non-secret Antigravity metadata, read over UNC.
+
+    With `with_source`, returns `(account, source)`: "native_meta", "log" or None.
+    """
+    account, source = None, None
+    home = discover_wsl_user_home(distro, linux_user, brain_dirs)
+    if home is not None:
+        try:
+            # Not an isolated profile: UNC paths cannot satisfy its containment checks
+            found, found_source = _read_antigravity_sourced_account(home, isolated=False)
+        except Exception:
+            found = None
+        if found:
+            account, source = _wsl_account(distro, found["email"]), found_source
+    return (account, source) if with_source else account
+
+
+def probe_wsl_agy_account(
+    distro: str, *, linux_user: str = "", timeout: float = 8.0, with_status: bool = False
+) -> Any:
+    """Ask `agy remote-control status` inside a running distro who is signed in (best effort).
+
+    With `with_status`, returns `("ok", account_or_None)` when `agy` answered (None: signed out),
+    else `("error", None)`.
+    """
+    status, account = "error", None
+    try:
+        agy_bin = find_wsl_agy_binary(distro, linux_user)
+        if agy_bin and agy_bin.startswith("/home/"):
+            # Another user's binary would be a guess: let the default user's PATH decide
+            if any(_wsl_home_is_ambiguous(root) for root in _wsl_home_roots(distro)):
+                agy_bin = None
+        if agy_bin:
+            args = ["-d", distro, "--exec", agy_bin, "remote-control", "status"]
+        else:
+            args = ["-d", distro, "--exec", "/bin/bash", "-lc", "exec agy remote-control status"]
+        with AGY_PROBE_LOCK:
+            res = _run_wsl(args, timeout=timeout)
+        if res.returncode == 0:
+            out = _decode_wsl_output(res.stdout)
+            named = parse_agy_remote_control_status(out)
+            if named:
+                status, account = "ok", _wsl_account(distro, named["email"])
+            elif "signed in as:" not in out.lower():
+                status = "ok"  # an unreadable address is unknown, not signed out
+    except Exception:
+        pass
+    return (status, account) if with_status else account
+
+
+def _wsl_display_account(
+    distro: str, linux_user: str, custom_label: str, detected: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Configured label > detected email > `WSL <distro> (<user>)`; a detected email is always kept."""
+    label = (custom_label or "").strip()
+    if detected and detected.get("email"):
+        return {**_wsl_account(distro, detected["email"]), "label": label or detected["email"]}
+    if not label:
+        label = f"WSL {distro} ({linux_user})" if linux_user else f"WSL {distro}"
+    return {"label": label, "plan": "Antigravity", "source": f"WSL {distro}"}
+
+
 def probe_wsl_agy_quota(
     distro: str,
     *,
@@ -292,14 +417,7 @@ def probe_wsl_agy_quota(
         body = json.loads(out[start:])
     except Exception:
         return None
-    label = (custom_label or "").strip()
-    if not label:
-        label = f"WSL {distro} ({linux_user})" if linux_user else f"WSL {distro}"
-    account = {
-        "label": label,
-        "plan": "Antigravity",
-        "source": f"WSL {distro}",
-    }
+    account = _wsl_display_account(distro, linux_user, custom_label, None)
     return parse_antigravity_usage_payload(body, account=account)
 
 
@@ -315,6 +433,7 @@ def _build_wsl_quota_payload(
     live_fetched_ms: int | None,
     last_error: str | None,
     now_ms: int,
+    detected_account: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     w5 = store.pushed_window_token_summary(node_id, "agy", now_ms - FIVE_HOUR_MS)
     w7 = store.pushed_window_token_summary(node_id, "agy", now_ms - SEVEN_DAY_MS)
@@ -351,8 +470,7 @@ def _build_wsl_quota_payload(
         "est5hResetAt": _iso_from_ms(int(w5["first_ts_ms"]) + FIVE_HOUR_MS) if w5.get("first_ts_ms") else None,
     }
 
-    fallback_label = (custom_label or "").strip() or (f"WSL {distro} ({linux_user})" if linux_user else f"WSL {distro}")
-    fallback_account = {"label": fallback_label, "plan": "Antigravity", "source": f"WSL {distro}"}
+    fallback_account = _wsl_display_account(distro, linux_user, custom_label, detected_account)
     obs_iso = _iso_from_ms(live_fetched_ms)
     now_iso = _iso_from_ms(now_ms)
 
@@ -654,10 +772,23 @@ def sync_wsl_nodes(
         )
         custom_label = cfg.wsl_account_labels.get(distro) or cfg.wsl_account_labels.get(distro.lower()) or ""
 
+        detected, detected_source = read_wsl_antigravity_account(distro, linux_user, brain_dirs, with_source=True)
+
         if need_probe:
             try:
                 probed = probe_wsl_agy_quota(distro, linux_user=linux_user, custom_label=custom_label)
                 if probed is not None:
+                    if detected_source == "log":
+                        # A log only shows the last sign-in: let `agy` confirm, replace or clear it
+                        status, named = probe_wsl_agy_account(distro, linux_user=linux_user, with_status=True)
+                        if status == "ok":
+                            detected = named
+                            if named is None:
+                                probed["_accountCleared"] = True
+                    elif detected is None and not custom_label:
+                        detected = probe_wsl_agy_account(distro, linux_user=linux_user)
+                    if detected:
+                        probed["account"] = _wsl_display_account(distro, linux_user, custom_label, detected)
                     live_data = probed
                     live_fetched_ms = now_ms
                     last_error = None
@@ -667,6 +798,15 @@ def sync_wsl_nodes(
                 last_error = "WSL agy probe timed out (showing last cached reading)" if live_data else "WSL agy probe timed out"
             except Exception as exc:
                 last_error = f"WSL probe failed: {str(exc)[:120]}"
+
+        # Relabel on every sync, so a cached reading follows label edits without waiting for the TTL
+        if live_data:
+            cached = live_data.get("account") or {}
+            if live_data.get("_accountCleared") and detected_source != "native_meta":
+                detected = None  # signed out: the log email stays hidden on cached syncs too
+            email = cached.get("email") or (detected or {}).get("email")
+            shown = _wsl_display_account(distro, linux_user, custom_label, {"email": email} if email else None)
+            live_data = {**live_data, "account": {**cached, **shown}}
 
         existing_nodes = {n["node_id"]: n for n in store.get_pushed_nodes()}
         has_any_data = bool(file_entries or active_files or live_data or nid in existing_nodes)
@@ -698,6 +838,7 @@ def sync_wsl_nodes(
                 live_fetched_ms=live_fetched_ms,
                 last_error=last_error,
                 now_ms=now_ms,
+                detected_account=detected,
             )
             store.ingest_pushed_batch(
                 node_id=nid,

@@ -19,6 +19,8 @@ from openbill.quotas import (
     parse_codex_usage_payload,
     parse_omp_history_payload,
     parse_opencode_usage_payload,
+    parse_agy_remote_control_status,
+    read_antigravity_account_in_home,
     read_antigravity_local_account,
 )
 from openbill.storage import UsageStore
@@ -210,6 +212,139 @@ class TestQuotaParsers(unittest.TestCase):
                 acc_cli_u = read_antigravity_local_account()
                 assert acc_cli_u is not None
                 self.assertEqual(acc_cli_u["email"], "cli-unified@example.com")
+
+    def test_parse_agy_remote_control_status(self) -> None:
+        text = (
+            "Daemon status: inactive\r\nInstance name: box (find it at https://example.com)\r\n"
+            "  SIGNED IN AS:  dev@example.com  \r\n"
+        )
+        self.assertEqual(
+            parse_agy_remote_control_status(text),
+            {"label": "dev@example.com", "email": "dev@example.com", "org": None, "authMode": "Google Account"},
+        )
+        for bad in (
+            "",
+            "Daemon status: inactive",
+            "Signed in as:",
+            "Signed in as:   \nother@example.com",
+            "Signed in as: nobody",
+            "Signed in as: two words@example.com",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(parse_agy_remote_control_status(bad))
+
+
+    def test_malformed_agy_emails_are_rejected_by_status_and_log_parsers(self) -> None:
+        bad = (
+            "alice@example.com?token=FAKE_VALUE",
+            "alice@example.com#frag",
+            "alice@example.com/path",
+            "a=b@example.com",
+            "ali\x00ce@example.com",
+            "alice@example.com\x1b[0m",
+            ".alice@example.com",
+            "alice.@example.com",
+            "al..ice@example.com",
+            "a" * 65 + "@example.com",
+            "alice@example",
+            "alice@-example.com",
+            "alice@example-.com",
+            "alice@example..com",
+            "alice@example.c0m",
+            "alice@@example.com",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            log_dir = home / ".gemini" / "antigravity-cli" / "log"
+            log_dir.mkdir(parents=True)
+            for value in bad:
+                with self.subTest(value=value):
+                    self.assertIsNone(parse_agy_remote_control_status(f"Signed in as: {value}\n"))
+                    (log_dir / "cli-1.log").write_text(f"applyAuthResult: email={value}\n", encoding="utf-8")
+                    self.assertIsNone(read_antigravity_account_in_home(home, isolated=True))
+        good = "first.last+tag@mail.example.co.id"
+        self.assertEqual(parse_agy_remote_control_status(f"Signed in as: {good}")["email"], good)
+
+
+class TestAgyLogFallback(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "profiles" / "p1"
+        self.log_dir = self.home / ".gemini" / "antigravity-cli" / "log"
+        self.log_dir.mkdir(parents=True)
+
+    def _log(self, name: str, text: str, mtime: int) -> Path:
+        path = self.log_dir / name
+        path.write_text(text, encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def _email(self, *, isolated: bool = True) -> str | None:
+        account = read_antigravity_account_in_home(self.home, isolated=isolated)
+        return account["email"] if account else None
+
+    def test_newest_log_and_last_line_win(self) -> None:
+        self._log("cli-1.log", "OAuth: authenticated successfully as old@example.com\n", 100)
+        self._log(
+            "cli-2.log",
+            "server_oauth.go:390] applyAuthResult: email=first@example.com, authMethod=consumer\n"
+            "server_oauth.go:408] OAuth: authenticated successfully as last@example.com\n"
+            "server_oauth.go:390] applyAuthResult: email=, authMethod=\n",
+            200,
+        )
+        self.assertEqual(self._email(), "last@example.com")
+        self.assertEqual(self._email(isolated=False), "last@example.com")
+        self._log("cli-3.log", "applyAuthResult: email=newest@example.com authMethod=consumer\n", 300)
+        self.assertEqual(self._email(), "newest@example.com")
+
+    def test_only_three_newest_logs_are_read(self) -> None:
+        self._log("cli-0.log", "OAuth: authenticated successfully as old@example.com\n", 100)
+        for i in (1, 2):
+            self._log(f"cli-{i}.log", "nothing\n", 100 + i)
+        self.assertEqual(self._email(), "old@example.com")
+        self._log("cli-3.log", "nothing\n", 103)
+        self.assertIsNone(self._email())
+
+    def test_huge_log_is_read_from_head_and_tail_only(self) -> None:
+        filler = "x" * 99 + "\n"
+        head = "OAuth: authenticated successfully as head@example.com\n"
+        middle = "OAuth: authenticated successfully as middle@example.com\n"
+        self._log("cli-1.log", head + filler * 3000 + middle + filler * 3000, 100)
+        self.assertEqual(self._email(), "head@example.com")
+        self._log("cli-1.log", head + filler * 6000 + "applyAuthResult: email=tail@example.com\n", 100)
+        self.assertEqual(self._email(), "tail@example.com")
+
+    def test_native_metadata_wins_over_logs(self) -> None:
+        self._log("cli-1.log", "OAuth: authenticated successfully as log@example.com\n", 100)
+        (self.log_dir.parent / "antigravity-oauth-token").write_text(
+            '{"id_token_email": "native@example.com"}', encoding="utf-8"
+        )
+        self.assertEqual(self._email(), "native@example.com")
+
+    def test_isolated_profile_refuses_links(self) -> None:
+        outside = self.root / "outside.log"
+        outside.write_text("OAuth: authenticated successfully as primary@example.com\n", encoding="utf-8")
+        for kind in ("symlink", "hardlink", "dir"):
+            with self.subTest(kind=kind):
+                link = self.log_dir / "cli-1.log"
+                try:
+                    if kind == "symlink":
+                        link.symlink_to(outside)
+                    elif kind == "hardlink":
+                        os.link(outside, link)
+                    else:
+                        self.log_dir.rmdir()
+                        away = self.root / "away"
+                        away.mkdir()
+                        (away / "cli-1.log").write_bytes(outside.read_bytes())
+                        self.log_dir.symlink_to(away, target_is_directory=True)
+                except OSError as exc:
+                    self.skipTest(f"links not permitted: {exc}")
+                self.assertIsNone(self._email())
+                if kind != "dir":
+                    link.unlink()
 
 
 if __name__ == "__main__":

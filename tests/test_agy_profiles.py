@@ -621,6 +621,144 @@ class TestProbeIsolation(_ProfileCase):
         self.assertEqual(find_cli_binary("agy:work", cfg), str(own))
 
 
+class TestRemoteControlFallback(_ProfileCase):
+    def _run(self, status_out: str = "Signed in as: cli@example.com\n", code: int = 0, hang: bool = False):
+        def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.assertTrue(AGY_PROBE_LOCK.locked())
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            if args[1] == "usage":
+                return subprocess.CompletedProcess(args, 0, _usage_json(0.75), "")
+            self.assertEqual(args[1:], ["remote-control", "status"])
+            if hang:
+                raise subprocess.TimeoutExpired(args, 8.0)
+            return subprocess.CompletedProcess(args, code, status_out, "")
+
+        return mock.patch("openbill.quotas.subprocess.run", side_effect=fake_run)
+
+    def test_primary_probe_asks_only_without_local_email(self) -> None:
+        with self._run() as run:
+            data = probe_agy_cli("/bin/agy")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(data["account"]["email"], "cli@example.com")
+
+        cli_dir = self.home / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "antigravity-oauth-token").write_text('{"id_token_email": "disk@example.com"}', encoding="utf-8")
+        with self._run() as run:
+            data = probe_agy_cli("/bin/agy")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(data["account"]["email"], "disk@example.com")
+
+    def test_status_failure_never_fails_the_quota_probe(self) -> None:
+        profile = self.make_profile("agy2")
+        for failure in ({"code": 1}, {"hang": True}, {"status_out": "Daemon status: inactive\n"}):
+            with self.subTest(**failure), self._run(**failure):
+                primary = probe_agy_cli("/bin/agy")
+                isolated = probe_agy_profile_cli("/bin/agy", profile_name="agy2", profile_home=profile)
+                self.assertEqual(primary["fiveHour"]["usedPercent"], 25.0)
+                self.assertIsNone(primary["account"])
+                self.assertEqual(isolated["account"]["label"], "Profile agy2")
+                self.assertEqual(isolated["_identitySource"], "filesystem")
+
+    def test_profile_probe_cli_email_beats_labels_and_runs_in_profile_env(self) -> None:
+        profile = self.make_profile("agy2")
+        with self._run() as run:
+            data = probe_agy_profile_cli(
+                "/bin/agy", profile_name="agy2", profile_home=profile, profile_labels={"agy2": "Team"}
+            )
+        self.assertEqual(run.call_args.kwargs["env"]["HOME"], str(profile))
+        self.assertEqual(data["account"]["label"], "cli@example.com")
+        self.assertEqual(data["_identitySource"], "status_cli")
+
+        (profile / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified").write_text(
+            '{"id_token_email": "disk@example.com"}', encoding="utf-8"
+        )
+        with self._run() as run:
+            data = probe_agy_profile_cli("/bin/agy", profile_name="agy2", profile_home=profile)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(data["account"]["email"], "disk@example.com")
+        self.assertEqual(data["_identitySource"], "filesystem")
+
+
+    def _log_in_to(self, profile: Path, email: str) -> None:
+        log_dir = profile / ".gemini" / "antigravity-cli" / "log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "cli-1.log").write_text(f"applyAuthResult: email={email}\n", encoding="utf-8")
+
+    def test_h1_sign_in_during_status_discards_the_reading(self) -> None:
+        profile = self.make_profile("agy2")
+        store = self.make_store()
+        manager = QuotaManager(store, self.make_cfg())
+
+        def fake_run(args: list[str], **_k: object) -> subprocess.CompletedProcess[str]:
+            if args[1] == "usage":  # account A's quota
+                return subprocess.CompletedProcess(args, 0, _usage_json(0.75), "")
+            (profile / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified").write_text(
+                '{"id_token_email": "b@example.com"}', encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(args, 0, "Signed in as: b@example.com\n", "")
+
+        fn = dict(manager._live_targets())["agy:agy2"]
+        with (
+            mock.patch("openbill.quotas.find_cli_binary", return_value="/bin/agy"),
+            mock.patch("openbill.quotas.subprocess.run", side_effect=fake_run) as run,
+        ):
+            manager._probe_single_agent("agy:agy2", fn)
+        self.assertEqual(run.call_count, 2)
+        self.assertNotIn("agy:agy2", manager._cached_live)
+        self.assertEqual(store.get_quota_cache(), {})
+
+    def test_m1_live_status_overrides_a_stale_log_email(self) -> None:
+        profile = self.make_profile("agy2")
+        self._log_in_to(profile, "old@example.com")
+        self._log_in_to(self.home, "old@example.com")
+        with self._run(status_out="Signed in as: current@example.com\n"):
+            primary = probe_agy_cli("/bin/agy")
+            isolated = probe_agy_profile_cli("/bin/agy", profile_name="agy2", profile_home=profile)
+        self.assertEqual(primary["account"]["email"], "current@example.com")
+        self.assertEqual(isolated["account"]["email"], "current@example.com")
+        self.assertEqual(isolated["_identitySource"], "status_cli")
+
+    def test_m1_log_email_survives_errors_but_not_a_signed_out_status(self) -> None:
+        profile = self.make_profile("agy2")
+        self._log_in_to(profile, "old@example.com")
+        self._log_in_to(self.home, "old@example.com")
+        cases = (
+            ({"code": 1}, "old@example.com"),
+            ({"hang": True}, "old@example.com"),
+            ({"status_out": "Daemon status: inactive\n"}, None),
+        )
+        for status, expected in cases:
+            with self.subTest(**status), self._run(**status):
+                primary = probe_agy_cli("/bin/agy")
+                isolated = probe_agy_profile_cli("/bin/agy", profile_name="agy2", profile_home=profile)
+            self.assertEqual((primary["account"] or {}).get("email"), expected)
+            self.assertEqual(isolated["account"]["email"], expected)
+            self.assertEqual(read_antigravity_local_account(profile, "agy2")["email"], "old@example.com")
+
+    def test_m1_displayed_account_stays_signed_out(self) -> None:
+        profile = self.make_profile("agy2")
+        self._log_in_to(profile, "old@example.com")
+        self._log_in_to(self.home, "old@example.com")
+        for labels, expected in (({}, "Profile agy2"), ({"agy2": "Team"}, "Team")):
+            with self.subTest(expected=expected):
+                cfg = self.make_cfg(live_probes_enabled=True, agy_profile_labels=labels)
+                manager = QuotaManager(self.make_store(f"{expected}.db"), cfg)
+                agy_only = [x for x in manager._live_targets() if x[0].startswith("agy")]
+                with (
+                    mock.patch.object(manager, "_live_targets", return_value=agy_only),
+                    mock.patch("openbill.quotas.find_cli_binary", return_value="/bin/agy"),
+                    self._run(status_out="Daemon status: inactive\n"),
+                ):
+                    report = manager.get_quotas(force_refresh=True)
+                rows = {p["agent"]: p for p in report["providers"]}
+                self.assertEqual(rows["agy"]["source"], "live_cli")
+                self.assertIsNone(rows["agy"]["account"])
+                self.assertEqual(rows["agy:agy2"]["account"]["label"], expected)
+                self.assertIsNone(rows["agy:agy2"]["account"]["email"])
+                self.assertNotIn("old@example.com", json.dumps(report))
+
+
 class TestQuotaCards(_ProfileCase):
     def test_probe_cache_and_card_order(self) -> None:
         profile = self.make_profile("agy2")
