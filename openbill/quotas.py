@@ -15,9 +15,11 @@ Security principle (inspired by milind-soni/OpenMausBot):
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import stat
@@ -28,6 +30,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable
 
@@ -565,9 +568,15 @@ def _has_local_file(path: Path, profile_home: Path | None) -> bool:
         return False
 
 
+_EMAIL_RE = re.compile(
+    r"(?=[^@]{1,64}@)[a-zA-Z0-9_%+-]+(?:\.[a-zA-Z0-9_%+-]+)*"
+    r"@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}"
+)
+
+
 def _clean_email(val: Any) -> str | None:
     email = _clean_text(val, 200)
-    if not email or "@" not in email or any(ch.isspace() for ch in email):
+    if not email or not _EMAIL_RE.fullmatch(email):
         return None
     return email
 
@@ -603,32 +612,115 @@ def _antigravity_app_storage_paths(base_home: Path, *, isolated: bool) -> list[P
     return unique
 
 
-def read_antigravity_local_account(
-    home_dir: Path | None = None,
-    profile_name: str | None = None,
-    profile_labels: dict[str, str] | None = None,
-) -> dict[str, Any] | None:
-    """Read active Antigravity Google account email from native Antigravity metadata (zero secrets).
+_AGY_LOG_READ_LIMIT = 256 * 1024
+_AGY_LOG_MAX_FILES = 3
+_AGY_LOG_SCAN_LIMIT = 4096
+_AGY_LOG_EMAIL_RE = re.compile(
+    r"(?:OAuth: authenticated successfully as[ \t]+|applyAuthResult: email=)([^\s,]+)"
+)
+_AGY_STATUS_EMAIL_RE = re.compile(r"^[ \t]*signed in as:[ \t]*(.*?)[ \t\r]*$", re.IGNORECASE | re.MULTILINE)
+_AGY_STATUS_UNREGISTERED_RE = re.compile(
+    r"^[ \t]*daemon status:[ \t]*not registered\b", re.IGNORECASE | re.MULTILINE
+)
 
-    Never reads `~/.gemini/google_accounts.json` (which belongs to Gemini CLI, not Antigravity).
-    Sources checked (never touching OAuth `token` values):
-      - `<home>/.gemini/antigravity-cli/antigravity-oauth-token-unified` (`id_token_email`)
-      - `<home>/.gemini/antigravity-cli/antigravity-oauth-token` (`id_token_email`)
-      - `<home>/.gemini/jetski-standalone-oauth-token-unified` (`id_token_email`)
-      - Antigravity desktop `app_storage.json` (`agy.onboarding.lastLoginUsername`)
-    When `<home>/.gemini/antigravity-unified-session` is present, unified sources take precedence
-    over the legacy CLI token file; otherwise CLI token files take precedence over remote-app
-    standalone tokens. Isolated profiles always get an identity: the configured label, else
-    `Profile <name>`.
+
+def _google_account(email: str) -> dict[str, Any]:
+    return {"label": email, "email": email, "org": None, "authMode": "Google Account"}
+
+
+def _read_log_ends(path: Path, profile_home: Path | None) -> str:
+    """Read at most `_AGY_LOG_READ_LIMIT` bytes of a log: all of it, or its head and tail."""
+    opened = path.open("rb") if profile_home is None else open_profile_file(path, profile_home)
+    with opened as handle:
+        fh = handle if profile_home is None else handle.buffer
+        size = os.fstat(fh.fileno()).st_size
+        if size <= _AGY_LOG_READ_LIMIT:
+            raw = fh.read(_AGY_LOG_READ_LIMIT)
+        else:
+            half = _AGY_LOG_READ_LIMIT // 2
+            head = fh.read(half)
+            fh.seek(size - half)
+            tail = fh.read(half)
+            # Drop the lines cut by the bounds, so a truncated address is never matched
+            raw = head[: head.rfind(b"\n") + 1] + tail[tail.find(b"\n") + 1 :]
+    return raw.decode("utf-8", errors="replace")
+
+
+def _read_agy_log_email(base_home: Path, profile_home: Path | None) -> str | None:
+    """Last signed-in email named by the newest `agy` CLI logs (never follows the `cli.log` symlink)."""
+    log_dir = base_home / ".gemini" / "antigravity-cli" / "log"
+    if profile_home is not None and is_contained_checked(log_dir, profile_home) != "inside":
+        return None
+    def candidates(entries: Any) -> Any:
+        for entry in islice(entries, _AGY_LOG_SCAN_LIMIT):
+            if not (entry.name.startswith("cli-") and entry.name.endswith(".log")):
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    yield entry.stat(follow_symlinks=False).st_mtime, entry.name, Path(entry.path)
+            except OSError:
+                continue
+
+    try:
+        with os.scandir(log_dir) as entries:
+            logs = heapq.nlargest(_AGY_LOG_MAX_FILES, candidates(entries))
+    except OSError:
+        return None
+    for _, _, path in logs:
+        try:
+            text = _read_log_ends(path, profile_home)
+        except OSError:
+            continue
+        for raw in reversed(_AGY_LOG_EMAIL_RE.findall(text)):
+            email = _clean_email(raw)
+            if email:
+                return email
+    return None
+
+
+def parse_agy_remote_control_status(text: str) -> dict[str, Any] | None:
+    """Account named by the `Signed in as: <email>` line of `agy remote-control status`."""
+    match = _AGY_STATUS_EMAIL_RE.search(text or "")
+    email = _clean_email(match.group(1)) if match else None
+    return _google_account(email) if email else None
+
+
+def classify_agy_remote_control_status(text: str) -> tuple[bool, dict[str, Any] | None]:
+    """Classify `agy remote-control status` stdout as `(answered, account)`.
+
+    Returns `(True, account)` when a valid `Signed in as:` email is present,
+    `(True, None)` when the status output authoritatively omits `Signed in as:`
+    (e.g. Linux `Daemon status: inactive` while signed out), and `(False, None)` when
+    stdout is empty, has a malformed `Signed in as:` line, or reports
+    `Daemon status: not registered` (which Windows `agy.exe` emits even while signed in).
     """
-    base_home = home_dir or Path.home()
+    body = text or ""
+    account = parse_agy_remote_control_status(body)
+    if account is not None:
+        return True, account
+    if not body.strip() or _AGY_STATUS_EMAIL_RE.search(body) or _AGY_STATUS_UNREGISTERED_RE.search(body):
+        return False, None
+    return True, None
+
+
+def read_antigravity_account_in_home(base_home: Path, *, isolated: bool = False) -> dict[str, Any] | None:
+    """The signed-in account named by Antigravity metadata under `base_home`, else None.
+
+    `isolated` refuses symlinks, hard links and anything resolving outside `base_home`.
+    """
+    return _read_antigravity_sourced_account(base_home, isolated=isolated)[0]
+
+
+def _read_antigravity_sourced_account(base_home: Path, *, isolated: bool) -> tuple[dict[str, Any] | None, str]:
+    """`(account, source)`: "native_meta" is the active session, "log" only the last sign-in seen."""
+    profile_home = base_home if isolated else None
     gemini_dir = base_home / ".gemini"
-    unified_active = _has_local_file(gemini_dir / "antigravity-unified-session", home_dir)
+    unified_active = _has_local_file(gemini_dir / "antigravity-unified-session", profile_home)
 
     cli_unified = gemini_dir / "antigravity-cli" / "antigravity-oauth-token-unified"
     cli_legacy = gemini_dir / "antigravity-cli" / "antigravity-oauth-token"
     standalone_unified = gemini_dir / "jetski-standalone-oauth-token-unified"
-    app_storages = _antigravity_app_storage_paths(base_home, isolated=home_dir is not None)
+    app_storages = _antigravity_app_storage_paths(base_home, isolated=isolated)
 
     if unified_active:
         candidates = [
@@ -646,12 +738,40 @@ def read_antigravity_local_account(
         ]
 
     for path, field in candidates:
-        data = _read_local_json(path, home_dir)
+        data = _read_local_json(path, profile_home)
         if not data:
             continue
         email = _clean_email(data.get(field))
         if email:
-            return {"label": email, "email": email, "org": None, "authMode": "Google Account"}
+            return _google_account(email), "native_meta"
+
+    email = _read_agy_log_email(base_home, profile_home)
+    return (_google_account(email) if email else None), "log"
+
+
+def read_antigravity_local_account(
+    home_dir: Path | None = None,
+    profile_name: str | None = None,
+    profile_labels: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Read active Antigravity Google account email from native Antigravity metadata (zero secrets).
+
+    Never reads `~/.gemini/google_accounts.json` (which belongs to Gemini CLI, not Antigravity).
+    Sources checked (never touching OAuth `token` values):
+      - `<home>/.gemini/antigravity-cli/antigravity-oauth-token-unified` (`id_token_email`)
+      - `<home>/.gemini/antigravity-cli/antigravity-oauth-token` (`id_token_email`)
+      - `<home>/.gemini/jetski-standalone-oauth-token-unified` (`id_token_email`)
+      - Antigravity desktop `app_storage.json` (`agy.onboarding.lastLoginUsername`)
+    Only when none of those names an email, the newest `antigravity-cli/log/cli-*.log` files are
+    checked for `agy`'s own sign-in lines.
+    When `<home>/.gemini/antigravity-unified-session` is present, unified sources take precedence
+    over the legacy CLI token file; otherwise CLI token files take precedence over remote-app
+    standalone tokens. Isolated profiles always get an identity: the configured label, else
+    `Profile <name>`.
+    """
+    account = read_antigravity_account_in_home(home_dir or Path.home(), isolated=home_dir is not None)
+    if account:
+        return account
 
     if not profile_name:
         return None
@@ -809,11 +929,55 @@ def _run_agy_usage(
     return json.loads(res.stdout)
 
 
+def _probe_agy_remote_control_account(
+    cli: str,
+    *,
+    timeout: float = 8.0,
+    env_factory: Callable[[], dict[str, str] | None] | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Ask `agy remote-control status` who is signed in.
+
+    Returns `(answered, account)`: `(True, None)` means `agy` ran fine and names nobody;
+    `(False, None)` means unknown (failure, timeout or an unreadable address).
+    """
+    try:
+        with AGY_PROBE_LOCK:
+            env = None
+            if env_factory is not None:
+                env = env_factory()
+                if env is None:
+                    return False, None
+            res = subprocess.run(
+                [cli, "remote-control", "status"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=timeout,
+                creationflags=_creationflags(),
+            )
+        if res.returncode != 0:
+            return False, None
+        return classify_agy_remote_control_status(res.stdout)
+    except Exception:
+        return False, None
+
+
 def probe_agy_cli(cli: str, timeout: float = 20.0) -> dict[str, Any] | None:
     body = _run_agy_usage(cli, timeout)
     if body is None:
         return None
-    return parse_antigravity_usage_payload(body, account=read_antigravity_local_account())
+    account, source = _read_antigravity_sourced_account(Path.home(), isolated=False)
+    cleared = False
+    if account is None or source == "log":
+        answered, named = _probe_agy_remote_control_account(cli)
+        if answered:
+            account, cleared = named, named is None
+    data = parse_antigravity_usage_payload(body, account=account)
+    # Internal flag: stops the card from reloading the signed-out log email
+    return {**data, "_accountCleared": True} if data is not None and cleared else data
 
 
 def _is_primary_agy_path(part: str, real_gemini: Path) -> bool:
@@ -890,21 +1054,43 @@ def probe_agy_profile_cli(
         return None
 
     account: dict[str, Any] | None = None
+    from_native_meta = False
 
-    def env_if_unchanged() -> dict[str, str] | None:
-        nonlocal account
+    def env_if_unchanged_for_status() -> dict[str, str] | None:
         env = build_agy_profile_env(profile_home)
-        # Read before launch: a sign-in during the probe must not relabel this reading
-        account = read_antigravity_local_account(profile_home, profile_name, profile_labels)
         # Also keeps `agy` from recreating a deleted profile
         return env if _profile_identity(profile_name, profile_home) == queued else None
+
+    def env_if_unchanged() -> dict[str, str] | None:
+        nonlocal account, from_native_meta
+        # Read before launch: a sign-in during the probe must not relabel this reading
+        found, source = _read_antigravity_sourced_account(profile_home, isolated=True)
+        from_native_meta = found is not None and source == "native_meta"
+        account = found or read_antigravity_local_account(profile_home, profile_name, profile_labels)
+        return env_if_unchanged_for_status()
 
     body = _run_agy_usage(cli, timeout, env_factory=env_if_unchanged)
     if body is None:
         return None
+    # Neither disk nor a separate `status` command can prove whose quota `usage` reported
+    source = "filesystem"
+    cleared = False
+    if not from_native_meta:
+        answered, named = _probe_agy_remote_control_account(cli, env_factory=env_if_unchanged_for_status)
+        if named:
+            account, source = named, "status_cli"
+        elif answered and (account or {}).get("email"):
+            # Signed out: drop the stale log email, keep the configured label
+            labels = {k.lower(): v for k, v in (profile_labels or {}).items()}
+            label = _clean_text(labels.get(profile_name.lower())) or f"Profile {profile_name}"
+            account = {"label": label, "email": None, "org": None, "authMode": "Isolated Profile"}
+            cleared = True
     data = parse_antigravity_usage_payload(body, account=account)
-    # The email came from disk, not from `agy`: it can never prove whose quota this is
-    return None if data is None else {**data, "_identitySource": "filesystem"}
+    if data is None:
+        return None
+    if cleared:
+        data["_accountCleared"] = True
+    return {**data, "_identitySource": source}
 
 
 def _run_codex_app_server(cli: str, timeout: float, env: dict[str, str] | None) -> dict[str, Any] | None:
@@ -1262,15 +1448,17 @@ class QuotaManager:
                     return  # removed meanwhile; reconcile already forgot it
                 (old_dirs, old_id), (new_dirs, new_id) = before[1], after[1]
                 account = data.get("account") if isinstance(data, dict) else None
-                from_disk = isinstance(data, dict) and data.get("_identitySource") == "filesystem"
+                # Unmarked readings name their account in the quota command's own output
+                source = data.get("_identitySource") if isinstance(data, dict) else None
+                from_quota_cli = source in (None, "quota_cli")
                 if is_codex_profile_agent(agent):
                     # The CLI may have read the previous account before `auth.json` changed, so no email
                     # proves anything: the next cycle reads cleanly under the new stamp.
                     proven = False
                 else:
-                    # Across a sign-in change, only a reading where the CLI itself names the new email is trusted
+                    # Across a sign-in change, only a reading where the quota command names the new email is trusted
                     proven = (
-                        not from_disk
+                        from_quota_cli
                         and bool(new_id)
                         and isinstance(account, dict)
                         and account.get("email") == new_id
@@ -1639,7 +1827,8 @@ class QuotaManager:
         if live_entry and live_entry.get("status") == "ok" and isinstance(live_entry.get("data"), dict):
             data = live_entry["data"]
             obs_ms = int(live_entry.get("fetched_ms") or now_ms)
-            acc = data.get("account") or default_account
+            # A signed-out reading must not fall back to the email in old `agy` logs
+            acc = data.get("account") or (None if data.get("_accountCleared") else default_account)
             return {
                 **base,
                 "billingKind": "subscription",
