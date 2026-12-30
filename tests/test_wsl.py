@@ -397,6 +397,28 @@ class TestWslAccountDetection(unittest.TestCase):
 
         cases = (
             (done(0, b"Daemon status: inactive\n"), ("ok", None)),
+            (
+                done(
+                    0,
+                    b"Daemon status: not registered\n"
+                    b"Instance name: not assigned yet; the daemon generates one on its first start.\n",
+                ),
+                ("error", None),
+            ),
+            (
+                done(0, b"Daemon status: not registered\nSigned in as: dev@example.com\n"),
+                (
+                    "ok",
+                    {
+                        "label": "dev@example.com",
+                        "email": "dev@example.com",
+                        "authMode": "Google Account",
+                        "plan": "Antigravity",
+                        "source": "WSL Debian",
+                    },
+                ),
+            ),
+            (done(0, b""), ("error", None)),
             (done(1, b""), ("error", None)),
             (done(0, b"Signed in as: not-an-email\n"), ("error", None)),
             (subprocess.TimeoutExpired("wsl.exe", 8.0), ("error", None)),

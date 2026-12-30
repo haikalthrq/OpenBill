@@ -726,6 +726,16 @@ class TestRemoteControlFallback(_ProfileCase):
         cases = (
             ({"code": 1}, "old@example.com"),
             ({"hang": True}, "old@example.com"),
+            (
+                {
+                    "status_out": (
+                        "Daemon status: not registered\n"
+                        "Instance name: not assigned yet; the daemon generates one on its first start.\n"
+                    )
+                },
+                "old@example.com",
+            ),
+            ({"status_out": ""}, "old@example.com"),
             ({"status_out": "Daemon status: inactive\n"}, None),
         )
         for status, expected in cases:

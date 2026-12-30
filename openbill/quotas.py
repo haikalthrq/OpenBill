@@ -619,6 +619,9 @@ _AGY_LOG_EMAIL_RE = re.compile(
     r"(?:OAuth: authenticated successfully as[ \t]+|applyAuthResult: email=)([^\s,]+)"
 )
 _AGY_STATUS_EMAIL_RE = re.compile(r"^[ \t]*signed in as:[ \t]*(.*?)[ \t\r]*$", re.IGNORECASE | re.MULTILINE)
+_AGY_STATUS_UNREGISTERED_RE = re.compile(
+    r"^[ \t]*daemon status:[ \t]*not registered\b", re.IGNORECASE | re.MULTILINE
+)
 
 
 def _google_account(email: str) -> dict[str, Any]:
@@ -680,6 +683,24 @@ def parse_agy_remote_control_status(text: str) -> dict[str, Any] | None:
     match = _AGY_STATUS_EMAIL_RE.search(text or "")
     email = _clean_email(match.group(1)) if match else None
     return _google_account(email) if email else None
+
+
+def classify_agy_remote_control_status(text: str) -> tuple[bool, dict[str, Any] | None]:
+    """Classify `agy remote-control status` stdout as `(answered, account)`.
+
+    Returns `(True, account)` when a valid `Signed in as:` email is present,
+    `(True, None)` when the status output authoritatively omits `Signed in as:`
+    (e.g. Linux `Daemon status: inactive` while signed out), and `(False, None)` when
+    stdout is empty, has a malformed `Signed in as:` line, or reports
+    `Daemon status: not registered` (which Windows `agy.exe` emits even while signed in).
+    """
+    body = text or ""
+    account = parse_agy_remote_control_status(body)
+    if account is not None:
+        return True, account
+    if not body.strip() or _AGY_STATUS_EMAIL_RE.search(body) or _AGY_STATUS_UNREGISTERED_RE.search(body):
+        return False, None
+    return True, None
 
 
 def read_antigravity_account_in_home(base_home: Path, *, isolated: bool = False) -> dict[str, Any] | None:
@@ -939,8 +960,7 @@ def _probe_agy_remote_control_account(
             )
         if res.returncode != 0:
             return False, None
-        account = parse_agy_remote_control_status(res.stdout)
-        return account is not None or not _AGY_STATUS_EMAIL_RE.search(res.stdout), account
+        return classify_agy_remote_control_status(res.stdout)
     except Exception:
         return False, None
 

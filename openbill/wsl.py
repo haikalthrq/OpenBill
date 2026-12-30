@@ -33,7 +33,7 @@ from openbill.quotas import (
     SEVEN_DAY_MS,
     THIRTY_DAY_MS,
     closed_window,
-    parse_agy_remote_control_status,
+    classify_agy_remote_control_status,
     parse_antigravity_usage_payload,
     _read_antigravity_sourced_account,
 )
@@ -370,11 +370,11 @@ def probe_wsl_agy_account(
             res = _run_wsl(args, timeout=timeout)
         if res.returncode == 0:
             out = _decode_wsl_output(res.stdout)
-            named = parse_agy_remote_control_status(out)
-            if named:
-                status, account = "ok", _wsl_account(distro, named["email"])
-            elif "signed in as:" not in out.lower():
-                status = "ok"  # an unreadable address is unknown, not signed out
+            answered, named = classify_agy_remote_control_status(out)
+            if answered:
+                status = "ok"
+                if named:
+                    account = _wsl_account(distro, named["email"])
     except Exception:
         pass
     return (status, account) if with_status else account
