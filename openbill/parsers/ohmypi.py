@@ -18,6 +18,7 @@ from openbill.config import OpenBillConfig
 from openbill.parsers.base import (
     SCHEMA_VERSION,
     UsageEvent,
+    classify_error_category,
     infer_provider_from_model,
     join_quality_flags,
     parse_timestamp_ms,
@@ -27,6 +28,7 @@ from openbill.parsers.base import (
     safe_path_status,
     safe_walk_suffix,
     normalize_reasoning_effort,
+    sanitize_event_diagnostics,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import normalize_project
@@ -229,6 +231,66 @@ def parse_omp_session_file(
                     if not raw_entry_id:
                         flags.append("fallback_line_id")
 
+                    tool_counts: dict[str, int] = {}
+                    msg_tool_name = msg.get("toolName")
+                    if isinstance(msg_tool_name, str) and msg_tool_name.strip():
+                        clean = msg_tool_name.strip()
+                        tool_counts[clean] = tool_counts.get(clean, 0) + 1
+                    content_blocks = msg.get("content")
+                    if isinstance(content_blocks, list):
+                        for block in content_blocks:
+                            if isinstance(block, dict) and block.get("type") in ("toolCall", "tool_use"):
+                                tname = block.get("name")
+                                if isinstance(tname, str) and tname.strip():
+                                    clean = tname.strip()
+                                    tool_counts[clean] = tool_counts.get(clean, 0) + 1
+
+                    ctx = msg.get("contextSnapshot")
+                    if not isinstance(ctx, dict):
+                        ctx = obj.get("contextSnapshot") if isinstance(obj.get("contextSnapshot"), dict) else {}
+                    ctx_window = ctx.get("contextWindow")
+                    if ctx_window is None:
+                        ctx_window = ctx.get("maxTokens")
+                    if ctx_window is None:
+                        ctx_window = ctx.get("windowTokens")
+                    if ctx_window is None:
+                        ctx_window = ctx.get("limit")
+                    ctx_used = ctx.get("usedTokens")
+                    if ctx_used is None:
+                        ctx_used = ctx.get("tokens")
+                    if ctx_used is None:
+                        ctx_used = ctx.get("used")
+
+                    duration_ms = msg.get("duration") if msg.get("duration") is not None else obj.get("duration")
+                    ttft_ms = msg.get("ttft") if msg.get("ttft") is not None else obj.get("ttft")
+                    stop_reason = msg.get("stopReason")
+                    stop_reason_l = str(stop_reason).strip().lower() if isinstance(stop_reason, str) else ""
+                    raw_err_val = msg.get("errorStatus") or msg.get("errorId") or ("error" if msg.get("isError") else None)
+                    is_stop_err = stop_reason_l in ("error", "aborted", "cancelled", "canceled")
+                    turn_aborted = stop_reason_l in ("aborted", "cancelled", "canceled")
+                    is_error = bool(msg.get("isError") or msg.get("errorId") or msg.get("errorStatus") or is_stop_err)
+                    error_category: str | None = None
+                    if raw_err_val is not None:
+                        error_category = classify_error_category(raw_err_val)
+                    if turn_aborted and (not error_category or error_category == "unknown_error"):
+                        error_category = "aborted"
+                    elif stop_reason_l == "error" and not error_category:
+                        error_category = "unknown_error"
+
+                    diagnostics = sanitize_event_diagnostics(
+                        {
+                            "stop_reason": stop_reason,
+                            "is_error": is_error,
+                            "turn_aborted": turn_aborted,
+                            "error_category": error_category,
+                            "tool_counts": tool_counts,
+                            "context_window": ctx_window,
+                            "context_used_tokens": ctx_used,
+                            "duration_ms": duration_ms,
+                            "ttft_ms": ttft_ms,
+                        }
+                    )
+
                     events.append(
                         UsageEvent(
                             event_id=f"ohmypi:{session_id}:{entry_id}",
@@ -256,6 +318,7 @@ def parse_omp_session_file(
                             schema_version=SCHEMA_VERSION,
                             data_quality_flags=join_quality_flags(flags),
                             rank_score=out_tok,
+                            diagnostics=diagnostics,
                         )
                     )
     except OSError:

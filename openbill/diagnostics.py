@@ -84,18 +84,6 @@ def _project_name(event: dict[str, Any]) -> str:
     return name or "unknown"
 
 
-def _redact_account_key(account_key: Any) -> str | None:
-    if account_key is None:
-        return None
-    raw = str(account_key).strip()
-    if not raw:
-        return None
-    if "@" in raw:
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-        return f"acct:{digest}"
-    return raw
-
-
 def _hash_account_alias(account_key: Any) -> str | None:
     if account_key is None:
         return None
@@ -1066,12 +1054,803 @@ def run_phase1_diagnostics(
     }
 
 
+_TEN_MIN_MS = 600_000
+_STORM_MIN_ERRORS = 3
+_MAX_TOP_TOOLS = 20
+_MAX_HIGH_TOOL_SESSIONS = 10
+_HIGH_TOOL_SESSION_TOTAL = 15
+_HIGH_TOOL_SESSION_AVG = 5.0
+_HIGH_UTIL_RATIO = 0.75
+_CRITICAL_UTIL_RATIO = 0.90
+_NON_STANDARD_SPEEDS = frozenset({"fast", "turbo", "priority"})
+_NON_STANDARD_SERVICE_TIERS = frozenset({"priority", "scale", "fast"})
+_DEFAULT_INFERENCE_GEOS = frozenset(
+    {"", "default", "global", "auto", "standard", "not_available", "unknown", "none"}
+)
+_PRIMARY_ROLES = frozenset(
+    {"", "primary", "main", "user", "default", "build", "plan", "code", "ask", "architect"}
+)
+
+
+def _lookup_event_diag(
+    ev: dict[str, Any],
+    diagnostics_map: dict[Any, dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Resolve Phase 2 sidecar metadata for an event by `(node_id, event_id)` or `event_id`."""
+    if not diagnostics_map:
+        return None
+    event_id = str(ev.get("event_id") or "")
+    if not event_id:
+        return None
+    node_id = str(ev.get("node_id") or "")
+    entry = diagnostics_map.get((node_id, event_id))
+    if isinstance(entry, dict):
+        return entry
+    fallback = diagnostics_map.get(event_id)
+    if isinstance(fallback, dict):
+        return fallback
+    return None
+
+
+def _opt_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or f < 0:
+        return None
+    return int(f)
+
+
+def _opt_nonneg_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or f < 0.0:
+        return None
+    return f
+
+
+def _norm_opt_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    return s if s else None
+
+
+def _is_non_standard_tier(
+    speed: str | None,
+    service_tier: str | None,
+    inference_geo: str | None,
+) -> bool:
+    if speed and speed.lower() in _NON_STANDARD_SPEEDS:
+        return True
+    if service_tier and service_tier.lower() in _NON_STANDARD_SERVICE_TIERS:
+        return True
+    if inference_geo and inference_geo.lower() not in _DEFAULT_INFERENCE_GEOS:
+        return True
+    return False
+
+
+def _latency_summary(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {"count": 0, "medianMs": None, "p95Ms": None, "maxMs": None}
+    s = sorted(values)
+    return {
+        "count": len(s),
+        "medianMs": _finite_round(_median(s), 1),
+        "p95Ms": _finite_round(_percentile(s, 0.95), 1),
+        "maxMs": _finite_round(s[-1], 1),
+    }
+
+
+def analyze_pricing_tier(
+    events: list[dict[str, Any]],
+    diagnostics_map: dict[Any, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """#4 Pricing tier / speed multiplier breakdown (descriptive-only)."""
+    epistemic_note = (
+        "Mode fast, priority tier, atau wilayah inferensi khusus sering merupakan pilihan "
+        "sengaja pengguna untuk latensi atau kepatuhan data; laporan ini bersifat deskriptif "
+        "dan tidak menandakan pemborosan."
+    )
+    groups: dict[tuple[str | None, str | None, str | None], dict[str, Any]] = {}
+    covered_turns = 0
+    total_cost = 0.0
+    non_std_turns = 0
+    non_std_cost = 0.0
+
+    for ev in events:
+        diag = _lookup_event_diag(ev, diagnostics_map)
+        if not diag:
+            continue
+        speed = _norm_opt_str(diag.get("speed"))
+        service_tier = _norm_opt_str(diag.get("service_tier"))
+        inference_geo = _norm_opt_str(diag.get("inference_geo"))
+        if speed is None and service_tier is None and inference_geo is None:
+            continue
+
+        covered_turns += 1
+        _, _, _, output, prompt_total = _event_tokens(ev)
+        total_tok = prompt_total + output
+        cost = _opt_nonneg_float(ev.get("cost_usd")) or 0.0
+        non_std = _is_non_standard_tier(speed, service_tier, inference_geo)
+
+        total_cost += cost
+        if non_std:
+            non_std_turns += 1
+            non_std_cost += cost
+
+        key = (speed, service_tier, inference_geo)
+        entry = groups.get(key)
+        if entry is None:
+            entry = {
+                "speed": speed,
+                "serviceTier": service_tier,
+                "inferenceGeo": inference_geo,
+                "isNonStandard": non_std,
+                "turns": 0,
+                "totalTokens": 0,
+                "costUsd": 0.0,
+            }
+            groups[key] = entry
+        entry["turns"] += 1
+        entry["totalTokens"] += total_tok
+        entry["costUsd"] += cost
+
+    if covered_turns == 0:
+        return {
+            "status": "no_data",
+            "mode": "descriptive_only",
+            "coveredTurns": 0,
+            "totalTurns": len(events),
+            "nonStandardTurns": 0,
+            "nonStandardSharePct": None,
+            "nonStandardCostUsd": 0.0,
+            "nonStandardCostSharePct": None,
+            "tiers": [],
+            "epistemicNote": epistemic_note,
+        }
+
+    tiers: list[dict[str, Any]] = []
+    for entry in groups.values():
+        turn_share = (entry["turns"] / covered_turns) * 100.0
+        cost_share = (entry["costUsd"] / total_cost) * 100.0 if total_cost > 0.0 else None
+        tiers.append(
+            {
+                "speed": entry["speed"],
+                "serviceTier": entry["serviceTier"],
+                "inferenceGeo": entry["inferenceGeo"],
+                "isNonStandard": entry["isNonStandard"],
+                "turns": entry["turns"],
+                "totalTokens": entry["totalTokens"],
+                "costUsd": _finite_round(entry["costUsd"], 6),
+                "turnSharePct": _finite_round(turn_share, 2),
+                "costSharePct": _finite_round(cost_share, 2),
+            }
+        )
+    tiers.sort(key=lambda r: (r["costUsd"] or 0.0, r["totalTokens"], r["turns"]), reverse=True)
+
+    return {
+        "status": "ok",
+        "mode": "descriptive_only",
+        "coveredTurns": covered_turns,
+        "totalTurns": len(events),
+        "nonStandardTurns": non_std_turns,
+        "nonStandardSharePct": _finite_round((non_std_turns / covered_turns) * 100.0, 2),
+        "nonStandardCostUsd": _finite_round(non_std_cost, 6),
+        "nonStandardCostSharePct": (
+            _finite_round((non_std_cost / total_cost) * 100.0, 2) if total_cost > 0.0 else None
+        ),
+        "tiers": tiers,
+        "epistemicNote": epistemic_note,
+    }
+
+
+def analyze_tool_overhead(
+    events: list[dict[str, Any]],
+    diagnostics_map: dict[Any, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """#7 Tool and MCP server invocation overhead (names and counts only)."""
+    epistemic_note = (
+        "Jumlah pemanggilan tool dan MCP server hanya menggambarkan intensitas interaksi; "
+        "tanpa konteks hasil tugas, jumlah tinggi tidak membuktikan pemborosan."
+    )
+    tool_totals: Counter[str] = Counter()
+    mcp_totals: Counter[str] = Counter()
+    total_tool_calls = 0
+    turns_with_tools = 0
+    sessions: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for ev in events:
+        sid = str(ev.get("session_id") or "").strip()
+        node_id = str(ev.get("node_id") or "")
+        agent = normalize_engine(ev.get("agent"))
+        _, _, _, output, prompt_total = _event_tokens(ev)
+        total_tok = prompt_total + output
+        cost = _opt_nonneg_float(ev.get("cost_usd")) or 0.0
+
+        diag = _lookup_event_diag(ev, diagnostics_map)
+        ev_tool_calls = 0
+        if diag:
+            raw_tools = diag.get("tool_counts")
+            if isinstance(raw_tools, dict):
+                for name, raw_cnt in raw_tools.items():
+                    clean_name = _norm_opt_str(name)
+                    cnt = _safe_int(raw_cnt)
+                    if clean_name and cnt > 0:
+                        tool_totals[clean_name] += cnt
+                        ev_tool_calls += cnt
+            raw_mcp = diag.get("mcp_server_counts")
+            if isinstance(raw_mcp, dict):
+                for name, raw_cnt in raw_mcp.items():
+                    clean_name = _norm_opt_str(name)
+                    cnt = _safe_int(raw_cnt)
+                    if clean_name and cnt > 0:
+                        mcp_totals[clean_name] += cnt
+
+        if ev_tool_calls > 0:
+            turns_with_tools += 1
+            total_tool_calls += ev_tool_calls
+
+        if sid:
+            skey = (node_id, str(ev.get("agent") or "").lower(), sid)
+            s_entry = sessions.get(skey)
+            if s_entry is None:
+                s_entry = {
+                    "sessionId": sid,
+                    "agent": agent,
+                    "nodeId": node_id,
+                    "projectName": _project_name(ev),
+                    "turns": 0,
+                    "toolCalls": 0,
+                    "totalTokens": 0,
+                    "costUsd": 0.0,
+                }
+                sessions[skey] = s_entry
+            s_entry["turns"] += 1
+            s_entry["toolCalls"] += ev_tool_calls
+            s_entry["totalTokens"] += total_tok
+            s_entry["costUsd"] += cost
+
+    if total_tool_calls == 0 and not mcp_totals:
+        return {
+            "status": "no_data",
+            "totalToolCalls": 0,
+            "turnsWithTools": 0,
+            "topTools": [],
+            "topMcpServers": [],
+            "highToolSessions": [],
+            "epistemicNote": epistemic_note,
+        }
+
+    top_tools = [
+        {"name": name, "count": count}
+        for name, count in tool_totals.most_common(_MAX_TOP_TOOLS)
+    ]
+    top_mcp = [
+        {"name": name, "count": count}
+        for name, count in mcp_totals.most_common(_MAX_TOP_TOOLS)
+    ]
+
+    high_sessions: list[dict[str, Any]] = []
+    for s_entry in sessions.values():
+        calls = s_entry["toolCalls"]
+        if calls <= 0:
+            continue
+        turns = max(1, s_entry["turns"])
+        avg_calls = calls / turns
+        if calls >= _HIGH_TOOL_SESSION_TOTAL or avg_calls >= _HIGH_TOOL_SESSION_AVG:
+            high_sessions.append(
+                {
+                    "sessionId": s_entry["sessionId"],
+                    "agent": s_entry["agent"],
+                    "nodeId": s_entry["nodeId"],
+                    "projectName": s_entry["projectName"],
+                    "turns": s_entry["turns"],
+                    "toolCalls": calls,
+                    "avgToolCallsPerTurn": _finite_round(avg_calls, 2),
+                    "totalTokens": s_entry["totalTokens"],
+                    "costUsd": _finite_round(s_entry["costUsd"], 6),
+                }
+            )
+    high_sessions.sort(
+        key=lambda r: (r["toolCalls"], r["avgToolCallsPerTurn"] or 0.0),
+        reverse=True,
+    )
+
+    return {
+        "status": "ok",
+        "totalToolCalls": total_tool_calls,
+        "turnsWithTools": turns_with_tools,
+        "topTools": top_tools,
+        "topMcpServers": top_mcp,
+        "highToolSessions": high_sessions[:_MAX_HIGH_TOOL_SESSIONS],
+        "epistemicNote": epistemic_note,
+    }
+
+
+def analyze_retry_and_error_storms(
+    events: list[dict[str, Any]],
+    diagnostics_map: dict[Any, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """#8 Error, abort, and tool-denial counts with storm cluster detection."""
+    epistemic_note = (
+        "Badai error/abort menunjukkan gangguan atau percobaan berulang pada satu sesi, "
+        "tetapi tidak otomatis membuktikan kesalahan konfigurasi model tanpa konteks tugas."
+    )
+    covered_turns = 0
+    error_turns = 0
+    aborted_turns = 0
+    denied_turns = 0
+    flagged_turns = 0
+    error_turn_tokens = 0
+    error_turn_cost = 0.0
+
+    error_categories: Counter[str] = Counter()
+    stop_reasons: Counter[str] = Counter()
+    denial_kinds: Counter[str] = Counter()
+
+    by_session: dict[tuple[str, str, str], list[tuple[int, int, dict[str, Any], dict[str, Any] | None]]] = (
+        defaultdict(list)
+    )
+
+    for idx, ev in enumerate(events):
+        ts_ms = _safe_int(ev.get("ts_ms"))
+        sid = str(ev.get("session_id") or "").strip()
+        diag = _lookup_event_diag(ev, diagnostics_map)
+        if sid:
+            by_session[_session_key(ev, sid)].append((ts_ms, idx, ev, diag))
+
+        if not diag:
+            continue
+        covered_turns += 1
+
+        is_err = bool(diag.get("is_error"))
+        is_aborted = bool(diag.get("turn_aborted"))
+        denial_kind = _norm_opt_str(diag.get("tool_denial_kind"))
+        err_cat = _norm_opt_str(diag.get("error_category"))
+        stop_reason = _norm_opt_str(diag.get("stop_reason"))
+
+        if err_cat:
+            error_categories[err_cat] += 1
+        if stop_reason:
+            stop_reasons[stop_reason] += 1
+        if denial_kind:
+            denial_kinds[denial_kind] += 1
+            denied_turns += 1
+        if is_err:
+            error_turns += 1
+        if is_aborted:
+            aborted_turns += 1
+
+        if is_err or is_aborted or denial_kind is not None:
+            flagged_turns += 1
+            _, _, _, output, prompt_total = _event_tokens(ev)
+            error_turn_tokens += prompt_total + output
+            error_turn_cost += _opt_nonneg_float(ev.get("cost_usd")) or 0.0
+
+    if covered_turns == 0:
+        return {
+            "status": "no_data",
+            "coveredTurns": 0,
+            "errorTurns": 0,
+            "abortedTurns": 0,
+            "deniedTurns": 0,
+            "flaggedTurns": 0,
+            "errorTurnTokens": 0,
+            "errorTurnCostUsd": 0.0,
+            "errorCategories": {},
+            "stopReasons": {},
+            "toolDenialKinds": {},
+            "storms": [],
+            "epistemicNote": epistemic_note,
+        }
+
+    storms: list[dict[str, Any]] = []
+    for (node_id, _raw_agent, sid), rows in by_session.items():
+        rows.sort(key=lambda r: (r[0], r[1]))
+        flagged_records: list[dict[str, Any]] = []
+        for seq_idx, (ts_ms, _orig_idx, ev, diag) in enumerate(rows):
+            if not diag:
+                continue
+            is_err = bool(diag.get("is_error"))
+            is_aborted = bool(diag.get("turn_aborted"))
+            if not (is_err or is_aborted):
+                continue
+            _, _, _, output, prompt_total = _event_tokens(ev)
+            flagged_records.append(
+                {
+                    "seqIdx": seq_idx,
+                    "tsMs": ts_ms,
+                    "agent": normalize_engine(ev.get("agent")),
+                    "aborted": is_aborted,
+                    "category": _norm_opt_str(diag.get("error_category")) or ("aborted" if is_aborted else "error"),
+                    "tokens": prompt_total + output,
+                    "costUsd": _opt_nonneg_float(ev.get("cost_usd")) or 0.0,
+                }
+            )
+
+        if len(flagged_records) < _STORM_MIN_ERRORS:
+            continue
+
+        # Mark every flagged record belonging to >=3 consecutive turns OR >=3 within 10m window.
+        in_storm: set[int] = set()
+        n = len(flagged_records)
+
+        run_start = 0
+        for i in range(1, n + 1):
+            if i < n and flagged_records[i]["seqIdx"] == flagged_records[i - 1]["seqIdx"] + 1:
+                continue
+            if i - run_start >= _STORM_MIN_ERRORS:
+                for k in range(run_start, i):
+                    in_storm.add(k)
+            run_start = i
+
+        win_left = 0
+        for win_right in range(n):
+            ts_r = flagged_records[win_right]["tsMs"]
+            if ts_r <= 0:
+                continue
+            while win_left < win_right and (
+                flagged_records[win_left]["tsMs"] <= 0
+                or ts_r - flagged_records[win_left]["tsMs"] > _TEN_MIN_MS
+            ):
+                win_left += 1
+            if win_right - win_left + 1 >= _STORM_MIN_ERRORS:
+                for k in range(win_left, win_right + 1):
+                    in_storm.add(k)
+
+        if not in_storm:
+            continue
+
+        # Merge adjacent storm indices into distinct storm summaries.
+        sorted_indices = sorted(in_storm)
+        clusters: list[list[dict[str, Any]]] = [[flagged_records[sorted_indices[0]]]]
+        for pos in sorted_indices[1:]:
+            rec = flagged_records[pos]
+            prev = clusters[-1][-1]
+            is_adjacent_seq = rec["seqIdx"] == prev["seqIdx"] + 1
+            is_within_window = (
+                rec["tsMs"] > 0 and prev["tsMs"] > 0 and (rec["tsMs"] - prev["tsMs"]) <= _TEN_MIN_MS
+            )
+            if is_adjacent_seq or is_within_window:
+                clusters[-1].append(rec)
+            else:
+                clusters.append([rec])
+
+        for cluster in clusters:
+            if len(cluster) < _STORM_MIN_ERRORS:
+                continue
+            cats = Counter(r["category"] for r in cluster)
+            ts_vals = [r["tsMs"] for r in cluster if r["tsMs"] > 0]
+            storms.append(
+                {
+                    "sessionId": sid,
+                    "agent": cluster[0]["agent"],
+                    "nodeId": node_id,
+                    "errorCount": len(cluster),
+                    "abortedCount": sum(1 for r in cluster if r["aborted"]),
+                    "dominantCategory": _most_common_str(cats, "error"),
+                    "tokens": sum(r["tokens"] for r in cluster),
+                    "costUsd": _finite_round(sum(r["costUsd"] for r in cluster), 6),
+                    "startTsMs": min(ts_vals) if ts_vals else None,
+                    "endTsMs": max(ts_vals) if ts_vals else None,
+                }
+            )
+
+    storms.sort(key=lambda r: (r["errorCount"], r["tokens"]), reverse=True)
+
+    return {
+        "status": "ok",
+        "coveredTurns": covered_turns,
+        "errorTurns": error_turns,
+        "abortedTurns": aborted_turns,
+        "deniedTurns": denied_turns,
+        "flaggedTurns": flagged_turns,
+        "errorTurnTokens": error_turn_tokens,
+        "errorTurnCostUsd": _finite_round(error_turn_cost, 6),
+        "errorCategories": dict(error_categories.most_common()),
+        "stopReasons": dict(stop_reasons.most_common()),
+        "toolDenialKinds": dict(denial_kinds.most_common()),
+        "storms": storms[:_MAX_ITEMS],
+        "epistemicNote": epistemic_note,
+    }
+
+
+def analyze_context_utilization(
+    events: list[dict[str, Any]],
+    diagnostics_map: dict[Any, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Context window utilization against reported model context_window."""
+    epistemic_note = (
+        "Rasio utilisasi konteks membandingkan token terpakai dengan kapasitas jendela konteks "
+        "yang dilaporkan; utilisasi tinggi tidak otomatis berarti konteks tidak relevan."
+    )
+    covered_turns = 0
+    high_turns = 0
+    critical_turns = 0
+    max_util_pct: float | None = None
+    by_model_acc: dict[str, dict[str, Any]] = {}
+
+    for ev in events:
+        diag = _lookup_event_diag(ev, diagnostics_map)
+        if not diag:
+            continue
+        ctx_window = _opt_nonneg_int(diag.get("context_window"))
+        if ctx_window is None or ctx_window <= 0:
+            continue
+
+        used_override = _opt_nonneg_int(diag.get("context_used_tokens"))
+        if used_override is not None:
+            used_tokens = used_override
+        else:
+            _, _, _, _, prompt_total = _event_tokens(ev)
+            used_tokens = prompt_total
+
+        ratio = used_tokens / ctx_window
+        if not math.isfinite(ratio):
+            continue
+        util_pct = ratio * 100.0
+
+        covered_turns += 1
+        is_high = ratio >= _HIGH_UTIL_RATIO
+        is_crit = ratio >= _CRITICAL_UTIL_RATIO
+        if is_high:
+            high_turns += 1
+        if is_crit:
+            critical_turns += 1
+        if max_util_pct is None or util_pct > max_util_pct:
+            max_util_pct = util_pct
+
+        model = str(ev.get("model") or "").strip() or "unknown"
+        m_entry = by_model_acc.get(model)
+        if m_entry is None:
+            m_entry = {
+                "model": model,
+                "coveredTurns": 0,
+                "maxContextWindow": ctx_window,
+                "utilPcts": [],
+                "highTurns": 0,
+                "criticalTurns": 0,
+            }
+            by_model_acc[model] = m_entry
+        m_entry["coveredTurns"] += 1
+        if ctx_window > m_entry["maxContextWindow"]:
+            m_entry["maxContextWindow"] = ctx_window
+        m_entry["utilPcts"].append(util_pct)
+        if is_high:
+            m_entry["highTurns"] += 1
+        if is_crit:
+            m_entry["criticalTurns"] += 1
+
+    if covered_turns == 0:
+        return {
+            "status": "no_data",
+            "coveredTurns": 0,
+            "highUtilizationTurns": 0,
+            "criticalUtilizationTurns": 0,
+            "maxUtilizationPct": None,
+            "byModel": [],
+            "epistemicNote": epistemic_note,
+        }
+
+    by_model: list[dict[str, Any]] = []
+    for m_entry in by_model_acc.values():
+        pcts = m_entry["utilPcts"]
+        by_model.append(
+            {
+                "model": m_entry["model"],
+                "coveredTurns": m_entry["coveredTurns"],
+                "maxContextWindow": m_entry["maxContextWindow"],
+                "medianUtilizationPct": _finite_round(_median(pcts), 2),
+                "maxUtilizationPct": _finite_round(max(pcts), 2),
+                "highTurns": m_entry["highTurns"],
+                "criticalTurns": m_entry["criticalTurns"],
+            }
+        )
+    by_model.sort(
+        key=lambda r: (r["criticalTurns"], r["highTurns"], r["maxUtilizationPct"] or 0.0, r["coveredTurns"]),
+        reverse=True,
+    )
+
+    return {
+        "status": "ok",
+        "coveredTurns": covered_turns,
+        "highUtilizationTurns": high_turns,
+        "criticalUtilizationTurns": critical_turns,
+        "maxUtilizationPct": _finite_round(max_util_pct, 2),
+        "byModel": by_model[:_MAX_ITEMS],
+        "epistemicNote": epistemic_note,
+    }
+
+
+_SUBAGENT_PROFILE_KEYS = (
+    "is_sidechain",
+    "has_parent",
+    "agent_role",
+    "agent_mode",
+    "duration_ms",
+    "ttft_ms",
+    "thinking_duration_ms",
+)
+
+
+def analyze_subagent_profiler(
+    events: list[dict[str, Any]],
+    diagnostics_map: dict[Any, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Subagent / sidechain share and descriptive latency profiler."""
+    epistemic_note = (
+        "Distribusi sidechain/subagent dan statistik latensi (median/p95) bersifat deskriptif "
+        "dan dipengaruhi kompleksitas tugas serta kondisi jaringan/provider."
+    )
+    covered_turns = 0
+    sidechain_turns = 0
+    primary_turns = 0
+    sidechain_tokens = 0
+    sidechain_cost = 0.0
+    by_role_acc: dict[tuple[str, str], dict[str, Any]] = {}
+    duration_vals: list[float] = []
+    ttft_vals: list[float] = []
+    thinking_vals: list[float] = []
+
+    for ev in events:
+        diag = _lookup_event_diag(ev, diagnostics_map)
+        if not diag:
+            continue
+        if not any(k in diag and diag[k] is not None for k in _SUBAGENT_PROFILE_KEYS):
+            continue
+
+        covered_turns += 1
+        _, _, _, output, prompt_total = _event_tokens(ev)
+        total_tok = prompt_total + output
+        cost = _opt_nonneg_float(ev.get("cost_usd")) or 0.0
+
+        is_sidechain = bool(diag.get("is_sidechain"))
+        has_parent = bool(diag.get("has_parent"))
+        agent_role = _norm_opt_str(diag.get("agent_role"))
+        agent_mode = _norm_opt_str(diag.get("agent_mode"))
+
+        is_subagent = (
+            is_sidechain
+            or has_parent
+            or (agent_role is not None and agent_role.lower() not in _PRIMARY_ROLES)
+        )
+        if is_subagent:
+            sidechain_turns += 1
+            sidechain_tokens += total_tok
+            sidechain_cost += cost
+        else:
+            primary_turns += 1
+
+        role_label = agent_role or ("sidechain" if is_subagent else "primary")
+        mode_label = agent_mode or ""
+        rkey = (role_label, mode_label)
+        r_entry = by_role_acc.get(rkey)
+        if r_entry is None:
+            r_entry = {
+                "role": role_label,
+                "mode": mode_label or None,
+                "turns": 0,
+                "totalTokens": 0,
+                "costUsd": 0.0,
+            }
+            by_role_acc[rkey] = r_entry
+        r_entry["turns"] += 1
+        r_entry["totalTokens"] += total_tok
+        r_entry["costUsd"] += cost
+
+        dur = _opt_nonneg_float(diag.get("duration_ms"))
+        if dur is not None:
+            duration_vals.append(dur)
+        ttft = _opt_nonneg_float(diag.get("ttft_ms"))
+        if ttft is not None:
+            ttft_vals.append(ttft)
+        think = _opt_nonneg_float(diag.get("thinking_duration_ms"))
+        if think is not None:
+            thinking_vals.append(think)
+
+    if covered_turns == 0:
+        return {
+            "status": "no_data",
+            "mode": "descriptive_only",
+            "coveredTurns": 0,
+            "sidechainTurns": 0,
+            "primaryTurns": 0,
+            "sidechainTokens": 0,
+            "sidechainCostUsd": 0.0,
+            "sidechainSharePct": None,
+            "byRole": [],
+            "latency": {
+                "durationMs": _latency_summary([]),
+                "ttftMs": _latency_summary([]),
+                "thinkingDurationMs": _latency_summary([]),
+            },
+            "epistemicNote": epistemic_note,
+        }
+
+    total_classified = sidechain_turns + primary_turns
+    by_role = [
+        {
+            "role": r["role"],
+            "mode": r["mode"],
+            "turns": r["turns"],
+            "totalTokens": r["totalTokens"],
+            "costUsd": _finite_round(r["costUsd"], 6),
+        }
+        for r in by_role_acc.values()
+    ]
+    by_role.sort(key=lambda r: (r["turns"], r["totalTokens"]), reverse=True)
+
+    return {
+        "status": "ok",
+        "mode": "descriptive_only",
+        "coveredTurns": covered_turns,
+        "sidechainTurns": sidechain_turns,
+        "primaryTurns": primary_turns,
+        "sidechainTokens": sidechain_tokens,
+        "sidechainCostUsd": _finite_round(sidechain_cost, 6),
+        "sidechainSharePct": (
+            _finite_round((sidechain_turns / total_classified) * 100.0, 2)
+            if total_classified > 0
+            else None
+        ),
+        "byRole": by_role[:_MAX_ITEMS],
+        "latency": {
+            "durationMs": _latency_summary(duration_vals),
+            "ttftMs": _latency_summary(ttft_vals),
+            "thinkingDurationMs": _latency_summary(thinking_vals),
+        },
+        "epistemicNote": epistemic_note,
+    }
+
+
+def run_phase2_diagnostics(
+    events: list[dict[str, Any]],
+    diagnostics_map: dict[Any, dict[str, Any]] | None = None,
+    custom_pricing: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
+    """Run all Phase 2 zero-LLM diagnostic analyzers using optional sidecar metadata."""
+    _ = custom_pricing  # Reserved for future tier/cost-delta enrichments.
+
+    total_turns = len(events)
+    covered_turns = sum(1 for ev in events if _lookup_event_diag(ev, diagnostics_map))
+    coverage_pct = _finite_round((covered_turns / total_turns) * 100.0, 2) if total_turns > 0 else 0.0
+
+    return {
+        "version": "phase2-v1",
+        "zeroLlmInference": True,
+        "sidecarCoverage": {
+            "coveredTurns": covered_turns,
+            "totalTurns": total_turns,
+            "coveragePct": coverage_pct,
+        },
+        "pricingTier": analyze_pricing_tier(events, diagnostics_map),
+        "toolOverhead": analyze_tool_overhead(events, diagnostics_map),
+        "retryAndError": analyze_retry_and_error_storms(events, diagnostics_map),
+        "contextUtilization": analyze_context_utilization(events, diagnostics_map),
+        "subagentProfiler": analyze_subagent_profiler(events, diagnostics_map),
+    }
+
+
 __all__ = [
     "analyze_adaptive_anomalies",
     "analyze_cache_diagnostics",
     "analyze_context_growth",
+    "analyze_context_utilization",
     "analyze_data_integrity",
     "analyze_descriptive_cohorts",
+    "analyze_pricing_tier",
     "analyze_quota_attribution",
+    "analyze_retry_and_error_storms",
+    "analyze_subagent_profiler",
+    "analyze_tool_overhead",
     "run_phase1_diagnostics",
+    "run_phase2_diagnostics",
 ]

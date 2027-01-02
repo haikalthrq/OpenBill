@@ -15,7 +15,7 @@ from typing import Any
 from openbill.aggregator import _SSL_CTX
 from openbill.config import OpenBillConfig
 from openbill.parsers import sync_all_agents
-from openbill.parsers.base import SCHEMA_VERSION
+from openbill.parsers.base import SCHEMA_VERSION, sanitize_event_diagnostics
 from openbill.parsers.codex import discover_all_profile_agents
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint
 from openbill.quotas import QuotaManager, sanitize_model_display_name, sanitize_probe_error
@@ -115,6 +115,11 @@ def sanitize_quota_payload_for_hub(
             for item in providers
         ]
     return clean
+
+
+def sanitize_event_diagnostics_for_hub(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Sanitize optional per-event sidecar diagnostics before transmitting to a Hub."""
+    return sanitize_event_diagnostics(raw)
 
 
 def post_ingest_payload(url: str, token: str, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
@@ -249,9 +254,16 @@ def push_once(
     )
     since_ms = None if (replace_all or not is_initialized) else max(0, watermark - OVERLAP_MS)
     raw_events = store.query_events(since_ms=since_ms)
+    local_diags = store.query_event_diagnostics(since_ms=since_ms)
 
-    # Strip local filesystem project_path before leaving this machine
-    events = [{k: v for k, v in e.items() if k != "project_path"} for e in raw_events]
+    # Strip local filesystem project_path before leaving this machine; attach sanitized diagnostics when present
+    events: list[dict[str, Any]] = []
+    for e in raw_events:
+        ev = {k: v for k, v in e.items() if k != "project_path"}
+        diag = sanitize_event_diagnostics_for_hub(local_diags.get(str(e["event_id"])))
+        if diag:
+            ev["diagnostics"] = diag
+        events.append(ev)
 
     # Read quotas (synchronous when live_quotas=True so fresh CLI readings are included; respects 5m TTL!)
     redact_identity = bool(getattr(cfg, "redact_hub_account_identity", False))
@@ -356,14 +368,18 @@ def push_once(
 
             wsl_since = None if (wsl_replace or not wsl_inited) else max(0, wsl_wm - OVERLAP_MS)
             wsl_raw = store.query_pushed_events(node_id=nid, since_ms=wsl_since)
-            wsl_events = [
-                {
+            wsl_diags = store.query_pushed_event_diagnostics(node_id=nid, since_ms=wsl_since)
+            wsl_events: list[dict[str, Any]] = []
+            for e in wsl_raw:
+                ev = {
                     k: v
                     for k, v in e.items()
                     if k not in ("project_path", "node_id", "node_name", "node_role")
                 }
-                for e in wsl_raw
-            ]
+                diag = sanitize_event_diagnostics_for_hub(wsl_diags.get((nid, str(e["event_id"]))))
+                if diag:
+                    ev["diagnostics"] = diag
+                wsl_events.append(ev)
             wsl_quotas = None
             if pn.get("quotas_json"):
                 try:

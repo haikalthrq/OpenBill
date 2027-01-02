@@ -146,11 +146,18 @@ CREATE TABLE IF NOT EXISTS usage_event_observations (
     schema_version        INTEGER NOT NULL DEFAULT 1,
     data_quality_flags    TEXT NOT NULL DEFAULT '',
     rank_score            INTEGER NOT NULL DEFAULT 0,
+    diagnostics_json      TEXT,
     PRIMARY KEY (source_file, event_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_obs_event_id ON usage_event_observations(event_id);
 CREATE INDEX IF NOT EXISTS idx_obs_agent_source ON usage_event_observations(agent, source_file);
+
+CREATE TABLE IF NOT EXISTS usage_event_diagnostics (
+    event_id         TEXT PRIMARY KEY,
+    diagnostics_json TEXT NOT NULL,
+    updated_ms       INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS local_rate_limits (
     key          TEXT PRIMARY KEY,
@@ -249,10 +256,27 @@ CREATE TABLE IF NOT EXISTS pushed_events_stage (
     data_quality_flags    TEXT NOT NULL DEFAULT '',
     observation_count     INTEGER NOT NULL DEFAULT 1,
     staged_ms             INTEGER NOT NULL,
+    diagnostics_json      TEXT,
     PRIMARY KEY (node_id, batch_id, event_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_pushed_stage_node_batch ON pushed_events_stage(node_id, batch_id);
+
+CREATE TABLE IF NOT EXISTS pushed_event_diagnostics (
+    node_id          TEXT NOT NULL,
+    event_id         TEXT NOT NULL,
+    diagnostics_json TEXT NOT NULL,
+    updated_ms       INTEGER NOT NULL,
+    PRIMARY KEY (node_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS pushed_event_diagnostics_stage (
+    node_id          TEXT NOT NULL,
+    batch_id         TEXT NOT NULL,
+    event_id         TEXT NOT NULL,
+    diagnostics_json TEXT NOT NULL,
+    PRIMARY KEY (node_id, batch_id, event_id)
+);
 
 CREATE TABLE IF NOT EXISTS pushed_event_observations (
     node_id               TEXT NOT NULL,
@@ -282,6 +306,7 @@ CREATE TABLE IF NOT EXISTS pushed_event_observations (
     schema_version        INTEGER NOT NULL DEFAULT 1,
     data_quality_flags    TEXT NOT NULL DEFAULT '',
     rank_score            INTEGER NOT NULL DEFAULT 0,
+    diagnostics_json      TEXT,
     PRIMARY KEY (node_id, source_file, event_id)
 );
 
@@ -419,6 +444,29 @@ def _add_missing_columns(conn: sqlite3.Connection, table: str, specs: tuple[tupl
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
 
+def _sanitize_diag(raw: Any) -> dict[str, Any] | None:
+    from openbill.parsers.base import sanitize_event_diagnostics
+    return sanitize_event_diagnostics(raw)
+
+
+def _serialize_diagnostics(raw: Any) -> str | None:
+    """Sanitize and compactly serialize optional sidecar diagnostics JSON (None if empty/invalid)."""
+    clean = _sanitize_diag(raw if isinstance(raw, dict) else None)
+    if not clean:
+        return None
+    return json.dumps(clean, separators=(",", ":"), sort_keys=True, allow_nan=False)
+
+
+def _deserialize_diagnostics(raw_json: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_json, str) or not raw_json:
+        return None
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return None
+    return _sanitize_diag(parsed if isinstance(parsed, dict) else None)
+
+
 def _event_to_obs_tuple(e: UsageEvent) -> tuple[Any, ...]:
     return (
         e.source_file,
@@ -448,6 +496,7 @@ def _event_to_obs_tuple(e: UsageEvent) -> tuple[Any, ...]:
         int(e.schema_version or SCHEMA_VERSION),
         e.data_quality_flags or "",
         int(e.rank_score or 0),
+        _serialize_diagnostics(getattr(e, "diagnostics", None)),
     )
 
 
@@ -614,6 +663,14 @@ class UsageStore:
             "pushed_event_observations",
         ):
             _add_missing_columns(self._conn, table, effort_col)
+
+        diag_col = (("diagnostics_json", "TEXT"),)
+        for table in (
+            "usage_event_observations",
+            "pushed_events_stage",
+            "pushed_event_observations",
+        ):
+            _add_missing_columns(self._conn, table, diag_col)
 
         # Backfill observations table from legacy usage_events on first upgrade so file
         # pruning and cross-file deduplication immediately behave consistently.
@@ -828,7 +885,7 @@ class UsageStore:
                     cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_source,
                     billing_mode, request_id, source_id, reasoning_effort, cache_write_5m_tokens,
                     cache_write_1h_tokens, pricing_version, schema_version,
-                    data_quality_flags, rank_score
+                    data_quality_flags, rank_score, diagnostics_json
                 FROM usage_event_observations
                 WHERE event_id IN ({placeholders})
                 ORDER BY event_id ASC, rank_score DESC, output_tokens DESC, ts_ms ASC, source_file ASC
@@ -849,6 +906,12 @@ class UsageStore:
                 needs_hub_reconcile = True
                 del_ph = ",".join("?" for _ in to_delete)
                 cur.execute(f"DELETE FROM usage_events WHERE event_id IN ({del_ph})", to_delete)
+                cur.execute(f"DELETE FROM usage_event_diagnostics WHERE event_id IN ({del_ph})", to_delete)
+            else:
+                orphan_check = [eid for eid in batch if eid not in winners]
+                if orphan_check:
+                    del_ph = ",".join("?" for _ in orphan_check)
+                    cur.execute(f"DELETE FROM usage_event_diagnostics WHERE event_id IN ({del_ph})", orphan_check)
 
             if winners:
                 if not needs_hub_reconcile:
@@ -909,6 +972,28 @@ class UsageStore:
                         for w in winners.values()
                     ],
                 )
+                diag_upserts: list[tuple[str, str, int]] = []
+                diag_deletes: list[str] = []
+                for eid, w in winners.items():
+                    dj = w["diagnostics_json"]
+                    if isinstance(dj, str) and dj:
+                        diag_upserts.append((eid, dj, now_ms))
+                    else:
+                        diag_deletes.append(eid)
+                if diag_upserts:
+                    cur.executemany(
+                        """
+                        INSERT OR REPLACE INTO usage_event_diagnostics (event_id, diagnostics_json, updated_ms)
+                        VALUES (?, ?, ?)
+                        """,
+                        diag_upserts,
+                    )
+                if diag_deletes:
+                    dd_ph = ",".join("?" for _ in diag_deletes)
+                    cur.execute(
+                        f"DELETE FROM usage_event_diagnostics WHERE event_id IN ({dd_ph})",
+                        diag_deletes,
+                    )
         if needs_hub_reconcile:
             self._bump_reconcile_gen_in_cur(cur, "local")
 
@@ -959,8 +1044,8 @@ class UsageStore:
                     cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_source,
                     billing_mode, request_id, source_id, reasoning_effort, cache_write_5m_tokens,
                     cache_write_1h_tokens, pricing_version, schema_version,
-                    data_quality_flags, rank_score
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    data_quality_flags, rank_score, diagnostics_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 obs_rows,
             )
@@ -1382,7 +1467,7 @@ class UsageStore:
                     session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
                     output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode,
                     request_id, source_id, reasoning_effort, cache_write_5m_tokens, cache_write_1h_tokens,
-                    pricing_version, schema_version, data_quality_flags, rank_score
+                    pricing_version, schema_version, data_quality_flags, rank_score, diagnostics_json
                 FROM pushed_event_observations
                 WHERE node_id = ? AND event_id IN ({placeholders})
                 ORDER BY event_id ASC, rank_score DESC, output_tokens DESC, ts_ms ASC, source_file ASC
@@ -1406,6 +1491,18 @@ class UsageStore:
                     f"DELETE FROM pushed_events WHERE node_id = ? AND event_id IN ({del_ph})",
                     [node_id, *to_delete],
                 )
+                cur.execute(
+                    f"DELETE FROM pushed_event_diagnostics WHERE node_id = ? AND event_id IN ({del_ph})",
+                    [node_id, *to_delete],
+                )
+            else:
+                orphan_check = [eid for eid in batch if eid not in winners]
+                if orphan_check:
+                    del_ph = ",".join("?" for _ in orphan_check)
+                    cur.execute(
+                        f"DELETE FROM pushed_event_diagnostics WHERE node_id = ? AND event_id IN ({del_ph})",
+                        [node_id, *orphan_check],
+                    )
 
             if winners:
                 if not needs_reconcile:
@@ -1464,6 +1561,28 @@ class UsageStore:
                         for w in winners.values()
                     ],
                 )
+                p_diag_upserts: list[tuple[str, str, str, int]] = []
+                p_diag_deletes: list[str] = []
+                for eid, w in winners.items():
+                    dj = w["diagnostics_json"]
+                    if isinstance(dj, str) and dj:
+                        p_diag_upserts.append((node_id, eid, dj, now_ms))
+                    else:
+                        p_diag_deletes.append(eid)
+                if p_diag_upserts:
+                    cur.executemany(
+                        """
+                        INSERT OR REPLACE INTO pushed_event_diagnostics (node_id, event_id, diagnostics_json, updated_ms)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        p_diag_upserts,
+                    )
+                if p_diag_deletes:
+                    dd_ph = ",".join("?" for _ in p_diag_deletes)
+                    cur.execute(
+                        f"DELETE FROM pushed_event_diagnostics WHERE node_id = ? AND event_id IN ({dd_ph})",
+                        [node_id, *p_diag_deletes],
+                    )
         return needs_reconcile
 
     def replace_pushed_files_batch(
@@ -1515,8 +1634,8 @@ class UsageStore:
                             cache_write_tokens, output_tokens, reasoning_tokens, cost_usd,
                             cost_source, billing_mode, request_id, source_id, reasoning_effort,
                             cache_write_5m_tokens, cache_write_1h_tokens, pricing_version,
-                            schema_version, data_quality_flags, rank_score
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            schema_version, data_quality_flags, rank_score, diagnostics_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         [
                             (
@@ -1547,6 +1666,7 @@ class UsageStore:
                                 int(ev.get("schema_version") or SCHEMA_VERSION),
                                 str(ev.get("data_quality_flags") or ""),
                                 int(ev.get("rank_score") or 0),
+                                _serialize_diagnostics(ev.get("diagnostics")),
                             )
                             for ev in by_eid.values()
                         ],
@@ -1605,6 +1725,16 @@ class UsageStore:
                     WHERE node_id = ?
                       AND event_id NOT IN (
                           SELECT event_id FROM pushed_event_observations WHERE node_id = ?
+                      )
+                    """,
+                    (node_id, node_id),
+                )
+                cur.execute(
+                    """
+                    DELETE FROM pushed_event_diagnostics
+                    WHERE node_id = ?
+                      AND event_id NOT IN (
+                          SELECT event_id FROM pushed_events WHERE node_id = ?
                       )
                     """,
                     (node_id, node_id),
@@ -1680,6 +1810,7 @@ class UsageStore:
         expected_rows = norm_expected_rows
 
         dedup_rows: dict[str, tuple[Any, ...]] = {}
+        dedup_diag: dict[str, str | None] = {}
         rejected = 0
         received = len(events)
         for e in events:
@@ -1689,6 +1820,7 @@ class UsageStore:
                 continue
             # Last occurrence in batch wins deterministically; unique count reflects stored keys.
             dedup_rows[row[1]] = row
+            dedup_diag[row[1]] = _serialize_diagnostics(e.get("diagnostics")) if isinstance(e, dict) else None
         rows = list(dedup_rows.values())
         unique_count = len(rows)
 
@@ -1717,6 +1849,14 @@ class UsageStore:
                        )
                     """,
                     (pushed_ms - _STAGE_TTL_MS,),
+                )
+                ecur.execute(
+                    """
+                    DELETE FROM pushed_event_diagnostics_stage
+                    WHERE (node_id, batch_id) IN (
+                        SELECT node_id, batch_id FROM pushed_replace_batches WHERE status != 'open'
+                    )
+                    """
                 )
 
         with self._tx():
@@ -1763,6 +1903,10 @@ class UsageStore:
                         (node_id, replace_batch_id),
                     )
                     cur.execute(
+                        "DELETE FROM pushed_event_diagnostics_stage WHERE node_id = ? AND batch_id = ?",
+                        (node_id, replace_batch_id),
+                    )
+                    cur.execute(
                         "UPDATE pushed_replace_batches SET status = 'superseded' WHERE node_id = ? AND batch_id = ?",
                         (node_id, replace_batch_id),
                     )
@@ -1782,6 +1926,31 @@ class UsageStore:
                         """,
                         [(r[0], replace_batch_id, *r[1:], pushed_ms) for r in rows],
                     )
+                    stage_diag_upserts = [
+                        (node_id, replace_batch_id, eid, dj)
+                        for eid, dj in dedup_diag.items()
+                        if dj is not None
+                    ]
+                    stage_diag_deletes = [
+                        eid for eid, dj in dedup_diag.items() if dj is None
+                    ]
+                    if stage_diag_upserts:
+                        cur.executemany(
+                            """
+                            INSERT OR REPLACE INTO pushed_event_diagnostics_stage
+                                (node_id, batch_id, event_id, diagnostics_json)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            stage_diag_upserts,
+                        )
+                    if stage_diag_deletes:
+                        for j in range(0, len(stage_diag_deletes), 400):
+                            sub = stage_diag_deletes[j : j + 400]
+                            sph = ",".join("?" for _ in sub)
+                            cur.execute(
+                                f"DELETE FROM pushed_event_diagnostics_stage WHERE node_id = ? AND batch_id = ? AND event_id IN ({sph})",
+                                [node_id, replace_batch_id, *sub],
+                            )
 
                 committed_total = 0
                 if do_commit:
@@ -1796,6 +1965,7 @@ class UsageStore:
                             f"staged_row_count_mismatch: expected={expected_rows} staged={staged_count}"
                         )
                     cur.execute("DELETE FROM pushed_events WHERE node_id = ?", (node_id,))
+                    cur.execute("DELETE FROM pushed_event_diagnostics WHERE node_id = ?", (node_id,))
                     cur.execute(
                         """
                         INSERT OR REPLACE INTO pushed_events (
@@ -1817,7 +1987,22 @@ class UsageStore:
                         (node_id, replace_batch_id),
                     )
                     cur.execute(
+                        """
+                        INSERT OR REPLACE INTO pushed_event_diagnostics (
+                            node_id, event_id, diagnostics_json, updated_ms
+                        )
+                        SELECT node_id, event_id, diagnostics_json, ?
+                        FROM pushed_event_diagnostics_stage
+                        WHERE node_id = ? AND batch_id = ?
+                        """,
+                        (pushed_ms, node_id, replace_batch_id),
+                    )
+                    cur.execute(
                         "DELETE FROM pushed_events_stage WHERE node_id = ? AND batch_id = ?",
+                        (node_id, replace_batch_id),
+                    )
+                    cur.execute(
+                        "DELETE FROM pushed_event_diagnostics_stage WHERE node_id = ? AND batch_id = ?",
                         (node_id, replace_batch_id),
                     )
                     cur.execute(
@@ -1835,6 +2020,17 @@ class UsageStore:
                     cur.execute(
                         """
                         DELETE FROM pushed_events_stage
+                        WHERE node_id = ?
+                          AND batch_id IN (
+                              SELECT batch_id FROM pushed_replace_batches
+                              WHERE node_id = ? AND status = 'superseded'
+                          )
+                        """,
+                        (node_id, node_id),
+                    )
+                    cur.execute(
+                        """
+                        DELETE FROM pushed_event_diagnostics_stage
                         WHERE node_id = ?
                           AND batch_id IN (
                               SELECT batch_id FROM pushed_replace_batches
@@ -1893,7 +2089,19 @@ class UsageStore:
                         """,
                         (node_id, node_id),
                     )
+                    cur.execute(
+                        """
+                        DELETE FROM pushed_event_diagnostics_stage
+                        WHERE node_id = ?
+                          AND batch_id IN (
+                              SELECT batch_id FROM pushed_replace_batches
+                              WHERE node_id = ? AND status = 'superseded'
+                          )
+                        """,
+                        (node_id, node_id),
+                    )
                     cur.execute("DELETE FROM pushed_events WHERE node_id = ?", (node_id,))
+                    cur.execute("DELETE FROM pushed_event_diagnostics WHERE node_id = ?", (node_id,))
                 if rows:
                     cur.executemany(
                         """
@@ -1907,6 +2115,29 @@ class UsageStore:
                         """,
                         rows,
                     )
+                    diag_upserts = [
+                        (node_id, eid, dj, pushed_ms)
+                        for eid, dj in dedup_diag.items()
+                        if dj is not None
+                    ]
+                    diag_deletes = [eid for eid, dj in dedup_diag.items() if dj is None]
+                    if diag_upserts:
+                        cur.executemany(
+                            """
+                            INSERT OR REPLACE INTO pushed_event_diagnostics
+                                (node_id, event_id, diagnostics_json, updated_ms)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            diag_upserts,
+                        )
+                    if diag_deletes:
+                        for j in range(0, len(diag_deletes), 400):
+                            sub = diag_deletes[j : j + 400]
+                            sph = ",".join("?" for _ in sub)
+                            cur.execute(
+                                f"DELETE FROM pushed_event_diagnostics WHERE node_id = ? AND event_id IN ({sph})",
+                                [node_id, *sub],
+                            )
                 self._upsert_pushed_node_in_cur(
                     cur, node_id, node_name, node_role, pushed_ms, quotas_json, replace_ms=new_replace_ms
                 )
@@ -2221,6 +2452,68 @@ class UsageStore:
         """
         with self._lock:
             return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def query_event_diagnostics(
+        self,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return sanitized sidecar diagnostics keyed by `event_id`, filtered by `usage_events` window."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if since_ms is not None:
+            clauses.append("e.ts_ms >= ?")
+            params.append(since_ms)
+        if until_ms is not None:
+            clauses.append("e.ts_ms <= ?")
+            params.append(until_ms)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT d.event_id, d.diagnostics_json
+            FROM usage_event_diagnostics d
+            JOIN usage_events e ON e.event_id = d.event_id
+            {where}
+        """
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for r in self._conn.execute(sql, params).fetchall():
+                diag = _deserialize_diagnostics(r["diagnostics_json"])
+                if diag:
+                    out[str(r["event_id"])] = diag
+        return out
+
+    def query_pushed_event_diagnostics(
+        self,
+        node_id: str | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Return sanitized sidecar diagnostics keyed by `(node_id, event_id)`, filtered by `pushed_events` window."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if node_id:
+            clauses.append("e.node_id = ?")
+            params.append(node_id)
+        if since_ms is not None:
+            clauses.append("e.ts_ms >= ?")
+            params.append(since_ms)
+        if until_ms is not None:
+            clauses.append("e.ts_ms <= ?")
+            params.append(until_ms)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT d.node_id, d.event_id, d.diagnostics_json
+            FROM pushed_event_diagnostics d
+            JOIN pushed_events e ON e.node_id = d.node_id AND e.event_id = d.event_id
+            {where}
+        """
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        with self._lock:
+            for r in self._conn.execute(sql, params).fetchall():
+                diag = _deserialize_diagnostics(r["diagnostics_json"])
+                if diag:
+                    out[(str(r["node_id"]), str(r["event_id"]))] = diag
+        return out
 
     def window_token_summary(self, agent: str, since_ms: int) -> dict[str, int | float | None]:
         """Fast rolling-window summary for local quota fallback estimation (overflow-safe)."""

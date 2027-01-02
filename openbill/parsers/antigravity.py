@@ -25,6 +25,7 @@ from openbill.config import AGENT_LABELS, OpenBillConfig
 from openbill.parsers.base import (
     SCHEMA_VERSION,
     UsageEvent,
+    classify_error_category,
     infer_provider_from_model,
     join_quality_flags,
     parse_timestamp_ms_info,
@@ -32,6 +33,7 @@ from openbill.parsers.base import (
     safe_list_antigravity_transcripts,
     safe_path_status,
     normalize_reasoning_effort,
+    sanitize_event_diagnostics,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import infer_project_from_paths
@@ -625,6 +627,28 @@ def parse_antigravity_transcript(
         else:
             event_id = f"{event_id_prefix}:{session_id}:{step_id}:{idx}"
 
+        tool_counts: dict[str, int] = {}
+        tc_list = obj.get("tool_calls")
+        if isinstance(tc_list, list):
+            for tc in tc_list:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function")
+                tname = tc.get("name") or (fn.get("name") if isinstance(fn, dict) else None)
+                if isinstance(tname, str) and tname.strip():
+                    clean = tname.strip()
+                    tool_counts[clean] = tool_counts.get(clean, 0) + 1
+        raw_err = obj.get("error")
+        is_error = bool(raw_err)
+        error_category = classify_error_category(raw_err) if is_error else None
+        diagnostics = sanitize_event_diagnostics(
+            {
+                "tool_counts": tool_counts,
+                "is_error": is_error,
+                "error_category": error_category,
+            }
+        )
+
         events.append(
             UsageEvent(
                 event_id=event_id,
@@ -652,6 +676,7 @@ def parse_antigravity_transcript(
                 schema_version=SCHEMA_VERSION,
                 data_quality_flags=join_quality_flags(flags),
                 rank_score=out_tok + fresh_in + cache_read,
+                diagnostics=diagnostics,
             )
         )
     return events

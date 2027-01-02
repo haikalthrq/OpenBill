@@ -22,6 +22,7 @@ from openbill.auth import SessionAuth
 from openbill.config import OpenBillConfig, RemoteNodeConfig, save_runtime_settings
 from openbill.pacing import extract_history_samples
 from openbill.parsers.antigravity import format_agent_label
+from openbill.parsers.base import sanitize_event_diagnostics
 from openbill.parsers.codex import discover_all_profile_agents
 from openbill.pusher import sanitize_quota_payload_for_hub
 from openbill.quotas import QuotaManager
@@ -235,7 +236,14 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             since_ms = _safe_int(q1("since_ms"))
             until_ms = _safe_int(q1("until_ms"))
             events = self.server.store.query_events(since_ms=since_ms, until_ms=until_ms)
-            sanitized = [{k: ("" if k == "project_path" else v) for k, v in e.items()} for e in events]
+            event_diags = self.server.store.query_event_diagnostics(since_ms=since_ms, until_ms=until_ms)
+            sanitized: list[dict[str, Any]] = []
+            for e in events:
+                ev = {k: ("" if k == "project_path" else v) for k, v in e.items()}
+                diag = sanitize_event_diagnostics(event_diags.get(str(e["event_id"])))
+                if diag:
+                    ev["diagnostics"] = diag
+                sanitized.append(ev)
             self._send_json({
                 "nodeId": self.server.cfg.node_id,
                 "nodeName": self.server.cfg.node_name,
@@ -446,6 +454,17 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             if not isinstance(raw_events, list):
                 self._send_json({"error": "invalid_events"}, status=400)
                 return
+            sanitized_events: list[Any] = []
+            for ev in raw_events:
+                if isinstance(ev, dict) and "diagnostics" in ev:
+                    clean_diag = sanitize_event_diagnostics(ev.get("diagnostics") if isinstance(ev.get("diagnostics"), dict) else None)
+                    ev_copy = {k: v for k, v in ev.items() if k != "diagnostics"}
+                    if clean_diag:
+                        ev_copy["diagnostics"] = clean_diag
+                    sanitized_events.append(ev_copy)
+                else:
+                    sanitized_events.append(ev)
+            raw_events = sanitized_events
             has_expected_key = "expectedRows" in body
             raw_expected = body.get("expectedRows")
             expected_rows: int | None = None

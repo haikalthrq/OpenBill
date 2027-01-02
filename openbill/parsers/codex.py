@@ -42,6 +42,7 @@ from openbill.parsers.base import (
     safe_path_status,
     normalize_reasoning_effort,
     safe_walk_suffix,
+    sanitize_event_diagnostics,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import normalize_project
@@ -451,6 +452,9 @@ def parse_codex_file(
     unreconciled_last: dict[str, int] = _zero_counters()
     prev_last_sig: tuple[int, int, tuple[int, ...]] | None = None
     latest_rl: tuple[dict[str, Any], int] | None = None
+    pending_tool_counts: dict[str, int] = {}
+    pending_turn_aborted = False
+    last_emitted_event_in_turn: UsageEvent | None = None
     events: list[UsageEvent] = []
     parse_errors = 0
     valid_lines = 0
@@ -465,7 +469,14 @@ def parse_codex_file(
                 if not line:
                     continue
                 looks_incomplete = (not raw_line.endswith("\n")) or not (line.startswith("{") and line.endswith("}"))
-                if "token_count" not in line and "session_meta" not in line and "turn_context" not in line:
+                if (
+                    "token_count" not in line
+                    and "session_meta" not in line
+                    and "turn_context" not in line
+                    and "turn_aborted" not in line
+                    and "custom_tool_call" not in line
+                    and '"function_call"' not in line
+                ):
                     if looks_incomplete:
                         last_skipped_line = None
                         try:
@@ -495,12 +506,20 @@ def parse_codex_file(
                 rec_type = obj.get("type")
                 payload = obj.get("payload")
                 if not isinstance(payload, dict):
+                    if rec_type in ("custom_tool_call", "function_call"):
+                        tname = obj.get("name")
+                        if isinstance(tname, str) and tname.strip():
+                            clean = tname.strip()
+                            pending_tool_counts[clean] = pending_tool_counts.get(clean, 0) + 1
                     continue
 
                 if rec_type == "session_meta":
                     prev_last_sig = None
                     current_service_tier = None
                     current_speed = None
+                    pending_tool_counts = {}
+                    pending_turn_aborted = False
+                    last_emitted_event_in_turn = None
                     current_effort = _codex_reasoning_effort(payload)
                     meta_id = str(payload.get("id") or "").strip()
                     if meta_id:
@@ -522,6 +541,9 @@ def parse_codex_file(
                 elif rec_type == "turn_context":
                     turn_seq += 1
                     prev_last_sig = None  # New logical turn: never suppress identical counters across turns!
+                    pending_tool_counts = {}
+                    pending_turn_aborted = False
+                    last_emitted_event_in_turn = None
                     current_effort = _codex_reasoning_effort(payload)
                     if isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
                         cwd = payload["cwd"].strip()
@@ -535,6 +557,23 @@ def parse_codex_file(
                         current_speed = payload["speed"].strip()
                     elif "speed" in payload and payload["speed"] is None:
                         current_speed = None
+                elif rec_type == "event_msg" and payload.get("type") == "turn_aborted":
+                    if last_emitted_event_in_turn is not None:
+                        updated_diag = dict(last_emitted_event_in_turn.diagnostics or {})
+                        updated_diag["turn_aborted"] = True
+                        updated_diag["is_error"] = True
+                        updated_diag["error_category"] = "aborted"
+                        last_emitted_event_in_turn.diagnostics = sanitize_event_diagnostics(updated_diag)
+                    else:
+                        pending_turn_aborted = True
+                elif (
+                    (rec_type == "response_item" and payload.get("type") in ("custom_tool_call", "function_call"))
+                    or rec_type in ("custom_tool_call", "function_call")
+                ):
+                    tname = payload.get("name") or obj.get("name")
+                    if isinstance(tname, str) and tname.strip():
+                        clean = tname.strip()
+                        pending_tool_counts[clean] = pending_tool_counts.get(clean, 0) + 1
                 elif rec_type == "event_msg" and payload.get("type") == "token_count":
                     flags: list[str] = []
                     raw_ts_ms, naive_ts = parse_timestamp_ms_info(obj.get("timestamp"))
@@ -689,36 +728,51 @@ def parse_codex_file(
                     else:
                         billing_mode = "api"
 
-                    billable_seq += 1
-                    events.append(
-                        UsageEvent(
-                            event_id=f"{event_id_prefix}:{canonical_session_id}:t{billable_seq}",
-                            agent=agent,
-                            provider=resolved_provider,
-                            model=model,
-                            project_key=proj_key,
-                            project_name=proj_name,
-                            project_path=cwd,
-                            session_id=canonical_session_id,
-                            ts_ms=ts_ms,
-                            input_tokens=fresh_in,
-                            cache_read_tokens=d_cached,
-                            cache_write_tokens=d_cwrite,
-                            output_tokens=billable_out,
-                            reasoning_tokens=d_reason,
-                            cost_usd=cost_usd,
-                            cost_source=cost_source,
-                            billing_mode=billing_mode,
-                            source_file=source_file,
-                            request_id=f"{canonical_session_id}:t{billable_seq}",
-                            source_id=f"{_rollout_stem(path)}:t{billable_seq}",
-                            reasoning_effort=current_effort,
-                            pricing_version=pricing_tag,
-                            schema_version=SCHEMA_VERSION,
-                            data_quality_flags=join_quality_flags(flags),
-                            rank_score=billable_out + fresh_in + d_cached,
-                        )
+                    diagnostics = sanitize_event_diagnostics(
+                        {
+                            "speed": ev_speed,
+                            "service_tier": ev_service_tier,
+                            "context_window": info.get("model_context_window"),
+                            "tool_counts": pending_tool_counts or None,
+                            "turn_aborted": pending_turn_aborted,
+                            "is_error": pending_turn_aborted,
+                            "error_category": "aborted" if pending_turn_aborted else None,
+                        }
                     )
+                    pending_tool_counts = {}
+                    pending_turn_aborted = False
+
+                    billable_seq += 1
+                    ev = UsageEvent(
+                        event_id=f"{event_id_prefix}:{canonical_session_id}:t{billable_seq}",
+                        agent=agent,
+                        provider=resolved_provider,
+                        model=model,
+                        project_key=proj_key,
+                        project_name=proj_name,
+                        project_path=cwd,
+                        session_id=canonical_session_id,
+                        ts_ms=ts_ms,
+                        input_tokens=fresh_in,
+                        cache_read_tokens=d_cached,
+                        cache_write_tokens=d_cwrite,
+                        output_tokens=billable_out,
+                        reasoning_tokens=d_reason,
+                        cost_usd=cost_usd,
+                        cost_source=cost_source,
+                        billing_mode=billing_mode,
+                        source_file=source_file,
+                        request_id=f"{canonical_session_id}:t{billable_seq}",
+                        source_id=f"{_rollout_stem(path)}:t{billable_seq}",
+                        reasoning_effort=current_effort,
+                        pricing_version=pricing_tag,
+                        schema_version=SCHEMA_VERSION,
+                        data_quality_flags=join_quality_flags(flags),
+                        rank_score=billable_out + fresh_in + d_cached,
+                        diagnostics=diagnostics,
+                    )
+                    last_emitted_event_in_turn = ev
+                    events.append(ev)
     except OSError:
         if raise_on_error:
             raise

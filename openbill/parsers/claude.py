@@ -18,6 +18,7 @@ from openbill.parsers.base import (
     _MAX_LOCAL_INT,
     SCHEMA_VERSION,
     UsageEvent,
+    classify_error_category,
     infer_provider_from_model,
     join_quality_flags,
     parse_timestamp_ms_info,
@@ -26,6 +27,7 @@ from openbill.parsers.base import (
     safe_path_status,
     safe_walk_suffix,
     normalize_reasoning_effort,
+    sanitize_event_diagnostics,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import normalize_project
@@ -63,6 +65,7 @@ def parse_claude_file(
 
     # Deduplicate streaming updates per message/request key, keeping highest completeness rank.
     dedup: dict[str, tuple[int, dict[str, Any], str, str, int]] = {}
+    agg_by_key: dict[str, dict[str, Any]] = {}
     session_cwd = ""
     parse_errors = 0
     valid_lines = 0
@@ -76,7 +79,13 @@ def parse_claude_file(
                 if not line:
                     continue
                 looks_incomplete = (not raw_line.endswith("\n")) or not (line.startswith("{") and line.endswith("}"))
-                if '"usage"' not in line:
+                if (
+                    '"usage"' not in line
+                    and '"tool_use"' not in line
+                    and '"attributionMcpServer"' not in line
+                    and '"thinkingDurationMs"' not in line
+                    and '"toolDenialKind"' not in line
+                ):
                     if (not session_cwd and '"cwd"' in line) or looks_incomplete:
                         last_skipped_line = None
                         try:
@@ -110,9 +119,6 @@ def parse_claude_file(
                 msg = obj.get("message")
                 if not isinstance(msg, dict):
                     continue
-                usage = msg.get("usage")
-                if not isinstance(usage, dict):
-                    continue
 
                 raw_msg_id = str(msg.get("id") or "").strip()
                 raw_req_id = str(obj.get("requestId") or "").strip()
@@ -125,6 +131,52 @@ def parse_claude_file(
                 else:
                     id_kind = "line"
                     key = f"line-{idx}"
+
+                agg = agg_by_key.get(key)
+                if agg is None:
+                    agg = {
+                        "tool_counts": {},
+                        "mcp_counts": {},
+                        "seen_tool_ids": set(),
+                        "attr_mcp_servers": set(),
+                        "thinking_duration_ms": None,
+                        "tool_denial_kind": None,
+                    }
+                    agg_by_key[key] = agg
+
+                content_blocks = msg.get("content")
+                if isinstance(content_blocks, list):
+                    for block in content_blocks:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            bid = block.get("id")
+                            if isinstance(bid, str) and bid.strip():
+                                clean_bid = bid.strip()
+                                if clean_bid in agg["seen_tool_ids"]:
+                                    continue
+                                agg["seen_tool_ids"].add(clean_bid)
+                            tname = block.get("name")
+                            if isinstance(tname, str) and tname.strip():
+                                clean_name = tname.strip()
+                                agg["tool_counts"][clean_name] = agg["tool_counts"].get(clean_name, 0) + 1
+                                if clean_name.startswith("mcp__"):
+                                    rest = clean_name[5:]
+                                    if "__" in rest:
+                                        srv = rest.split("__", 1)[0].strip()
+                                        if srv:
+                                            agg["mcp_counts"][srv] = agg["mcp_counts"].get(srv, 0) + 1
+
+                attr_mcp = obj.get("attributionMcpServer")
+                if isinstance(attr_mcp, str) and attr_mcp.strip():
+                    agg["attr_mcp_servers"].add(attr_mcp.strip())
+
+                if agg["thinking_duration_ms"] is None and obj.get("thinkingDurationMs") is not None:
+                    agg["thinking_duration_ms"] = obj.get("thinkingDurationMs")
+                if agg["tool_denial_kind"] is None and obj.get("toolDenialKind"):
+                    agg["tool_denial_kind"] = obj.get("toolDenialKind")
+
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
 
                 rank = _claude_rank(usage, msg)
                 prev = dedup.get(key)
@@ -258,6 +310,58 @@ def parse_claude_file(
         provider = infer_provider_from_model(model, "anthropic")
         billing_mode = "api" if (reported_cost is not None or cost_source == "free") else "plan"
 
+        stop_reason = msg.get("stop_reason")
+        stop_reason_l = str(stop_reason).strip().lower() if isinstance(stop_reason, str) else ""
+        agg = agg_by_key.get(msg_key) or {}
+        tool_denial_kind = obj.get("toolDenialKind") or agg.get("tool_denial_kind")
+        thinking_duration_ms = obj.get("thinkingDurationMs")
+        if thinking_duration_ms is None:
+            thinking_duration_ms = agg.get("thinking_duration_ms")
+        tool_counts: dict[str, int] = dict(agg.get("tool_counts") or {})
+        mcp_counts: dict[str, int] = dict(agg.get("mcp_counts") or {})
+        srv_tools = usage.get("server_tool_use")
+        if isinstance(srv_tools, dict):
+            for tname, tcnt in srv_tools.items():
+                if isinstance(tname, str) and isinstance(tcnt, int) and not isinstance(tcnt, bool) and tcnt > 0:
+                    clean_tname = tname.strip()
+                    if clean_tname:
+                        tool_counts[clean_tname] = tool_counts.get(clean_tname, 0) + tcnt
+        for srv in (agg.get("attr_mcp_servers") or ()):
+            if srv not in mcp_counts:
+                mcp_counts[srv] = 1
+
+        is_api_err = bool(obj.get("isApiErrorMessage"))
+        is_stop_err = stop_reason_l in ("error", "refusal", "aborted", "model_context_window_exceeded")
+        is_error = is_api_err or is_stop_err or bool(tool_denial_kind)
+        error_category: str | None = None
+        if is_error:
+            if tool_denial_kind:
+                error_category = "tool_error"
+            elif stop_reason_l == "model_context_window_exceeded":
+                error_category = "context_length"
+            elif stop_reason_l == "aborted":
+                error_category = "aborted"
+            elif obj.get("error"):
+                error_category = classify_error_category(obj.get("error"))
+            else:
+                error_category = classify_error_category(stop_reason_l or "error")
+
+        diagnostics = sanitize_event_diagnostics(
+            {
+                "speed": speed,
+                "service_tier": service_tier,
+                "inference_geo": inference_geo,
+                "stop_reason": stop_reason,
+                "is_error": is_error,
+                "error_category": error_category,
+                "tool_denial_kind": tool_denial_kind,
+                "tool_counts": tool_counts,
+                "mcp_server_counts": mcp_counts,
+                "is_sidechain": bool(obj.get("isSidechain")),
+                "thinking_duration_ms": thinking_duration_ms,
+            }
+        )
+
         events.append(
             UsageEvent(
                 event_id=event_id,
@@ -287,6 +391,7 @@ def parse_claude_file(
                 schema_version=SCHEMA_VERSION,
                 data_quality_flags=join_quality_flags(flags),
                 rank_score=rank,
+                diagnostics=diagnostics,
             )
         )
     return events

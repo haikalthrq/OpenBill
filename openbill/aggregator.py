@@ -31,7 +31,7 @@ from openbill.capabilities import (
     export_capability_registry,
 )
 from openbill.config import SUPPORTED_AGENTS, OpenBillConfig, RemoteNodeConfig
-from openbill.diagnostics import run_phase1_diagnostics
+from openbill.diagnostics import run_phase1_diagnostics, run_phase2_diagnostics
 from openbill.pacing import (
     FIVE_HOUR_SEC,
     MAX_FUTURE_SKEW_MS,
@@ -50,6 +50,7 @@ from openbill.parsers.antigravity import (
     format_agent_label,
     is_profile_agent,
 )
+from openbill.parsers.base import sanitize_event_diagnostics
 from openbill.parsers.codex import discover_all_profile_agents
 from openbill.quotas import QuotaManager, _iso_from_ms
 from openbill.storage import UsageStore
@@ -1199,6 +1200,67 @@ class HubAggregator:
             min_samples=clamped_min_samples,
             now_ms=now_ms,
         )
+        diagnostics_map: dict[tuple[str, str], dict[str, Any]] = {}
+        nf_raw = (node_filter or "all").strip()
+        nf_low = nf_raw.lower()
+        include_local = nf_low == "all" or nf_raw == self.cfg.node_id or nf_low == self.cfg.node_role.lower()
+        if include_local:
+            local_diag = self.store.query_event_diagnostics(since_ms=since_ms, until_ms=until_ms)
+            for ev_id, payload in local_diag.items():
+                diagnostics_map[(self.cfg.node_id, ev_id)] = payload
+        if nf_low == "all":
+            pushed_diag = self.store.query_pushed_event_diagnostics(
+                node_id=None, since_ms=since_ms, until_ms=until_ms
+            )
+            diagnostics_map.update(pushed_diag)
+        elif nf_raw != self.cfg.node_id:
+            pushed_node_ids = {
+                str(n.get("id") or "")
+                for n in nodes
+                if n.get("push") and (
+                    str(n.get("id") or "") == nf_raw
+                    or str(n.get("id") or "").lower() == nf_low
+                    or str(n.get("role") or "").lower() == nf_low
+                )
+            }
+            if nf_raw in pushed_node_ids:
+                diagnostics_map.update(
+                    self.store.query_pushed_event_diagnostics(
+                        node_id=nf_raw, since_ms=since_ms, until_ms=until_ms
+                    )
+                )
+            elif pushed_node_ids:
+                for p_nid in pushed_node_ids:
+                    diagnostics_map.update(
+                        self.store.query_pushed_event_diagnostics(
+                            node_id=p_nid, since_ms=since_ms, until_ms=until_ms
+                        )
+                    )
+            else:
+                diagnostics_map.update(
+                    self.store.query_pushed_event_diagnostics(
+                        node_id=nf_raw, since_ms=since_ms, until_ms=until_ms
+                    )
+                )
+        for ev in scoped:
+            raw_inline = ev.get("diagnostics")
+            if not isinstance(raw_inline, dict):
+                continue
+            ev_id = str(ev.get("event_id") or "")
+            if not ev_id:
+                continue
+            n_id = str(ev.get("node_id") or "")
+            key = (n_id, ev_id)
+            if key in diagnostics_map:
+                continue
+            cleaned = sanitize_event_diagnostics(raw_inline)
+            if cleaned is not None:
+                diagnostics_map[key] = cleaned
+        phase2 = run_phase2_diagnostics(
+            scoped,
+            diagnostics_map=diagnostics_map,
+            custom_pricing=self.cfg.custom_pricing,
+        )
         return {
             "generatedAt": now_ms,
             "filters": {
@@ -1212,6 +1274,8 @@ class HubAggregator:
             },
             "capabilities": export_capability_registry(),
             **diag,
+            "phase2Version": "phase2-v1",
+            "phase2": phase2,
         }
 
 

@@ -19,6 +19,7 @@ from openbill.parsers.base import (
     _MAX_LOCAL_INT,
     SCHEMA_VERSION,
     UsageEvent,
+    classify_error_category,
     infer_provider_from_model,
     join_quality_flags,
     parse_timestamp_ms_info,
@@ -26,6 +27,7 @@ from openbill.parsers.base import (
     safe_int,
     safe_path_status,
     extract_reasoning_effort,
+    sanitize_event_diagnostics,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import normalize_project
@@ -148,6 +150,12 @@ def parse_opencode_db(
         sess_created_sel = "s.time_created AS sess_created" if "time_created" in sess_cols else "NULL AS sess_created"
         proj_id_sel = "s.project_id AS proj_id" if "project_id" in sess_cols else "NULL AS proj_id"
         sess_dir_sel = "s.directory AS sess_dir" if "directory" in sess_cols else "NULL AS sess_dir"
+        if "parent_id" in sess_cols:
+            sess_parent_sel = "s.parent_id AS sess_parent_id"
+        elif "parentID" in sess_cols:
+            sess_parent_sel = "s.parentID AS sess_parent_id"
+        else:
+            sess_parent_sel = "NULL AS sess_parent_id"
         sess_join = f"LEFT JOIN {sess_table} s ON s.id = m.session_id" if sess_table else ""
         if has_project and "project_id" in sess_cols:
             proj_join = "LEFT JOIN project p ON p.id = s.project_id"
@@ -165,6 +173,7 @@ def parse_opencode_db(
                    {sess_created_sel},
                    {proj_id_sel},
                    {sess_dir_sel},
+                   {sess_parent_sel},
                    {proj_sel}
             FROM {msg_table} m
             {sess_join}
@@ -378,6 +387,29 @@ def parse_opencode_db(
         msg_id = str(r["msg_id"])
         sess_id = str(r["session_id"] or "")
 
+        finish = d.get("finish")
+        finish_l = str(finish).strip().lower() if isinstance(finish, str) else ""
+        sess_parent_id = r["sess_parent_id"]
+        has_parent = bool(sess_parent_id.strip() if isinstance(sess_parent_id, str) else sess_parent_id)
+        raw_err = d.get("error")
+        is_error = bool(raw_err) or finish_l in ("error", "aborted")
+        error_category = (
+            classify_error_category(raw_err)
+            if raw_err
+            else (classify_error_category(finish_l) if finish_l in ("error", "aborted") else None)
+        )
+        diagnostics = sanitize_event_diagnostics(
+            {
+                "stop_reason": finish,
+                "has_parent": has_parent,
+                "is_sidechain": has_parent,
+                "agent_role": d.get("agent"),
+                "agent_mode": d.get("mode"),
+                "is_error": is_error,
+                "error_category": error_category,
+            }
+        )
+
         events.append(
             UsageEvent(
                 event_id=f"opencode:{msg_id}",
@@ -405,6 +437,7 @@ def parse_opencode_db(
                 schema_version=SCHEMA_VERSION,
                 data_quality_flags=join_quality_flags(flags),
                 rank_score=item["out_tok"],
+                diagnostics=diagnostics,
             )
         )
     return events
