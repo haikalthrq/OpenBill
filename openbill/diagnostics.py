@@ -1558,6 +1558,7 @@ def analyze_retry_and_error_storms(
         "errorCategories": dict(error_categories.most_common()),
         "stopReasons": dict(stop_reasons.most_common()),
         "toolDenialKinds": dict(denial_kinds.most_common()),
+        "totalStormCount": len(storms),
         "storms": storms[:_MAX_ITEMS],
         "epistemicNote": epistemic_note,
     }
@@ -1839,8 +1840,643 @@ def run_phase2_diagnostics(
     }
 
 
+_SEVERITY_RANK: dict[str, int] = {"critical": 0, "warn": 1, "info": 2}
+_FLAT_TINY_OUTPUT_MAX = 16
+
+
+def _advisor_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "off", "no")
+    return default
+
+
+def _advisor_int(value: Any, default: int, lo: int, hi: int) -> int:
+    if value is None or isinstance(value, bool) or value == "":
+        return default
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, int(f)))
+
+
+def _advisor_float(value: Any, default: float, lo: float, hi: float) -> float:
+    if value is None or isinstance(value, bool) or value == "":
+        return default
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, f))
+
+
+def _resolve_advisor_config(advisor_config: Any = None) -> dict[str, Any]:
+    """Normalize AdvisorConfig instance, dict (snake/camel), or None to a safe dict."""
+    def _get(snake: str, camel: str) -> Any:
+        if advisor_config is None:
+            return None
+        if isinstance(advisor_config, dict):
+            if snake in advisor_config:
+                return advisor_config[snake]
+            return advisor_config.get(camel)
+        return getattr(advisor_config, snake, getattr(advisor_config, camel, None))
+
+    return {
+        "enabled": _advisor_bool(_get("enabled", "enabled"), True),
+        "min_turns_for_advice": _advisor_int(_get("min_turns_for_advice", "minTurnsForAdvice"), 20, 1, 10_000),
+        "cache_hit_warn_pct": _advisor_float(_get("cache_hit_warn_pct", "cacheHitWarnPct"), 35.0, 0.0, 100.0),
+        "fragmentation_warn_ratio": _advisor_float(
+            _get("fragmentation_warn_ratio", "fragmentationWarnRatio"), 0.65, 0.0, 1.0
+        ),
+        "loop_min_repeats": _advisor_int(_get("loop_min_repeats", "loopMinRepeats"), 3, 2, 50),
+        "storm_warn_count": _advisor_int(_get("storm_warn_count", "stormWarnCount"), 1, 1, 100),
+        "context_crit_util_pct": _advisor_float(_get("context_crit_util_pct", "contextCritUtilPct"), 90.0, 1.0, 100.0),
+    }
+
+
+def _advisor_thresholds_public(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "enabled": cfg["enabled"],
+        "minTurnsForAdvice": cfg["min_turns_for_advice"],
+        "cacheHitWarnPct": _finite_round(cfg["cache_hit_warn_pct"], 2),
+        "fragmentationWarnRatio": _finite_round(cfg["fragmentation_warn_ratio"], 4),
+        "loopMinRepeats": cfg["loop_min_repeats"],
+        "stormWarnCount": cfg["storm_warn_count"],
+        "contextCritUtilPct": _finite_round(cfg["context_crit_util_pct"], 2),
+    }
+
+
+def _canonical_tool_signature(diag: dict[str, Any] | None) -> tuple[tuple[str, int], ...] | None:
+    if not diag:
+        return None
+    raw_tools = diag.get("tool_counts")
+    if not isinstance(raw_tools, dict) or not raw_tools:
+        return None
+    pairs: list[tuple[str, int]] = []
+    for k, v in raw_tools.items():
+        name = _norm_opt_str(k)
+        cnt = _safe_int(v)
+        if name and cnt > 0:
+            pairs.append((name, cnt))
+    if not pairs:
+        return None
+    pairs.sort()
+    return tuple(pairs)
+
+
+def analyze_agent_loops(
+    events: list[dict[str, Any]],
+    diagnostics_map: dict[Any, dict[str, Any]] | None = None,
+    *,
+    min_repeats: int = 3,
+) -> dict[str, Any]:
+    """Detect repeated tool-signature loops gated on explicit distress signals."""
+    gate = max(2, int(min_repeats))
+    epistemic_note = (
+        "Heuristic indicator only: flags repeated identical tool signatures only when paired "
+        "with error, abort, denial, or flat-output distress signals. Does not inspect tool "
+        "arguments or task outcomes."
+    )
+
+    by_session: dict[tuple[str, str, str], list[tuple[int, int, dict[str, Any]]]] = defaultdict(list)
+    for idx, ev in enumerate(events):
+        sid = str(ev.get("session_id") or "").strip()
+        if not sid:
+            continue
+        by_session[_session_key(ev, sid)].append((_safe_int(ev.get("ts_ms")), idx, ev))
+
+    sessions_with_tool_data = 0
+    loops: list[dict[str, Any]] = []
+
+    def _evaluate_run(
+        node_id: str,
+        sid: str,
+        pattern: str,
+        repeat_count: int,
+        run: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        distress: set[str] = set()
+        for item in run:
+            if item["isError"]:
+                distress.add("error")
+            if item["turnAborted"]:
+                distress.add("abort")
+            if item["toolDenial"]:
+                distress.add("tool_denial")
+
+        if len(run) >= gate:
+            if all(item["outputTokens"] <= 0 for item in run):
+                distress.add("zero_output")
+            first_out = run[0]["outputTokens"]
+            if 0 < first_out <= _FLAT_TINY_OUTPUT_MAX and all(
+                item["outputTokens"] == first_out for item in run
+            ):
+                distress.add("flat_output")
+
+        if not distress:
+            return None
+
+        ts_vals = [item["tsMs"] for item in run if item["tsMs"] > 0]
+        tools = sorted({tool_name for item in run for tool_name, _ in item["sig"]})
+        run_tokens = sum(item["tokens"] for item in run)
+        run_cost = sum(item["costUsd"] for item in run)
+        return {
+            "sessionId": sid,
+            "agent": run[0]["agent"],
+            "nodeId": node_id,
+            "pattern": pattern,
+            "repeatCount": repeat_count,
+            "turnCount": len(run),
+            "tools": tools,
+            "distressSignals": sorted(distress),
+            "tokens": run_tokens,
+            "costUsd": _finite_round(run_cost, 6),
+            "startTsMs": min(ts_vals) if ts_vals else None,
+            "endTsMs": max(ts_vals) if ts_vals else None,
+        }
+
+    for (node_id, _raw_agent, sid), rows in by_session.items():
+        rows.sort(key=lambda r: (r[0], r[1]))
+        has_tool_data = False
+        segments: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+
+        for ts_ms, _orig_idx, ev in rows:
+            diag = _lookup_event_diag(ev, diagnostics_map)
+            sig = _canonical_tool_signature(diag)
+            if sig is None:
+                if current:
+                    segments.append(current)
+                    current = []
+                continue
+            has_tool_data = True
+            _, _, _, output, prompt_total = _event_tokens(ev)
+            current.append(
+                {
+                    "sig": sig,
+                    "tsMs": ts_ms,
+                    "agent": normalize_engine(ev.get("agent")),
+                    "outputTokens": output,
+                    "tokens": prompt_total + output,
+                    "costUsd": _opt_nonneg_float(ev.get("cost_usd")) or 0.0,
+                    "isError": bool(diag.get("is_error")) if diag else False,
+                    "turnAborted": bool(diag.get("turn_aborted")) if diag else False,
+                    "toolDenial": bool(_norm_opt_str(diag.get("tool_denial_kind"))) if diag else False,
+                }
+            )
+        if current:
+            segments.append(current)
+
+        if has_tool_data:
+            sessions_with_tool_data += 1
+
+        for seg in segments:
+            m = len(seg)
+            i = 0
+            while i < m:
+                sig_i = seg[i]["sig"]
+                j = i + 1
+                while j < m and seg[j]["sig"] == sig_i:
+                    j += 1
+                run_len = j - i
+                if run_len >= gate:
+                    rec = _evaluate_run(node_id, sid, "consecutive", run_len, seg[i:j])
+                    if rec is not None:
+                        loops.append(rec)
+                        i = j
+                    else:
+                        i = max(i + 1, j - 1)
+                    continue
+
+                if i + 1 < m and seg[i + 1]["sig"] != sig_i:
+                    sig_a = sig_i
+                    sig_b = seg[i + 1]["sig"]
+                    k = i + 2
+                    while k < m and seg[k]["sig"] == (sig_a if (k - i) % 2 == 0 else sig_b):
+                        k += 1
+                    end_k = k
+                    tail_sig = seg[k - 1]["sig"]
+                    tail_end = k
+                    while tail_end < m and seg[tail_end]["sig"] == tail_sig:
+                        tail_end += 1
+                    if tail_end - (k - 1) >= gate:
+                        tail_rec = _evaluate_run(
+                            node_id, sid, "consecutive", tail_end - (k - 1), seg[k - 1 : tail_end]
+                        )
+                        if tail_rec is not None:
+                            end_k = k - 1
+                    cycle_len = end_k - i
+                    repeats = cycle_len // 2
+                    if cycle_len >= 4 and repeats >= gate:
+                        rec = _evaluate_run(node_id, sid, "alternating", repeats, seg[i:end_k])
+                        if rec is not None:
+                            loops.append(rec)
+                            i = end_k
+                            continue
+
+                i += 1
+
+    loops.sort(key=lambda l: (l["tokens"], l["repeatCount"]), reverse=True)
+
+    total_loop_count = len(loops)
+    total_loop_tokens = sum(l["tokens"] for l in loops)
+    total_loop_cost = sum(l["costUsd"] or 0.0 for l in loops)
+    affected_sessions = len({(l["nodeId"], l["agent"], l["sessionId"]) for l in loops})
+    loops = loops[:_MAX_ITEMS]
+
+    return {
+        "status": "no_data" if sessions_with_tool_data == 0 else "ok",
+        "minRepeats": gate,
+        "sessionsWithToolData": sessions_with_tool_data,
+        "loopCount": total_loop_count,
+        "affectedSessions": affected_sessions,
+        "loopTokens": total_loop_tokens,
+        "loopCostUsd": _finite_round(total_loop_cost, 6),
+        "loops": loops,
+        "epistemicNote": epistemic_note,
+    }
+
+
+def run_rule_advisor(
+    phase1: dict[str, Any],
+    phase2: dict[str, Any],
+    loop_detector: dict[str, Any],
+    *,
+    advisor_config: Any = None,
+) -> dict[str, Any]:
+    """Evaluate deterministic, non-causal, threshold-gated optimization rules."""
+    cfg = _resolve_advisor_config(advisor_config)
+    thresholds = _advisor_thresholds_public(cfg)
+
+    if not cfg["enabled"]:
+        return {
+            "status": "disabled",
+            "enabled": False,
+            "recommendationCount": 0,
+            "recommendations": [],
+            "thresholds": thresholds,
+            "epistemicNote": "Rule-based advisor is disabled by configuration.",
+        }
+
+    p1 = phase1 if isinstance(phase1, dict) else {}
+    p2 = phase2 if isinstance(phase2, dict) else {}
+    ld = loop_detector if isinstance(loop_detector, dict) else {}
+
+    summary = p1.get("summary") if isinstance(p1.get("summary"), dict) else {}
+    total_turns = _safe_int(summary.get("totalTurns"))
+    min_turns = cfg["min_turns_for_advice"]
+    recs: list[dict[str, Any]] = []
+
+    # 1. agent_loop_detected (deterministic high-signal rule; not gated by min_turns_for_advice)
+    loop_count = _safe_int(ld.get("loopCount"))
+    if loop_count > 0:
+        loop_tokens = _safe_int(ld.get("loopTokens"))
+        loop_cost = _opt_nonneg_float(ld.get("loopCostUsd")) or 0.0
+        affected_sessions = _safe_int(ld.get("affectedSessions"))
+        recs.append(
+            {
+                "ruleId": "agent_loop_detected",
+                "severity": "critical" if loop_count >= 3 else "warn",
+                "category": "reliability",
+                "title": "Repeated tool-signature loops paired with distress signals",
+                "summary": (
+                    f"Detected {loop_count} loop candidate(s) across {affected_sessions} session(s) "
+                    f"({loop_tokens} tokens, minRepeats={cfg['loop_min_repeats']})."
+                ),
+                "evidence": {
+                    "loopCount": loop_count,
+                    "affectedSessions": affected_sessions,
+                    "loopTokens": loop_tokens,
+                    "loopCostUsd": _finite_round(loop_cost, 6),
+                    "minRepeatsThreshold": cfg["loop_min_repeats"],
+                },
+                "costBasisNote": (
+                    "Reported loopCostUsd reflects the event cost basis mix; plan/API-equivalent "
+                    "estimates are not actual billed savings."
+                ),
+                "limitations": (
+                    "Does not inspect tool arguments or task outcomes. Some repeated calls may be "
+                    "intentional retries during transient outages."
+                ),
+            }
+        )
+
+    # 2. retry_error_storm (deterministic high-signal rule; not gated by min_turns_for_advice)
+    retry_err = p2.get("retryAndError") if isinstance(p2.get("retryAndError"), dict) else {}
+    storms = retry_err.get("storms") if isinstance(retry_err.get("storms"), list) else []
+    storm_count = (
+        _safe_int(retry_err.get("totalStormCount"))
+        if "totalStormCount" in retry_err
+        else len(storms)
+    )
+    if storm_count >= cfg["storm_warn_count"]:
+        err_tokens = _safe_int(retry_err.get("errorTurnTokens"))
+        err_cost = _opt_nonneg_float(retry_err.get("errorTurnCostUsd")) or 0.0
+        recs.append(
+            {
+                "ruleId": "retry_error_storm",
+                "severity": "critical" if storm_count >= 3 else "warn",
+                "category": "reliability",
+                "title": "Error/abort storm clusters observed",
+                "summary": (
+                    f"Observed {storm_count} storm cluster(s) meeting threshold "
+                    f">={cfg['storm_warn_count']} ({err_tokens} tokens on flagged turns)."
+                ),
+                "evidence": {
+                    "stormCount": storm_count,
+                    "stormWarnThreshold": cfg["storm_warn_count"],
+                    "errorTurnTokens": err_tokens,
+                    "errorTurnCostUsd": _finite_round(err_cost, 6),
+                },
+                "costBasisNote": (
+                    "Reported errorTurnCostUsd reflects the event cost basis mix; plan/API-equivalent "
+                    "estimates are not actual billed savings."
+                ),
+                "limitations": (
+                    "Storm clusters indicate temporal grouping of errors/aborts without identifying "
+                    "upstream root cause (provider outage, network, or prompt issue)."
+                ),
+            }
+        )
+
+    # 3. low_cache_hit_ratio (sample-gated)
+    cache = p1.get("cache") if isinstance(p1.get("cache"), dict) else {}
+    post_first_count = _safe_int(cache.get("postFirstTurnCount"))
+    post_first_hit = _safe_float(cache.get("postFirstTurnCacheHitPercent"))
+    if (
+        total_turns >= min_turns
+        and post_first_count >= min_turns
+        and post_first_hit is not None
+        and post_first_hit < cfg["cache_hit_warn_pct"]
+    ):
+        recs.append(
+            {
+                "ruleId": "low_cache_hit_ratio",
+                "severity": "warn",
+                "category": "cache_efficiency",
+                "title": "Post-first-turn cache hit ratio below threshold",
+                "summary": (
+                    f"Observed post-first-turn cache hit ratio of {_finite_round(post_first_hit, 2)}% "
+                    f"across {post_first_count} turns (threshold <{_finite_round(cfg['cache_hit_warn_pct'], 2)}%)."
+                ),
+                "evidence": {
+                    "postFirstTurnCacheHitPercent": _finite_round(post_first_hit, 2),
+                    "postFirstTurnCount": post_first_count,
+                    "totalTurns": total_turns,
+                    "cacheHitWarnPctThreshold": _finite_round(cfg["cache_hit_warn_pct"], 2),
+                    "minTurnsForAdvice": min_turns,
+                },
+                "costBasisNote": (
+                    "Lower cache hit ratios do not quantify exact dollar savings because cache pricing "
+                    "and billing modes vary by provider and plan."
+                ),
+                "limitations": (
+                    "Frequent idle gaps exceeding cache TTL, changing system prompts, or short unrelated "
+                    "sessions can legitimately lower cache hit rates."
+                ),
+            }
+        )
+
+    # 4. session_fragmentation (sample-gated)
+    frag_projects = cache.get("fragmentedProjects") if isinstance(cache.get("fragmentedProjects"), list) else []
+    high_frag = [
+        p
+        for p in frag_projects
+        if isinstance(p, dict)
+        and (_safe_float(p.get("shortSessionRatio")) or 0.0) >= cfg["fragmentation_warn_ratio"]
+    ]
+    if total_turns >= min_turns and high_frag:
+        top_ratio = max((_safe_float(p.get("shortSessionRatio")) or 0.0) for p in high_frag)
+        recs.append(
+            {
+                "ruleId": "session_fragmentation",
+                "severity": "info",
+                "category": "workflow",
+                "title": "High share of short sessions in active projects",
+                "summary": (
+                    f"{len(high_frag)} project(s) have short-session ratio "
+                    f">={_finite_round(cfg['fragmentation_warn_ratio'], 4)} "
+                    f"(highest observed: {_finite_round(top_ratio, 4)})."
+                ),
+                "evidence": {
+                    "fragmentedProjectCount": len(high_frag),
+                    "maxShortSessionRatio": _finite_round(top_ratio, 4),
+                    "fragmentationWarnRatioThreshold": _finite_round(cfg["fragmentation_warn_ratio"], 4),
+                    "totalTurns": total_turns,
+                    "minTurnsForAdvice": min_turns,
+                },
+                "costBasisNote": (
+                    "No billed savings are estimated from session counts; cold-start token overhead "
+                    "depends on billing mode and prompt caching behavior."
+                ),
+                "limitations": (
+                    "Short sessions are expected for quick Q&A or focused single-shot tasks and do "
+                    "not necessarily indicate inefficient workflow."
+                ),
+            }
+        )
+
+    # 5. long_context_cliff (sample-gated)
+    ctx_growth = p1.get("contextGrowth") if isinstance(p1.get("contextGrowth"), dict) else {}
+    cliff_turns = _safe_int(ctx_growth.get("longContextCliffTurns"))
+    if total_turns >= min_turns and cliff_turns > 0:
+        cliff_sessions = (
+            ctx_growth.get("longContextCliffSessions")
+            if isinstance(ctx_growth.get("longContextCliffSessions"), list)
+            else []
+        )
+        recs.append(
+            {
+                "ruleId": "long_context_cliff",
+                "severity": "warn",
+                "category": "context",
+                "title": "Turns exceeded model long-context pricing threshold",
+                "summary": (
+                    f"Observed {cliff_turns} turn(s) across {len(cliff_sessions)} session(s) "
+                    f"above model long-context thresholds."
+                ),
+                "evidence": {
+                    "longContextCliffTurns": cliff_turns,
+                    "longContextCliffSessions": len(cliff_sessions),
+                    "totalTurns": total_turns,
+                    "minTurnsForAdvice": min_turns,
+                },
+                "costBasisNote": (
+                    "Long-context tier multipliers apply to API-priced models; plan/API-equivalent "
+                    "values are not actual billed savings."
+                ),
+                "limitations": (
+                    "Large prompts may be strictly necessary for repository-wide analysis or complex "
+                    "multi-file changes."
+                ),
+            }
+        )
+
+    # 6. critical_context_utilization
+    ctx_util = p2.get("contextUtilization") if isinstance(p2.get("contextUtilization"), dict) else {}
+    crit_turns = _safe_int(ctx_util.get("criticalUtilizationTurns"))
+    max_util = _safe_float(ctx_util.get("maxUtilizationPct"))
+    if (max_util is not None and max_util >= cfg["context_crit_util_pct"]) or (
+        max_util is None and crit_turns > 0
+    ):
+        if max_util is not None and abs(cfg["context_crit_util_pct"] - 90.0) >= 1e-6:
+            summary = (
+                f"Peak context window utilization reached {max_util:.1f}% "
+                f"(configured threshold >={cfg['context_crit_util_pct']:.1f}%; "
+                f"turns >=90%: {crit_turns})."
+            )
+            evidence = {
+                "turnsAtOrAbove90Pct": crit_turns,
+                "maxUtilizationPct": _finite_round(max_util, 2),
+                "contextCritUtilPctThreshold": _finite_round(cfg["context_crit_util_pct"], 2),
+            }
+        else:
+            summary = (
+                f"Observed {crit_turns} critical utilization turn(s) "
+                f"(max {_finite_round(max_util, 2) if max_util is not None else 'n/a'}%, "
+                f"threshold >={_finite_round(cfg['context_crit_util_pct'], 2)}%)."
+            )
+            evidence = {
+                "criticalUtilizationTurns": crit_turns,
+                "maxUtilizationPct": _finite_round(max_util, 2),
+                "contextCritUtilPctThreshold": _finite_round(cfg["context_crit_util_pct"], 2),
+            }
+        recs.append(
+            {
+                "ruleId": "critical_context_utilization",
+                "severity": "warn",
+                "category": "context",
+                "title": "Context window utilization reached critical threshold",
+                "summary": summary,
+                "evidence": evidence,
+                "costBasisNote": (
+                    "Utilization measures token capacity pressure rather than actual billed cost."
+                ),
+                "limitations": (
+                    "Context windows vary by model metadata; high utilization does not prove context "
+                    "content was unnecessary."
+                ),
+            }
+        )
+
+    # 7. unpriced_model_coverage
+    data_integrity = p1.get("dataIntegrity") if isinstance(p1.get("dataIntegrity"), dict) else {}
+    cost_basis = data_integrity.get("costBasis") if isinstance(data_integrity.get("costBasis"), dict) else {}
+    unpriced_turns = _safe_int(cost_basis.get("unpricedTurns"))
+    if unpriced_turns > 0:
+        recs.append(
+            {
+                "ruleId": "unpriced_model_coverage",
+                "severity": "info",
+                "category": "data_integrity",
+                "title": "Some turns lack pricing coverage",
+                "summary": f"Observed {unpriced_turns} unpriced turn(s) out of {total_turns} total turn(s).",
+                "evidence": {
+                    "unpricedTurns": unpriced_turns,
+                    "totalTurns": total_turns,
+                },
+                "costBasisNote": (
+                    "Unpriced turns are excluded from dollar totals; reported API-equivalent or "
+                    "plan-equivalent costs are incomplete and not actual billed totals."
+                ),
+                "limitations": (
+                    "New or custom models may require updated pricing entries before cost basis "
+                    "coverage is complete."
+                ),
+            }
+        )
+
+    recs.sort(key=lambda r: (_SEVERITY_RANK.get(r["severity"], 9), r["ruleId"]))
+    status = "ok" if recs else ("insufficient_data" if total_turns < min_turns else "ok")
+
+    return {
+        "status": status,
+        "enabled": True,
+        "recommendationCount": len(recs),
+        "thresholds": thresholds,
+        "recommendations": recs,
+        "epistemicNote": (
+            "Deterministic rule-based recommendations derived strictly from observed counters and "
+            "configurable thresholds. Cost figures reflect the reported cost basis "
+            "(plan/API-equivalent estimates are not actual billed savings)."
+        ),
+    }
+
+
+def run_phase3_diagnostics(
+    events: list[dict[str, Any]],
+    phase1: dict[str, Any],
+    phase2: dict[str, Any],
+    diagnostics_map: dict[Any, dict[str, Any]] | None = None,
+    *,
+    advisor_config: Any = None,
+) -> dict[str, Any]:
+    """Run Phase 3 zero-LLM loop detector and rule-based advisor."""
+    cfg = _resolve_advisor_config(advisor_config)
+    loop_detector = analyze_agent_loops(
+        events,
+        diagnostics_map=diagnostics_map,
+        min_repeats=cfg["loop_min_repeats"],
+    )
+    advisor = run_rule_advisor(
+        phase1,
+        phase2,
+        loop_detector,
+        advisor_config=advisor_config,
+    )
+    return {
+        "version": "phase3-v1",
+        "zeroLlmInference": True,
+        "loopDetector": loop_detector,
+        "advisor": advisor,
+    }
+
+
+def build_diagnostics_consumer_summary(full_diagnostics: dict[str, Any]) -> dict[str, Any]:
+    """Build compact, privacy-safe read-only consumer envelope from full diagnostics."""
+    full = full_diagnostics if isinstance(full_diagnostics, dict) else {}
+    data_integrity = full.get("dataIntegrity") if isinstance(full.get("dataIntegrity"), dict) else {}
+    cost_basis = data_integrity.get("costBasis") if isinstance(data_integrity.get("costBasis"), dict) else {}
+    phase2 = full.get("phase2") if isinstance(full.get("phase2"), dict) else {}
+    phase2_coverage = phase2.get("sidecarCoverage") if isinstance(phase2.get("sidecarCoverage"), dict) else {}
+    phase3 = full.get("phase3") if isinstance(full.get("phase3"), dict) else {}
+    ld = phase3.get("loopDetector") if isinstance(phase3.get("loopDetector"), dict) else {}
+    raw_loops = ld.get("loops") if isinstance(ld.get("loops"), list) else []
+    advisor = phase3.get("advisor") if isinstance(phase3.get("advisor"), dict) else {}
+
+    return {
+        "schemaVersion": "diagnostics-summary-v1",
+        "generatedAt": full.get("generatedAt"),
+        "filters": full.get("filters"),
+        "zeroLlmInference": True,
+        "phase1Summary": full.get("summary", {}),
+        "costBasis": cost_basis,
+        "phase2Coverage": phase2_coverage,
+        "loopSummary": {
+            "status": ld.get("status", "no_data"),
+            "loopCount": _safe_int(ld.get("loopCount")),
+            "affectedSessions": _safe_int(ld.get("affectedSessions")),
+            "loopTokens": _safe_int(ld.get("loopTokens")),
+            "loopCostUsd": _finite_round(ld.get("loopCostUsd"), 6),
+            "loops": raw_loops[:5],
+        },
+        "advisor": advisor,
+    }
+
+
 __all__ = [
     "analyze_adaptive_anomalies",
+    "analyze_agent_loops",
     "analyze_cache_diagnostics",
     "analyze_context_growth",
     "analyze_context_utilization",
@@ -1851,6 +2487,9 @@ __all__ = [
     "analyze_retry_and_error_storms",
     "analyze_subagent_profiler",
     "analyze_tool_overhead",
+    "build_diagnostics_consumer_summary",
     "run_phase1_diagnostics",
     "run_phase2_diagnostics",
+    "run_phase3_diagnostics",
+    "run_rule_advisor",
 ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import socket
@@ -40,6 +41,17 @@ class BudgetConfig:
 
 
 @dataclass
+class AdvisorConfig:
+    enabled: bool = True
+    min_turns_for_advice: int = 20
+    cache_hit_warn_pct: float = 35.0
+    fragmentation_warn_ratio: float = 0.65
+    loop_min_repeats: int = 3
+    storm_warn_count: int = 1
+    context_crit_util_pct: float = 90.0
+
+
+@dataclass
 class OpenBillConfig:
     node_id: str = ""
     node_name: str = ""
@@ -61,6 +73,7 @@ class OpenBillConfig:
     projects_roots: list[str] = field(default_factory=list)
     remote_nodes: list[RemoteNodeConfig] = field(default_factory=list)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
+    advisor: AdvisorConfig = field(default_factory=AdvisorConfig)
     custom_pricing: dict[str, dict[str, float]] = field(default_factory=dict)
     cli_paths: dict[str, str] = field(default_factory=dict)
     wsl_enabled: bool = field(default_factory=lambda: platform.system().lower() == "windows")
@@ -88,6 +101,15 @@ class OpenBillConfig:
                 "monthlyUsd": self.budget.monthly_usd,
                 "dailyUsd": self.budget.daily_usd,
                 "warnAtPercent": self.budget.warn_at_percent,
+            },
+            "advisor": {
+                "enabled": self.advisor.enabled,
+                "minTurnsForAdvice": self.advisor.min_turns_for_advice,
+                "cacheHitWarnPct": self.advisor.cache_hit_warn_pct,
+                "fragmentationWarnRatio": self.advisor.fragmentation_warn_ratio,
+                "loopMinRepeats": self.advisor.loop_min_repeats,
+                "stormWarnCount": self.advisor.storm_warn_count,
+                "contextCritUtilPct": self.advisor.context_crit_util_pct,
             },
             "remoteNodes": [
                 {
@@ -190,6 +212,21 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
         warn_at_percent=int(b_raw.get("warn_at_percent", 80)),
     )
 
+    a_raw = raw.get("advisor") if isinstance(raw.get("advisor"), dict) else {}
+    advisor_enabled = _parse_bool(a_raw.get("enabled"), True)
+    advisor_env = os.environ.get("OPENBILL_ADVISOR_ENABLED")
+    if advisor_env is not None:
+        advisor_enabled = advisor_env.strip().lower() not in ("0", "false", "off", "no")
+    advisor = AdvisorConfig(
+        enabled=advisor_enabled,
+        min_turns_for_advice=_clamped_int(a_raw.get("min_turns_for_advice"), 20, 1, 10_000),
+        cache_hit_warn_pct=_clamped_float(a_raw.get("cache_hit_warn_pct"), 35.0, 0.0, 100.0),
+        fragmentation_warn_ratio=_clamped_float(a_raw.get("fragmentation_warn_ratio"), 0.65, 0.0, 1.0),
+        loop_min_repeats=_clamped_int(a_raw.get("loop_min_repeats"), 3, 2, 50),
+        storm_warn_count=_clamped_int(a_raw.get("storm_warn_count"), 1, 1, 100),
+        context_crit_util_pct=_clamped_float(a_raw.get("context_crit_util_pct"), 90.0, 1.0, 100.0),
+    )
+
     live_env = os.environ.get("OPENBILL_LIVE_PROBES")
     live_default = bool(raw.get("live_probes_enabled", True))
     if live_env is not None:
@@ -269,6 +306,7 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
         projects_roots=[str(p) for p in raw.get("projects_roots", []) if isinstance(p, str)],
         remote_nodes=remotes,
         budget=budget,
+        advisor=advisor,
         custom_pricing=raw.get("custom_pricing", {}) if isinstance(raw.get("custom_pricing"), dict) else {},
         cli_paths=raw.get("cli_paths", {}) if isinstance(raw.get("cli_paths"), dict) else {},
         wsl_enabled=wsl_default,
@@ -303,6 +341,15 @@ def save_runtime_settings(cfg: OpenBillConfig) -> None:
         "daily_usd": cfg.budget.daily_usd,
         "warn_at_percent": cfg.budget.warn_at_percent,
     }
+    raw["advisor"] = {
+        "enabled": cfg.advisor.enabled,
+        "min_turns_for_advice": cfg.advisor.min_turns_for_advice,
+        "cache_hit_warn_pct": cfg.advisor.cache_hit_warn_pct,
+        "fragmentation_warn_ratio": cfg.advisor.fragmentation_warn_ratio,
+        "loop_min_repeats": cfg.advisor.loop_min_repeats,
+        "storm_warn_count": cfg.advisor.storm_warn_count,
+        "context_crit_util_pct": cfg.advisor.context_crit_util_pct,
+    }
     raw["remote_nodes"] = [
         {
             "id": n.id,
@@ -326,3 +373,37 @@ def _opt_float(value: Any) -> float | None:
         return num if num > 0 else None
     except (TypeError, ValueError):
         return None
+
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "off", "no")
+    return default
+
+
+def _clamped_int(value: Any, default: int, lo: int, hi: int) -> int:
+    if value is None or isinstance(value, bool) or value == "":
+        return default
+    try:
+        num = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _clamped_float(value: Any, default: float, lo: float, hi: float) -> float:
+    if value is None or isinstance(value, bool) or value == "":
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(lo, min(hi, num))

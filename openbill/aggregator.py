@@ -31,7 +31,12 @@ from openbill.capabilities import (
     export_capability_registry,
 )
 from openbill.config import SUPPORTED_AGENTS, OpenBillConfig, RemoteNodeConfig
-from openbill.diagnostics import run_phase1_diagnostics, run_phase2_diagnostics
+from openbill.diagnostics import (
+    build_diagnostics_consumer_summary,
+    run_phase1_diagnostics,
+    run_phase2_diagnostics,
+    run_phase3_diagnostics,
+)
 from openbill.pacing import (
     FIVE_HOUR_SEC,
     MAX_FUTURE_SKEW_MS,
@@ -1261,6 +1266,14 @@ class HubAggregator:
             diagnostics_map=diagnostics_map,
             custom_pricing=self.cfg.custom_pricing,
         )
+        advisor_cfg = getattr(self.cfg, "advisor", None)
+        phase3 = run_phase3_diagnostics(
+            scoped,
+            diag,
+            phase2,
+            diagnostics_map=diagnostics_map,
+            advisor_config=advisor_cfg,
+        )
         return {
             "generatedAt": now_ms,
             "filters": {
@@ -1276,7 +1289,13 @@ class HubAggregator:
             **diag,
             "phase2Version": "phase2-v1",
             "phase2": phase2,
+            "phase3Version": "phase3-v1",
+            "phase3": phase3,
         }
+
+    def build_diagnostics_summary(self, **kwargs: Any) -> dict[str, Any]:
+        full = self.build_diagnostics(**kwargs)
+        return build_diagnostics_consumer_summary(full)
 
 
 def _group_identity(e: dict[str, Any], group_by: str) -> tuple[str, str, str | None]:

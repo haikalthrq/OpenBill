@@ -36,7 +36,7 @@ MAX_INGEST_BYTES = 16 * 1024 * 1024  # 16 MB decompressed cap
 def _asset_version_hash() -> str:
     """Compute a short content fingerprint of web assets so Cloudflare & browsers never serve stale JS/CSS."""
     h = hashlib.sha256()
-    for name in ("styles.css", "app.js", "index.html", "login.html"):
+    for name in ("styles.css", "app.js", "favicon.svg", "index.html", "login.html"):
         p = WEB_DIR / name
         if p.is_file():
             h.update(name.encode("ascii"))
@@ -57,6 +57,18 @@ def _safe_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _parse_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "off", "no")
+    return default
+
+
 def _check_bearer(headers: Any, expected_token: str, *, allow_empty: bool = True) -> bool:
     if not expected_token:
         return allow_empty
@@ -64,7 +76,10 @@ def _check_bearer(headers: Any, expected_token: str, *, allow_empty: bool = True
     if not auth.startswith("Bearer "):
         return False
     provided = auth[7:].strip()
-    return hmac.compare_digest(provided, expected_token)
+    try:
+        return hmac.compare_digest(provided.encode("utf-8"), expected_token.encode("utf-8"))
+    except (TypeError, UnicodeEncodeError):
+        return False
 
 
 def _sanitize_nonfinite(obj: Any) -> Any:
@@ -294,7 +309,38 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             self._serve_static("/styles.css", version_param=q1("v"))
             return
 
+        if path in ("/favicon.svg", "/favicon.ico"):
+            self._serve_favicon(version_param=q1("v"))
+            return
+
         # 4. Protected Hub Dashboard APIs
+        if path == "/api/v1/diagnostics/summary":
+            has_valid_session = self._is_authenticated()
+            has_valid_bearer = bool(self.server.cfg.collector_token) and _check_bearer(
+                self.headers, self.server.cfg.collector_token, allow_empty=False
+            )
+            if not (has_valid_session or has_valid_bearer):
+                self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+                return
+            min_samples = _safe_int(q1("minSamples", "5"), 5)
+            if min_samples is None:
+                min_samples = 5
+            min_samples = max(3, min(50, min_samples))
+            tz_offset = _safe_int(q1("tz", "0"), 0) or 0
+            data = self.server.hub.build_diagnostics_summary(
+                node_filter=q1("node", "all") or "all",
+                rng=q1("range", "7d") or "7d",
+                agent_filter=q1("agent", "all") or "all",
+                model_filter=q1("model", "all") or "all",
+                project_filter=q1("project", ""),
+                search=q1("q", ""),
+                tz_offset_min=tz_offset,
+                tz_name=q1("tzName", "") or None,
+                min_samples=min_samples,
+                force=_safe_bool(q1("refresh", "0"), False),
+            )
+            self._send_json(data)
+            return
         if path == "/api/dashboard":
             if not self._require_browser_auth(is_api=True):
                 return
@@ -567,6 +613,47 @@ class OpenBillHandler(BaseHTTPRequestHandler):
                         cfg.budget.warn_at_percent = max(10, min(99, int(b["warnAtPercent"])))
                     except (TypeError, ValueError):
                         pass
+            if isinstance(body.get("advisor"), dict):
+                a = body["advisor"]
+                adv = cfg.advisor
+                new_enabled = _parse_bool(a["enabled"], adv.enabled) if "enabled" in a else adv.enabled
+                new_min_turns = (
+                    _clamp_int(a.get("minTurnsForAdvice"), 1, 10_000, adv.min_turns_for_advice)
+                    if "minTurnsForAdvice" in a
+                    else adv.min_turns_for_advice
+                )
+                new_cache_hit = (
+                    _clamp_float(a.get("cacheHitWarnPct"), 0.0, 100.0, adv.cache_hit_warn_pct)
+                    if "cacheHitWarnPct" in a
+                    else adv.cache_hit_warn_pct
+                )
+                new_frag_ratio = (
+                    _clamp_float(a.get("fragmentationWarnRatio"), 0.0, 1.0, adv.fragmentation_warn_ratio)
+                    if "fragmentationWarnRatio" in a
+                    else adv.fragmentation_warn_ratio
+                )
+                new_loop_repeats = (
+                    _clamp_int(a.get("loopMinRepeats"), 2, 50, adv.loop_min_repeats)
+                    if "loopMinRepeats" in a
+                    else adv.loop_min_repeats
+                )
+                new_storm_warn = (
+                    _clamp_int(a.get("stormWarnCount"), 1, 100, adv.storm_warn_count)
+                    if "stormWarnCount" in a
+                    else adv.storm_warn_count
+                )
+                new_ctx_crit = (
+                    _clamp_float(a.get("contextCritUtilPct"), 10.0, 100.0, adv.context_crit_util_pct)
+                    if "contextCritUtilPct" in a
+                    else adv.context_crit_util_pct
+                )
+                adv.enabled = new_enabled
+                adv.min_turns_for_advice = new_min_turns
+                adv.cache_hit_warn_pct = new_cache_hit
+                adv.fragmentation_warn_ratio = new_frag_ratio
+                adv.loop_min_repeats = new_loop_repeats
+                adv.storm_warn_count = new_storm_warn
+                adv.context_crit_util_pct = new_ctx_crit
             if isinstance(body.get("remoteNodes"), list):
                 existing_tokens = {n.id: n.token for n in cfg.remote_nodes}
                 updated_nodes: list[RemoteNodeConfig] = []
@@ -606,6 +693,20 @@ class OpenBillHandler(BaseHTTPRequestHandler):
 
         self._send_json({"error": "not_found"}, status=404)
 
+    def _serve_favicon(self, *, version_param: str = "") -> None:
+        file_path = WEB_DIR / "favicon.svg"
+        if not file_path.is_file():
+            self._send_json({"error": "favicon_missing"}, status=404)
+            return
+        ver = self.server.asset_version
+        raw = file_path.read_bytes()
+        extra_headers: dict[str, str] = {}
+        if version_param == ver:
+            extra_headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            extra_headers["Cache-Control"] = "no-cache, must-revalidate"
+        self._send_bytes(raw, "image/svg+xml; charset=utf-8", extra_headers=extra_headers)
+
     def _serve_static(self, req_path: str, *, version_param: str = "") -> None:
         rel = "index.html" if req_path in ("/", "") else req_path.lstrip("/")
         if ".." in rel or rel.startswith("/"):
@@ -630,17 +731,51 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             ctype = "text/html; charset=utf-8"
             # Automatically inject content-hash ?v=<hash> so Cloudflare & browsers NEVER serve stale CSS/JS after deploy
             html_text = raw.decode("utf-8")
+            html_text = html_text.replace('href="/favicon.svg"', f'href="/favicon.svg?v={ver}"')
             html_text = html_text.replace('href="/styles.css"', f'href="/styles.css?v={ver}"')
             html_text = html_text.replace('src="/app.js"', f'src="/app.js?v={ver}"')
             raw = html_text.encode("utf-8")
             extra_headers["Cache-Control"] = "no-store"
-        elif file_path.suffix in (".js", ".css"):
-            ctype = "text/javascript; charset=utf-8" if file_path.suffix == ".js" else "text/css; charset=utf-8"
+        elif file_path.suffix in (".js", ".css", ".svg"):
+            if file_path.suffix == ".js":
+                ctype = "text/javascript; charset=utf-8"
+            elif file_path.suffix == ".css":
+                ctype = "text/css; charset=utf-8"
+            else:
+                ctype = "image/svg+xml; charset=utf-8"
             if version_param == ver:
                 extra_headers["Cache-Control"] = "public, max-age=31536000, immutable"
             else:
                 extra_headers["Cache-Control"] = "no-cache, must-revalidate"
         self._send_bytes(raw, ctype or "application/octet-stream", extra_headers=extra_headers)
+
+
+def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(f):
+        return default
+    try:
+        num = int(f)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return round(max(lo, min(hi, num)), 4)
 
 
 def _parse_pos_float(val: Any) -> float | None:
