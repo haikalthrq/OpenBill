@@ -590,6 +590,7 @@ class TestAtomicStagedPushReconcileAndWsl(unittest.TestCase):
                     mock.patch("openbill.wsl.platform.system", return_value="Windows"),
                     mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
                     mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [brain])),
+                    mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=(None, [])),
                     mock.patch.object(Path, "open", fail_b),
                 ):
                     res = sync_wsl_nodes(store, cfg, live_quotas=False)
@@ -637,6 +638,7 @@ class TestAtomicStagedPushReconcileAndWsl(unittest.TestCase):
                         mock.patch("openbill.wsl.platform.system", return_value="Windows"),
                         mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
                         mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [brain])),
+                        mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=(None, [])),
                     ):
                         r_awake = push_once(store, cfg, quotas, target_url="http://hub", token="t", live_quotas=False)
                     self.assertFalse(r_awake["wslNodes"][0]["skipped"])
@@ -1128,6 +1130,7 @@ class TestPass3AdversarialHardening(unittest.TestCase):
                     mock.patch("openbill.wsl.platform.system", return_value="Windows"),
                     mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
                     mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [brain])),
+                    mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=(None, [])),
                     mock.patch("openbill.parsers.base.os.scandir", side_effect=PermissionError("access denied")),
                 ):
                     wsl_res = sync_wsl_nodes(store, cfg_wsl, live_quotas=False)

@@ -19,6 +19,7 @@ from openbill.storage import UsageStore
 from openbill.wsl import (
     _decode_wsl_output,
     _parse_distro_lines,
+    discover_wsl_codex_dirs_checked,
     discover_wsl_user_home,
     probe_wsl_agy_account,
     probe_wsl_agy_quota,
@@ -205,6 +206,7 @@ class TestWslMonitoring(unittest.TestCase):
                     mock.patch("openbill.wsl.platform.system", return_value="Windows"),
                     mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
                     mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [brain])),
+                    mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=(None, [])),
                     mock.patch("openbill.wsl.probe_wsl_agy_quota", return_value=fake_wsl_quota),
                     mock.patch("openbill.wsl.probe_wsl_agy_account", return_value=None),
                 ):
@@ -286,6 +288,7 @@ class TestWslAccountDetection(unittest.TestCase):
             mock.patch("openbill.wsl.platform.system", return_value="Windows"),
             mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
             mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [self.brain])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=(None, [])),
             mock.patch("openbill.wsl.probe_wsl_agy_quota", side_effect=lambda *_a, **_k: dict(quota)),
             mock.patch("openbill.wsl.probe_wsl_agy_account", return_value=found) as probe_account,
         ):
@@ -461,6 +464,346 @@ class TestWslAccountDetection(unittest.TestCase):
             for effect in ([bad], subprocess.TimeoutExpired("wsl.exe", 8.0), OSError("no wsl")):
                 with mock.patch("openbill.wsl._run_wsl", side_effect=effect):
                     self.assertIsNone(probe_wsl_agy_account("Debian"))
+
+
+class TestWslCodexMonitoring(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home_root = self.root / "home"
+        self.user_home = self.home_root / "dev"
+        self.codex_sessions = self.user_home / ".codex" / "sessions"
+        self.codex_archived = self.user_home / ".codex" / "archived_sessions"
+        self.brain = self.user_home / ".gemini" / "antigravity-cli" / "brain"
+        self.store = UsageStore(self.root / "cache.db")
+        self.addCleanup(self.store.close)
+        self.cfg = OpenBillConfig(
+            node_id="pc",
+            node_name="PC",
+            node_role="pc",
+            cache_db_path=str(self.root / "cache.db"),
+            live_probes_enabled=False,
+            wsl_enabled=True,
+            wsl_distros=["Debian"],
+        )
+
+    def _write_codex_session(
+        self,
+        path: Path,
+        *,
+        session_id: str = "sess-wsl-codex-1",
+        ts: str = "2026-12-26T10:05:00Z",
+        effort: str = "high",
+        tool_name: str = "shell_command",
+        used_5h: float = 22.0,
+        used_weekly: float = 11.0,
+        input_tokens: int = 2000,
+        cached_input_tokens: int = 500,
+        output_tokens: int = 300,
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            json.dumps(
+                {
+                    "timestamp": ts,
+                    "type": "session_meta",
+                    "payload": {
+                        "id": session_id,
+                        "cwd": "/mnt/d/My Files/Personal Project/OpenBill",
+                        "model_provider": "openai",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "timestamp": ts,
+                    "type": "turn_context",
+                    "payload": {
+                        "model": "gpt-5.1-codex",
+                        "cwd": "/mnt/d/My Files/Personal Project/OpenBill",
+                        "reasoning_effort": effort,
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": tool_name,
+                        "arguments": "{}",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "timestamp": ts,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": input_tokens,
+                                "cached_input_tokens": cached_input_tokens,
+                                "output_tokens": output_tokens,
+                                "reasoning_output_tokens": 50,
+                                "total_tokens": input_tokens + output_tokens,
+                            },
+                            "last_token_usage": {
+                                "input_tokens": input_tokens,
+                                "cached_input_tokens": cached_input_tokens,
+                                "output_tokens": output_tokens,
+                                "reasoning_output_tokens": 50,
+                                "total_tokens": input_tokens + output_tokens,
+                            },
+                        },
+                        "rate_limits": {
+                            "plan_type": "plus",
+                            "primary": {
+                                "used_percent": used_5h,
+                                "window_minutes": 300,
+                                "resets_at": "2026-12-26T15:00:00Z",
+                            },
+                            "secondary": {
+                                "used_percent": used_weekly,
+                                "window_minutes": 10080,
+                                "resets_at": "2027-01-02T10:00:00Z",
+                            },
+                        },
+                    },
+                }
+            ),
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _write_agy_transcript(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "created_at": "2026-12-26T10:00:00Z",
+                            "content": "Check WSL",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-26T10:01:00Z",
+                            "model": "gemini-helium-medium",
+                            "input_tokens": 1000,
+                            "cache_read_tokens": 200,
+                            "output_tokens": 100,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _get_node_providers(self) -> list[dict]:
+        node = next(n for n in self.store.get_pushed_nodes() if n["node_id"] == "wsl-debian")
+        return json.loads(node["quotas_json"])["providers"]
+
+    def test_discover_wsl_codex_dirs_checked_finds_sessions_and_archived(self) -> None:
+        self.codex_sessions.mkdir(parents=True)
+        self.codex_archived.mkdir(parents=True)
+        with mock.patch("openbill.wsl._wsl_home_roots", return_value=(self.home_root,)):
+            user, dirs, complete = discover_wsl_codex_dirs_checked("Debian")
+        self.assertEqual(user, "dev")
+        self.assertTrue(complete)
+        self.assertEqual(dirs, [self.codex_sessions, self.codex_archived])
+
+    def test_sync_ingests_codex_sessions_diagnostics_and_local_log_quota(self) -> None:
+        session_file = self.codex_sessions / "2026" / "12" / "rollout-1.jsonl"
+        self._write_codex_session(session_file)
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
+            mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=("dev", [self.codex_sessions])),
+        ):
+            res = sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+
+        self.assertEqual(len(res), 1)
+        self.assertTrue(res[0]["hasData"])
+        self.assertEqual(res[0]["eventsSynced"], 1)
+
+        ev_rows = self.store._conn.execute(
+            "SELECT event_id, agent, provider, model, reasoning_effort FROM pushed_events WHERE node_id = ?",
+            ("wsl-debian",),
+        ).fetchall()
+        self.assertEqual(len(ev_rows), 1)
+        self.assertEqual(ev_rows[0]["agent"], "codex")
+        self.assertEqual(ev_rows[0]["provider"], "openai")
+        self.assertEqual(ev_rows[0]["reasoning_effort"], "high")
+
+        diag_rows = self.store._conn.execute(
+            "SELECT event_id, diagnostics_json FROM pushed_event_diagnostics WHERE node_id = ?",
+            ("wsl-debian",),
+        ).fetchall()
+        self.assertEqual(len(diag_rows), 1)
+        self.assertIn("shell_command", diag_rows[0]["diagnostics_json"])
+
+        providers = self._get_node_providers()
+        self.assertEqual([p["agent"] for p in providers], ["codex"])
+        codex_card = providers[0]
+        self.assertEqual(codex_card["source"], "local_log")
+        self.assertTrue(codex_card["available"])
+        self.assertEqual(codex_card["plan"], "Plus")
+        self.assertEqual(codex_card["account"]["label"], "WSL Debian (dev)")
+        self.assertEqual(codex_card["fiveHour"]["usedPercent"], 22.0)
+        self.assertEqual(codex_card["weekly"]["usedPercent"], 11.0)
+        self.assertEqual(codex_card["windowStats"]["activeProviders"], ["openai"])
+        self.assertEqual(codex_card["windowStats"]["last30dTurns"], 1)
+
+    def test_incremental_sync_skips_unchanged_codex_and_preserves_quota_windows(self) -> None:
+        session_file = self.codex_sessions / "rollout-1.jsonl"
+        self._write_codex_session(session_file, used_5h=33.0, used_weekly=15.0)
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
+            mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=("dev", [self.codex_sessions])),
+        ):
+            res1 = sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+            with mock.patch("openbill.wsl.parse_codex_file") as mock_parse:
+                res2 = sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+
+        self.assertEqual(res1[0]["filesUpdated"], 1)
+        self.assertEqual(res2[0]["filesUpdated"], 0)
+        mock_parse.assert_not_called()
+
+        codex_card = self._get_node_providers()[0]
+        self.assertEqual(codex_card["source"], "local_log")
+        self.assertEqual(codex_card["fiveHour"]["usedPercent"], 33.0)
+        self.assertEqual(codex_card["weekly"]["usedPercent"], 15.0)
+        self.assertEqual(codex_card["windowStats"]["last30dTurns"], 1)
+
+    def test_deleting_codex_file_prunes_codex_without_affecting_agy(self) -> None:
+        agy_tr = self.brain / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        self._write_agy_transcript(agy_tr)
+        codex_file = self.codex_sessions / "rollout-prune.jsonl"
+        self._write_codex_session(codex_file)
+
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
+            mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [self.brain])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=(None, [])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=("dev", [self.codex_sessions])),
+        ):
+            sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+            codex_file.unlink()
+            res2 = sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+
+        self.assertEqual(res2[0]["filesPruned"], 1)
+        agents = [
+            r["agent"]
+            for r in self.store._conn.execute(
+                "SELECT agent FROM pushed_events WHERE node_id = ? ORDER BY agent",
+                ("wsl-debian",),
+            ).fetchall()
+        ]
+        self.assertEqual(agents, ["agy"])
+
+    def test_agy_only_distro_emits_only_agy_card(self) -> None:
+        agy_tr = self.brain / "conv-only-agy" / ".system_generated" / "logs" / "transcript.jsonl"
+        self._write_agy_transcript(agy_tr)
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
+            mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [self.brain])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=(None, [])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=("dev", [])),
+        ):
+            sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+
+        providers = self._get_node_providers()
+        self.assertEqual([p["agent"] for p in providers], ["agy"])
+
+    def test_codex_only_distro_emits_only_codex_card(self) -> None:
+        codex_file = self.codex_sessions / "rollout-only-codex.jsonl"
+        self._write_codex_session(codex_file)
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
+            mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=("dev", [self.codex_sessions])),
+        ):
+            res = sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+
+        self.assertTrue(res[0]["scanComplete"])
+        providers = self._get_node_providers()
+        self.assertEqual([p["agent"] for p in providers], ["codex"])
+        self.assertEqual(providers[0]["source"], "local_log")
+        self.assertEqual(providers[0]["agent"], "codex")
+
+    def test_codex_user_preferred_over_agy_fallback_user(self) -> None:
+        codex_file = self.codex_sessions / "rollout-codex-user.jsonl"
+        self._write_codex_session(codex_file)
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
+            mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("other-user", [])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=("codex-user", [self.codex_sessions])),
+        ):
+            res = sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+
+        self.assertTrue(res[0]["scanComplete"])
+        codex_card = self._get_node_providers()[0]
+        self.assertEqual(codex_card["account"]["label"], "WSL Debian (codex-user)")
+
+    def test_older_rate_limits_does_not_overwrite_newer_cached_local_log_and_corrupt_file_degrades(self) -> None:
+        newer_file = self.codex_sessions / "rollout-newer.jsonl"
+        self._write_codex_session(
+            newer_file,
+            session_id="sess-newer",
+            ts="2026-12-26T12:00:00Z",
+            used_5h=40.0,
+            used_weekly=20.0,
+        )
+        with (
+            mock.patch("openbill.wsl.platform.system", return_value="Windows"),
+            mock.patch("openbill.wsl.list_running_wsl_distros", return_value={"Debian"}),
+            mock.patch("openbill.wsl.discover_wsl_brain_dirs", return_value=("dev", [])),
+            mock.patch("openbill.wsl.discover_wsl_codex_dirs", return_value=("dev", [self.codex_sessions])),
+        ):
+            sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+
+            older_file = self.codex_sessions / "rollout-older.jsonl"
+            self._write_codex_session(
+                older_file,
+                session_id="sess-older",
+                ts="2026-12-26T09:00:00Z",
+                used_5h=5.0,
+                used_weekly=2.0,
+            )
+            res_older = sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+            self.assertTrue(res_older[0]["scanComplete"])
+            codex_card = self._get_node_providers()[0]
+            self.assertEqual(codex_card["fiveHour"]["usedPercent"], 40.0)
+            self.assertEqual(codex_card["weekly"]["usedPercent"], 20.0)
+
+            # Corrupt/unreadable file degrades scanComplete and skips pruning without crashing
+            bad_file = self.codex_sessions / "rollout-bad.jsonl"
+            bad_file.write_text("{corrupt\n", encoding="utf-8")
+            with mock.patch("openbill.wsl.parse_codex_file", side_effect=OSError("unreadable")):
+                res_bad = sync_wsl_nodes(self.store, self.cfg, live_quotas=False)
+            self.assertFalse(res_bad[0]["scanComplete"])
+            self.assertEqual(res_bad[0]["filesPruned"], 0)
+            ev_count = self.store._conn.execute(
+                "SELECT COUNT(*) FROM pushed_events WHERE node_id = ? AND agent = ?",
+                ("wsl-debian", "codex"),
+            ).fetchone()[0]
+            self.assertEqual(ev_count, 2)
 
 
 if __name__ == "__main__":
