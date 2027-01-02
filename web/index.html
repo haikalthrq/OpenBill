@@ -87,6 +87,12 @@
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7.5V12l3 2.5"/></svg>
           <span>History</span>
         </a>
+        <a href="#diagnostics" data-view-link="diagnostics">
+          <svg class="nav-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/>
+          </svg>
+          <span><span class="nav-desk">Diagnostics</span><span class="nav-mob">Diag</span></span>
+        </a>
       </nav>
     </div>
 
@@ -321,7 +327,93 @@
       </div>
     </section>
 
-    <!-- 5. Settings -->
+    <!-- 5. Diagnostics -->
+    <section class="view" id="view-diagnostics" data-title="Diagnostics" aria-labelledby="heading-diagnostics" hidden>
+      <div class="page-head">
+        <div>
+          <h1 class="section-title" id="heading-diagnostics" tabindex="-1">Diagnostics</h1>
+          <p class="page-sub quiet-note" id="diag-subtitle">Zero-LLM deterministic usage diagnostics, anomaly detection, and rule-based recommendations.</p>
+        </div>
+        <div class="page-actions">
+          <div class="segmented" id="diag-range-pills" role="group" aria-label="Diagnostics time range">
+            <button type="button" data-diag-range="24h" aria-pressed="false">24h</button>
+            <button type="button" data-diag-range="7d" aria-pressed="true">7d</button>
+            <button type="button" data-diag-range="30d" aria-pressed="false">30d</button>
+            <button type="button" data-diag-range="all" aria-pressed="false">All</button>
+          </div>
+          <button type="button" class="btn btn-outline" id="btn-diag-refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div id="diag-status-banner" class="alert-banner" role="status" hidden></div>
+
+      <div class="diag-kpi-grid" id="diag-kpi-grid"></div>
+
+      <div class="diag-grid">
+        <article class="panel diag-span-2" id="diag-advisor-panel">
+          <div class="diag-panel-head">
+            <div>
+              <h2>Rule-Based Advisor</h2>
+              <p class="quiet-note">Deterministic local rules evaluated from usage telemetry.</p>
+            </div>
+            <span class="sev-badge sev-normal" id="diag-advisor-badge">Ready</span>
+          </div>
+          <div id="diag-advisor-body"></div>
+        </article>
+
+        <article class="panel">
+          <div class="diag-panel-head">
+            <div>
+              <h2>Agent Loops &amp; Retry/Error Storms</h2>
+            </div>
+          </div>
+          <div id="diag-loops-storms-body"></div>
+        </article>
+
+        <article class="panel">
+          <div class="diag-panel-head">
+            <div>
+              <h2>Cache Efficiency &amp; Context Pressure</h2>
+            </div>
+          </div>
+          <div id="diag-cache-context-body"></div>
+        </article>
+
+        <article class="panel">
+          <div class="diag-panel-head">
+            <div>
+              <h2>Adaptive Anomalies &amp; Data Integrity</h2>
+            </div>
+          </div>
+          <div id="diag-anomalies-integrity-body"></div>
+        </article>
+
+        <article class="panel">
+          <div class="diag-panel-head">
+            <div>
+              <h2>Tool / MCP Overhead &amp; Pricing Tiers</h2>
+            </div>
+          </div>
+          <div id="diag-tools-tiers-body"></div>
+        </article>
+
+        <article class="panel diag-span-2">
+          <div class="diag-panel-head">
+            <div>
+              <h2>Shared-Pool Quota Attribution</h2>
+            </div>
+          </div>
+          <div id="diag-quota-attr-body"></div>
+        </article>
+
+        <details class="panel diag-details diag-span-2" id="diag-descriptive-details">
+          <summary class="diag-details-summary">Descriptive-Only Cohorts &amp; Subagent Profiler <span class="tag">Descriptive Only</span></summary>
+          <div class="diag-details-body" id="diag-descriptive-body"></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- 6. Settings -->
     <section class="view" id="view-settings" data-title="Settings" aria-labelledby="heading-settings" hidden>
       <a class="back-link" id="link-back" href="#quotas">← Back to dashboard</a>
       <div class="page-head">
@@ -402,6 +494,14 @@
               <input id="live-probes-switch" type="checkbox" role="switch" switch class="switch" disabled aria-describedby="live-probes-help">
             </label>
             <p class="quiet-note" id="live-probes-help">Asks each first-party CLI for its own limits and caches the answer for 5 minutes. OpenBill never scrapes credentials. When off, only local logs are read. Applies right away.</p>
+          </div>
+
+          <div class="setting-block">
+            <label class="switch-row" for="set-advisor-enabled">
+              <span>Rule-based diagnostics advisor</span>
+              <input id="set-advisor-enabled" type="checkbox" role="switch" switch class="switch" aria-describedby="set-advisor-help">
+            </label>
+            <p class="quiet-note" id="set-advisor-help">Evaluates deterministic local rules (loops, storms, cache, context pressure). Zero LLM calls.</p>
           </div>
 
           <fieldset class="setting-block appearance">

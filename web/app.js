@@ -31,7 +31,7 @@ const RANGE_LABELS = {
   "90d": "Last 90 days",
   all: "All time",
 };
-const VIEWS = ["quotas", "usage", "models", "history", "settings"];
+const VIEWS = ["quotas", "usage", "models", "history", "diagnostics", "settings"];
 const desktopMq = window.matchMedia("(min-width: 769px)");
 const narrowQuotaMq = window.matchMedia("(min-width: 769px) and (max-width: 1023px)");
 
@@ -191,7 +191,12 @@ const state = {
   quotas: null,
   quotasNode: null,
   knownNodes: [],
-  errors: { dashboard: "", quotas: "", general: "" },
+  errors: { dashboard: "", quotas: "", diagnostics: "", general: "" },
+  diagnostics: null,
+  diagnosticsKey: null,
+  diagnosticsLoading: false,
+  diagnosticsSeq: 0,
+  latestDiagnosticsSeq: 0,
   draftNodes: [],
   savedNodeIds: [],
   retiredNodes: new Map(), // id -> URL of remote nodes removed in this session
@@ -422,11 +427,20 @@ function severityInfo(left) {
 }
 
 const EMAIL_RE = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const ACCT_ALIAS_RE = /^acct:[a-f0-9]{8}$/i;
 
 function normalizeEmail(raw) {
   if (typeof raw !== "string") return "";
   const e = raw.trim().toLowerCase();
   return EMAIL_RE.test(e) ? e : "";
+}
+
+function normalizeAccountKey(raw) {
+  const email = normalizeEmail(raw);
+  if (email) return email;
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim().toLowerCase();
+  return ACCT_ALIAS_RE.test(trimmed) ? trimmed : "";
 }
 
 function firstNonEmpty(...vals) {
@@ -793,6 +807,545 @@ async function loadQuotas({ refresh = false, liveOverride = null } = {}) {
     btn.disabled = false;
     label.textContent = "Refresh";
     showError(`Failed to load quota data: ${err.message}`, "quotas");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics: Lazy fetching & deterministic rendering
+// ---------------------------------------------------------------------------
+function diagnosticsScopeKey() {
+  return `${state.node}|${state.range}|${state.agent}`;
+}
+
+function syncDiagnosticsRangePills() {
+  document.querySelectorAll("#diag-range-pills [data-diag-range]").forEach((btn) => {
+    const active = btn.dataset.diagRange === state.range;
+    btn.setAttribute("aria-pressed", String(active));
+    btn.classList.toggle("active", active);
+  });
+}
+
+const DIAG_PANEL_IDS = [
+  "diag-advisor-body",
+  "diag-loops-storms-body",
+  "diag-cache-context-body",
+  "diag-anomalies-integrity-body",
+  "diag-tools-tiers-body",
+  "diag-quota-attr-body",
+  "diag-descriptive-body",
+];
+
+const DIAG_EVIDENCE_LABELS = {
+  minRepeatsThreshold: "Min repeats",
+  contextCritUtilPctThreshold: "Threshold",
+  maxUtilizationPct: "Peak util",
+  postFirstTurnCacheHitPercent: "Post-T1 hit",
+  loopCount: "Loops",
+  loopTokens: "Loop tokens",
+  stormCount: "Storms",
+  errorTurnTokens: "Error tokens",
+  criticalUtilizationTurns: "Critical turns",
+  longContextCliffTurns: "Cliff turns",
+  idleGap5mMisses: "Idle >5m misses",
+  idleGap1hMisses: "Idle >1h misses",
+};
+
+function invalidateDiagnostics() {
+  state.diagnostics = null;
+  state.diagnosticsKey = null;
+  state.latestDiagnosticsSeq = ++state.diagnosticsSeq;
+  state.diagnosticsLoading = false;
+  const btn = $("#btn-diag-refresh");
+  if (btn) btn.disabled = false;
+}
+
+function diagFormatEvidenceKey(key) {
+  if (Object.hasOwn(DIAG_EVIDENCE_LABELS, key)) return DIAG_EVIDENCE_LABELS[key];
+  const spaced = String(key || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .trim();
+  return spaced ? spaced[0].toUpperCase() + spaced.slice(1).toLowerCase() : String(key || "");
+}
+
+function diagFormatEvidenceVal(key, val) {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    const lk = String(key || "").toLowerCase();
+    if (lk.includes("pct") || lk.includes("percent")) return `${val.toFixed(1)}%`;
+    if (lk.includes("token") && Math.abs(val) >= 1000) return fmtCompact(val);
+    if (lk.includes("usd") || lk.includes("cost")) return fmtUsd(val);
+    return Number.isInteger(val) ? fmtExact(val) : val.toFixed(2);
+  }
+  return String(val ?? "—");
+}
+
+function diagFmtLatency(bucket) {
+  if (!bucket || bucket.count === 0 || bucket.medianMs == null) return "—";
+  const med = `${Math.round(finiteNum(bucket.medianMs))}ms`;
+  const p95 = bucket.p95Ms != null ? `${Math.round(finiteNum(bucket.p95Ms))}ms` : "—";
+  return `${med} / ${p95}`;
+}
+
+function clearDiagnosticsPanels(message) {
+  const subtitle = document.getElementById("diag-subtitle");
+  if (subtitle) subtitle.textContent = message;
+  const advBadge = document.getElementById("diag-advisor-badge");
+  if (advBadge) advBadge.textContent = "—";
+  const emptyHtml = `<div class="diag-empty">${escapeHtml(message)}</div>`;
+  for (const id of DIAG_PANEL_IDS) {
+    const el = document.getElementById(id);
+    if (el) swapHtml(el, emptyHtml);
+  }
+}
+
+function renderDiagnosticsLoading() {
+  const kpi = document.getElementById("diag-kpi-grid");
+  if (kpi) {
+    swapHtml(kpi, Array.from({ length: 5 }, () => (
+      `<div class="kpi-card diag-skeleton"><span class="kpi-label">Loading…</span><span class="kpi-value">—</span><span class="kpi-note">Analyzing local telemetry</span></div>`
+    )).join(""));
+  }
+  clearDiagnosticsPanels("Loading diagnostics…");
+  const banner = document.getElementById("diag-status-banner");
+  if (banner) {
+    banner.hidden = true;
+    banner.textContent = "";
+  }
+}
+
+function ensureDiagnosticsLoaded() {
+  if (!state.diagnostics || state.diagnosticsKey !== diagnosticsScopeKey()) {
+    void loadDiagnostics();
+  }
+}
+
+async function loadDiagnostics({ refresh = false } = {}) {
+  const scopeKey = diagnosticsScopeKey();
+  const params = new URLSearchParams({
+    range: state.range,
+    node: state.node,
+    agent: state.agent,
+  });
+  if (refresh) params.set("refresh", "1");
+
+  const seq = ++state.diagnosticsSeq;
+  state.latestDiagnosticsSeq = seq;
+  state.diagnosticsLoading = true;
+  syncDiagnosticsRangePills();
+
+  const btn = document.getElementById("btn-diag-refresh");
+  if (btn) btn.disabled = true;
+  if (!state.diagnostics || state.diagnosticsKey !== scopeKey) {
+    renderDiagnosticsLoading();
+  }
+
+  try {
+    const data = await apiJson(`/api/diagnostics?${params}`);
+    if (seq < state.latestDiagnosticsSeq) return;
+    state.diagnostics = data;
+    state.diagnosticsKey = scopeKey;
+    state.diagnosticsLoading = false;
+    state.errors.diagnostics = "";
+    const banner = document.getElementById("diag-status-banner");
+    if (banner) {
+      banner.hidden = true;
+      banner.textContent = "";
+    }
+    renderDiagnostics(data);
+  } catch (err) {
+    if (seq < state.latestDiagnosticsSeq) return;
+    state.diagnosticsLoading = false;
+    state.errors.diagnostics = err.message;
+    const kpi = document.getElementById("diag-kpi-grid");
+    if (kpi) {
+      swapHtml(kpi, `<div class="kpi-card"><span class="kpi-label">Diagnostics</span><span class="kpi-value">—</span><span class="kpi-note">Unavailable</span></div>`);
+    }
+    clearDiagnosticsPanels("Diagnostics unavailable for this scope.");
+    const banner = document.getElementById("diag-status-banner");
+    if (banner) {
+      banner.hidden = false;
+      banner.textContent = `Failed to load diagnostics: ${err.message}`;
+    }
+  } finally {
+    if (seq >= state.latestDiagnosticsSeq && btn) btn.disabled = false;
+  }
+}
+
+function diagFmtPct(val) {
+  return Number.isFinite(val) ? `${val.toFixed(1)}%` : "—";
+}
+
+function diagEpistemic(text) {
+  return text ? `<p class="diag-epistemic">${escapeHtml(text)}</p>` : "";
+}
+
+function diagKv(label, value, sub = "") {
+  return `<div class="diag-kv"><span class="diag-kv-label">${escapeHtml(label)}</span><strong class="diag-kv-value tabular">${escapeHtml(value)}</strong>${sub ? `<span class="diag-kv-sub">${escapeHtml(sub)}</span>` : ""}</div>`;
+}
+
+function renderDiagnostics(data) {
+  if (!data) return;
+  syncDiagnosticsRangePills();
+
+  const summary = data.summary || {};
+  const cache = data.cache || {};
+  const ctxGrowth = data.contextGrowth || {};
+  const p2 = data.phase2 || {};
+  const p3 = data.phase3 || {};
+  const advisor = p3.advisor || {};
+  const loops = p3.loopDetector || {};
+  const retryErr = p2.retryAndError || {};
+  const sidecarCov = p2.sidecarCoverage || {};
+  const ctxUtil = p2.contextUtilization || {};
+  const anomalies = data.anomalies || {};
+  const integrity = data.dataIntegrity || {};
+  const toolOverhead = p2.toolOverhead || {};
+  const pricingTier = p2.pricingTier || {};
+  const quotaAttr = data.quotaAttribution || {};
+  const cohorts = data.descriptiveCohorts || {};
+  const subagent = p2.subagentProfiler || {};
+
+  // 1. Subtitle
+  const subtitle = document.getElementById("diag-subtitle");
+  if (subtitle) {
+    const scope = state.node === "all" ? "All nodes" : state.node;
+    const stamp = formatClock(data.generatedAt);
+    subtitle.textContent = [
+      scope,
+      `${fmtExact(summary.totalTurns ?? 0)} turns`,
+      stamp ? `generated ${stamp}` : "",
+      "Zero-LLM deterministic analysis",
+    ].filter(Boolean).join(" · ");
+  }
+
+  // 2. KPI Strip (5 cards)
+  const recs = asList(advisor.recommendations);
+  const loopCount = finiteNum(loops.loopCount, asList(loops.loops).length);
+  const stormCount = finiteNum(retryErr.totalStormCount, asList(retryErr.storms).length);
+  const cliffTurns = finiteNum(ctxGrowth.longContextCliffTurns, 0);
+  const critTurns = finiteNum(ctxUtil.criticalUtilizationTurns, 0);
+  const advisorStatus = String(advisor.status || "enabled");
+  let advBadgeText = "all clear";
+  let advBadgeTone = "tone-ok";
+  if (advisorStatus === "disabled") {
+    advBadgeText = "disabled";
+    advBadgeTone = "tone-muted";
+  } else if (recs.some((r) => r.severity === "critical")) {
+    advBadgeText = "critical";
+    advBadgeTone = "tone-danger";
+  } else if (recs.some((r) => r.severity === "warn")) {
+    advBadgeText = "warnings";
+    advBadgeTone = "tone-warn";
+  } else if (recs.length > 0) {
+    advBadgeText = "info";
+    advBadgeTone = "tone-normal";
+  } else if (advisorStatus === "insufficient_data") {
+    advBadgeText = "low sample";
+    advBadgeTone = "tone-muted";
+  }
+
+  const kpi = document.getElementById("diag-kpi-grid");
+  if (kpi) {
+    swapHtml(kpi, `
+      <div class="kpi-card">
+        <span class="kpi-label">Turns Analyzed</span>
+        <span class="kpi-value tabular">${fmtCompact(summary.totalTurns ?? 0)}</span>
+        <span class="kpi-note">${escapeHtml(diagFmtPct(sidecarCov.coveragePct))} sidecar coverage</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Advisor Findings</span>
+        <span class="kpi-value tabular">${fmtExact(advisor.recommendationCount ?? recs.length)}</span>
+        <span class="kpi-note"><span class="status-pill ${advBadgeTone}">${escapeHtml(advBadgeText)}</span></span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Loops &amp; Storms</span>
+        <span class="kpi-value tabular">${fmtExact(loopCount + stormCount)}</span>
+        <span class="kpi-note">${escapeHtml(plural(loopCount, "loop"))} · ${escapeHtml(plural(stormCount, "storm"))}</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Cache Hit (Post-T1)</span>
+        <span class="kpi-value tabular">${escapeHtml(diagFmtPct(cache.postFirstTurnCacheHitPercent))}</span>
+        <span class="kpi-note">${fmtExact(cache.idleGap5mMisses ?? 0)} idle misses</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Context Pressure</span>
+        <span class="kpi-value tabular">${fmtExact(critTurns)}</span>
+        <span class="kpi-note">${escapeHtml(plural(cliffTurns, "cliff turn"))} · ${escapeHtml(plural(critTurns, "turn"))} at ≥90% window</span>
+      </div>
+    `);
+  }
+
+  // 3. Rule-Based Advisor
+  const advBadge = document.getElementById("diag-advisor-badge");
+  const advBody = document.getElementById("diag-advisor-body");
+  if (advBadge) {
+    advBadge.textContent = advisorStatus === "disabled"
+      ? "Disabled"
+      : `${plural(recs.length, "finding")}`;
+  }
+  if (advBody) {
+    let html = "";
+    if (advisorStatus === "disabled") {
+      html = `<div class="diag-empty">Rule-based advisor is disabled. <a href="#settings">Re-enable in Settings</a>.</div>`;
+    } else if (!recs.length) {
+      html = advisorStatus === "insufficient_data"
+        ? `<div class="diag-empty">Insufficient data to evaluate advisor rules for this scope.</div>`
+        : `<div class="diag-empty diag-ok">No rule thresholds triggered for this window.</div>`;
+    } else {
+      html = `<div class="diag-rec-list">${recs.map((rec) => {
+        const sev = ["critical", "warn", "info"].includes(rec.severity) ? rec.severity : "info";
+        const ev = rec.evidence && typeof rec.evidence === "object"
+          ? Object.entries(rec.evidence).map(([k, v]) => `<span class="diag-chip">${escapeHtml(diagFormatEvidenceKey(k))}: <strong>${escapeHtml(diagFormatEvidenceVal(k, v))}</strong></span>`).join("")
+          : "";
+        const limList = typeof rec.limitations === "string"
+          ? (rec.limitations.trim() ? [rec.limitations.trim()] : [])
+          : asList(rec.limitations);
+        const lims = limList.map((l) => `<li>${escapeHtml(l)}</li>`).join("");
+        return `
+          <article class="diag-rec-card sev-${sev}">
+            <div class="diag-rec-head">
+              <span class="sev-badge sev-${sev === "critical" ? "danger" : sev === "warn" ? "warn" : "ok"}">${escapeHtml(sev)}</span>
+              <h4 class="diag-rec-title">${escapeHtml(rec.title || rec.id || "Finding")}</h4>
+            </div>
+            <p>${escapeHtml(rec.summary || "")}</p>
+            ${ev ? `<div class="diag-chip-row">${ev}</div>` : ""}
+            <details class="diag-inline-details">
+              <summary>Cost basis &amp; limitations</summary>
+              ${rec.costBasisNote ? `<p>${escapeHtml(rec.costBasisNote)}</p>` : ""}
+              ${lims ? `<ul>${lims}</ul>` : ""}
+            </details>
+          </article>
+        `;
+      }).join("")}</div>`;
+    }
+    html += diagEpistemic(advisor.epistemicNote);
+    swapHtml(advBody, html);
+  }
+
+  // 4. Agent Loops & Retry/Error Storms
+  const loopsBody = document.getElementById("diag-loops-storms-body");
+  if (loopsBody) {
+    const loopRows = asList(loops.loops);
+    const stormRows = asList(retryErr.storms);
+    const errCats = retryErr.errorCategories && typeof retryErr.errorCategories === "object"
+      ? Object.entries(retryErr.errorCategories)
+      : [];
+    const statsHtml = `<div class="diag-kv-grid">
+      ${diagKv("Loop Count", fmtExact(loopCount))}
+      ${diagKv("Affected Sessions", fmtExact(loops.affectedSessions ?? 0))}
+      ${diagKv("Loop Tokens", fmtCompact(loops.loopTokens ?? 0))}
+      ${diagKv("Error Turns", fmtExact(retryErr.errorTurns ?? 0))}
+      ${diagKv("Aborted Turns", fmtExact(retryErr.abortedTurns ?? 0))}
+      ${diagKv("Denied Turns", fmtExact(retryErr.deniedTurns ?? 0))}
+      ${diagKv("Error-Turn Tokens", fmtCompact(retryErr.errorTurnTokens ?? 0))}
+    </div>`;
+    const loopTable = loopRows.length ? `
+      <div class="table-wrapper diag-table-wrap" tabindex="0" role="region" aria-label="Detected agent loops">
+        <table class="diag-table">
+          <thead><tr><th>Session</th><th>Agent</th><th>Pattern</th><th>Repeats</th><th>Tools</th><th>Signals</th><th>Tokens</th></tr></thead>
+          <tbody>${loopRows.map((l) => `<tr>
+            <td title="${escapeHtml(l.sessionId || "")}">${escapeHtml(String(l.sessionId || "").slice(0, 14) || "—")}</td>
+            <td>${escapeHtml(l.agent ? agentLabel(l.agent) : "—")}</td>
+            <td>${escapeHtml(l.pattern || "—")}</td>
+            <td class="tabular">${fmtExact(l.repeatCount ?? 0)}</td>
+            <td>${escapeHtml(asList(l.tools).join(", ") || "—")}</td>
+            <td>${escapeHtml(asList(l.distressSignals).join(", ") || "—")}</td>
+            <td class="tabular">${fmtCompact(l.tokens ?? 0)}</td>
+          </tr>`).join("")}</tbody>
+        </table>
+      </div>` : "";
+    const stormTable = stormRows.length ? `
+      <div class="table-wrapper diag-table-wrap" tabindex="0" role="region" aria-label="Detected retry and error storms">
+        <table class="diag-table">
+          <thead><tr><th>Session</th><th>Agent</th><th>Errors</th><th>Category</th><th>Tokens</th></tr></thead>
+          <tbody>${stormRows.map((s) => `<tr>
+            <td title="${escapeHtml(s.sessionId || "")}">${escapeHtml(String(s.sessionId || "").slice(0, 14) || "—")}</td>
+            <td>${escapeHtml(s.agent ? agentLabel(s.agent) : "—")}</td>
+            <td class="tabular">${fmtExact(s.errorCount ?? 0)}</td>
+            <td>${escapeHtml(s.dominantCategory || "—")}</td>
+            <td class="tabular">${fmtCompact(s.tokens ?? 0)}</td>
+          </tr>`).join("")}</tbody>
+        </table>
+      </div>` : "";
+    const catChips = errCats.length
+      ? `<div class="diag-chip-row">${errCats.map(([k, v]) => `<span class="diag-chip">${escapeHtml(k)}: <strong>${fmtExact(v)}</strong></span>`).join("")}</div>`
+      : "";
+    const emptyMsg = !loopRows.length && !stormRows.length
+      ? `<div class="diag-empty">No loops or error storms detected.</div>`
+      : "";
+    swapHtml(loopsBody, `${statsHtml}${catChips}${loopTable}${stormTable}${emptyMsg}${diagEpistemic(loops.epistemicNote || retryErr.epistemicNote)}`);
+  }
+
+  // 5. Cache Efficiency & Context Pressure
+  const cacheBody = document.getElementById("diag-cache-context-body");
+  if (cacheBody) {
+    const frag = asList(cache.fragmentedProjects);
+    const byModel = asList(ctxUtil.byModel).slice(0, 5);
+    const kvHtml = `<div class="diag-kv-grid">
+      ${diagKv("Post-Turn-1 Cache Hit", diagFmtPct(cache.postFirstTurnCacheHitPercent))}
+      ${diagKv("Overall Cache Hit", diagFmtPct(cache.overallCacheHitPercent))}
+      ${diagKv("Excluded Unreported", fmtExact(cache.excludedUnreportedTurns ?? 0))}
+      ${diagKv("Idle >5m / >1h Misses", `${fmtExact(cache.idleGap5mMisses ?? 0)} / ${fmtExact(cache.idleGap1hMisses ?? 0)}`)}
+      ${diagKv("Short-Session 1h TTL", fmtExact(cache.shortSession1hTtlCount ?? 0))}
+      ${diagKv("Long-Context Cliff", fmtExact(cliffTurns))}
+      ${diagKv("Max Context Util", diagFmtPct(ctxUtil.maxUtilizationPct))}
+      ${diagKv("Critical (>=90%) Turns", fmtExact(critTurns))}
+    </div>`;
+    const fragHtml = frag.length
+      ? `<div class="diag-subblock"><h4>Fragmented Projects</h4><ul class="diag-list">${frag.map((item) => {
+        if (typeof item === "string") return `<li>${escapeHtml(item)}</li>`;
+        const name = escapeHtml(item.projectName || item.projectKey || "unknown");
+        const shortCount = fmtExact(item.shortSessions ?? 0);
+        const totalCount = fmtExact(item.totalSessions ?? 0);
+        const ratio = fmtShare((item.shortSessionRatio || 0) * 100);
+        const coldStart = fmtCompact(item.coldStartInputTokens || 0);
+        return `<li><span class="diag-chip"><strong>${name}</strong> · ${shortCount}/${totalCount} short sessions (${ratio}) · ${coldStart} cold-start input tok</span></li>`;
+      }).join("")}</ul></div>`
+      : "";
+    const modelHtml = byModel.length
+      ? `<div class="diag-subblock"><h4>Top Models by Context Utilization</h4><div class="table-wrapper diag-table-wrap" tabindex="0" role="region" aria-label="Top models by context utilization"><table class="diag-table"><thead><tr><th>Model</th><th>Max</th><th>Median</th></tr></thead><tbody>${byModel.map((m) => `<tr><td>${escapeHtml(modelText(m.model || ""))}</td><td class="tabular">${escapeHtml(diagFmtPct(m.maxUtilizationPct ?? m.maxPct))}</td><td class="tabular">${escapeHtml(diagFmtPct(m.medianUtilizationPct ?? m.medianPct))}</td></tr>`).join("")}</tbody></table></div></div>`
+      : "";
+    swapHtml(cacheBody, `${kvHtml}${fragHtml}${modelHtml}${diagEpistemic(cache.epistemicNote || ctxUtil.epistemicNote)}`);
+  }
+
+  // 6. Adaptive Anomalies & Data Integrity
+  const anomBody = document.getElementById("diag-anomalies-integrity-body");
+  if (anomBody) {
+    const sessAnoms = asList(anomalies.sessions?.items);
+    const dailyAnoms = asList(anomalies.daily?.items);
+    const anomRows = [
+      ...sessAnoms.map((a) => ({
+        scope: a.sessionId || "—",
+        agent: a.agent ? agentLabel(a.agent) : (a.nodeId || "—"),
+        label: a.indication || "elevated_consumption",
+        median: a.baselineMedian,
+        robustZ: a.robustZ,
+        observed: a.observed,
+        metric: a.metric,
+      })),
+      ...dailyAnoms.map((a) => ({
+        scope: a.key || "—",
+        agent: "Daily",
+        label: a.indication || "elevated_consumption",
+        median: a.baselineMedian,
+        robustZ: a.robustZ,
+        observed: a.observed,
+        metric: a.metric,
+      })),
+    ];
+    const anomHtml = anomalies.status === "insufficient_data"
+      ? `<div class="diag-empty">Anomalies: insufficient data (requires at least ${fmtExact(anomalies.minSamplesRequired ?? 0)} samples).</div>`
+      : anomRows.length
+        ? `<div class="table-wrapper diag-table-wrap" tabindex="0" role="region" aria-label="Adaptive anomalies"><table class="diag-table"><thead><tr><th>Scope</th><th>Source</th><th>Label</th><th>Baseline</th><th>Robust Z</th><th>Observed</th></tr></thead><tbody>${anomRows.map((a) => `<tr>
+            <td title="${escapeHtml(a.scope)}">${escapeHtml(String(a.scope).slice(0, 14) || "—")}</td>
+            <td>${escapeHtml(a.agent)}</td>
+            <td><span class="diag-chip">${escapeHtml(a.label)}</span></td>
+            <td class="tabular">${a.metric === "costUsd" ? fmtUsd(a.median ?? 0) : fmtCompact(a.median ?? 0)}</td>
+            <td class="tabular">${Number.isFinite(a.robustZ) ? a.robustZ.toFixed(2) : "—"}</td>
+            <td class="tabular">${a.metric === "costUsd" ? fmtUsd(a.observed ?? 0) : fmtCompact(a.observed ?? 0)}</td>
+          </tr>`).join("")}</tbody></table></div>`
+        : `<div class="diag-empty">No adaptive anomalies detected.</div>`;
+
+    const costBasis = integrity.costBasis || {};
+    const flags = integrity.flagCounts && typeof integrity.flagCounts === "object"
+      ? Object.entries(integrity.flagCounts)
+      : [];
+    const costGrid = `<div class="diag-kv-grid">
+      ${diagKv("Actual Billed", fmtUsd(costBasis.actualBilledUsd ?? 0))}
+      ${diagKv("API Estimated", fmtUsd(costBasis.apiEstimatedUsd ?? 0))}
+      ${diagKv("Plan Equivalent", fmtUsd(costBasis.planEquivalentUsd ?? 0))}
+      ${diagKv("Plan Reported", fmtUsd(costBasis.planReportedUsd ?? 0))}
+      ${diagKv("Unpriced Turns", fmtExact(costBasis.unpricedTurns ?? 0))}
+      ${diagKv("Unknown Billing", fmtExact(costBasis.unknownBillingTurns ?? 0))}
+    </div>`;
+    const flagChips = flags.length
+      ? `<div class="diag-chip-row">${flags.map(([k, v]) => `<span class="diag-chip">${escapeHtml(k)}: <strong>${fmtExact(v)}</strong></span>`).join("")}</div>`
+      : "";
+    swapHtml(anomBody, `${anomHtml}<div class="diag-subblock"><h4>Cost Basis &amp; Data Integrity</h4>${costGrid}${flagChips}</div>${diagEpistemic(anomalies.epistemicNote || integrity.epistemicNote)}`);
+  }
+
+  // 7. Tool / MCP Overhead & Pricing Tiers
+  const toolsBody = document.getElementById("diag-tools-tiers-body");
+  if (toolsBody) {
+    const topTools = asList(toolOverhead.topTools);
+    const topMcp = asList(toolOverhead.topMcpServers);
+    const highToolSessions = asList(toolOverhead.highToolSessions);
+    const tiers = asList(pricingTier.tiers || pricingTier.rows);
+    const renderBars = (items, title) => {
+      if (!items.length) return "";
+      const max = Math.max(1, ...items.map((x) => finiteNum(x.calls ?? x.count, 0)));
+      return `<div class="diag-subblock"><h4>${escapeHtml(title)}</h4><div class="diag-bars">${items.map((x) => {
+        const count = finiteNum(x.calls ?? x.count, 0);
+        const pct = Math.min(100, (count / max) * 100);
+        return `<div class="diag-bar-row"><span class="diag-bar-name">${escapeHtml(x.name || "—")}</span><span class="diag-bar-track"><span class="diag-bar-fill" style="width:${pct.toFixed(1)}%"></span></span><span class="diag-bar-val tabular">${fmtExact(count)}</span></div>`;
+      }).join("")}</div></div>`;
+    };
+    const toolKv = (toolOverhead.totalToolCalls || toolOverhead.turnsWithTools)
+      ? `<div class="diag-kv-grid">${diagKv("Total Tool Calls", fmtExact(toolOverhead.totalToolCalls ?? 0))}${diagKv("Turns With Tools", fmtExact(toolOverhead.turnsWithTools ?? 0))}${diagKv("High-Tool Sessions", fmtExact(highToolSessions.length))}</div>`
+      : "";
+    const toolsHtml = (sidecarCov.coveragePct === 0 || (!topTools.length && !topMcp.length))
+      ? `<div class="diag-empty">No tool or MCP sidecar data recorded for this window.</div>`
+      : `${toolKv}${renderBars(topTools, "Top Tools")}${renderBars(topMcp, "Top MCP Servers")}`;
+    const tierHtml = tiers.length
+      ? `<div class="diag-subblock"><h4>Pricing Tiers <span class="status-pill status-muted">Descriptive Only</span></h4><div class="table-wrapper diag-table-wrap" tabindex="0" role="region" aria-label="Pricing tiers"><table class="diag-table"><thead><tr><th>Speed</th><th>Service Tier</th><th>Geo</th><th>Turns</th><th>Tokens</th><th>Est. Value</th></tr></thead><tbody>${tiers.map((t) => `<tr>
+          <td>${escapeHtml(t.speed || "—")}</td>
+          <td>${escapeHtml(t.serviceTier || "—")}</td>
+          <td>${escapeHtml(t.inferenceGeo || "—")}</td>
+          <td class="tabular">${fmtExact(t.turns ?? 0)}</td>
+          <td class="tabular">${fmtCompact(t.totalTokens ?? 0)}</td>
+          <td class="tabular">${fmtUsd(t.costUsd ?? 0)}</td>
+        </tr>`).join("")}</tbody></table></div></div>`
+      : "";
+    swapHtml(toolsBody, `${toolsHtml}${tierHtml}${diagEpistemic(toolOverhead.epistemicNote || pricingTier.epistemicNote)}`);
+  }
+
+  // 8. Shared-Pool Quota Attribution
+  const qaBody = document.getElementById("diag-quota-attr-body");
+  if (qaBody) {
+    const rule = `<div class="diag-epistemic-rule"><strong>Measured Pool Delta</strong> · <strong>Estimated Attribution</strong> · <strong>Unexplained Portion</strong> — shared quota pools cannot be attributed 100% exactly.</div>`;
+    const windows = asList(quotaAttr.windows);
+    const table = windows.length
+      ? `<div class="table-wrapper diag-table-wrap" tabindex="0" role="region" aria-label="Shared-pool quota attribution"><table class="diag-table">
+          <thead><tr><th>Account</th><th>Window</th><th>Measured Delta</th><th>Attribution by Project</th><th>Unexplained</th><th>Confidence</th></tr></thead>
+          <tbody>${windows.map((w) => {
+            const proj = asList(w.estimatedAttribution).map((p) => `${escapeHtml(p.projectName || "?")}: ${escapeHtml(diagFmtPct(p.shareEstimatedPct))}`).join(", ") || "—";
+            const unexpPct = w.unexplainedPortion?.unexplainedPct;
+            const unexpNote = w.unexplainedPortion?.reason ? ` title="${escapeHtml(w.unexplainedPortion.reason)}"` : "";
+            return `<tr>
+              <td>${escapeHtml(w.accountAlias || w.accountKey || "—")}</td>
+              <td>${escapeHtml(w.windowKind || "—")}</td>
+              <td class="tabular">${escapeHtml(diagFmtPct(w.measuredPoolDeltaPct))}</td>
+              <td>${proj}</td>
+              <td class="tabular"${unexpNote}>${escapeHtml(diagFmtPct(unexpPct))}</td>
+              <td>${escapeHtml(w.attributionConfidence || "—")}</td>
+            </tr>`;
+          }).join("")}</tbody>
+        </table></div>`
+      : `<div class="diag-empty">No shared-pool quota attribution windows available.</div>`;
+    swapHtml(qaBody, `${rule}${table}${diagEpistemic(quotaAttr.epistemicNote)}`);
+  }
+
+  // 9. Descriptive-Only Cohorts & Subagent Profiler
+  const descBody = document.getElementById("diag-descriptive-body");
+  if (descBody) {
+    const modelCohorts = asList(cohorts.modelCohorts);
+    const reasonCohorts = asList(cohorts.reasoningCohorts);
+    const latency = subagent.latency || {};
+    const mHtml = modelCohorts.length
+      ? `<div class="diag-subblock"><h4>Model Cohorts <span class="status-pill status-muted">Descriptive</span></h4><div class="table-wrapper diag-table-wrap" tabindex="0" role="region" aria-label="Model cohorts"><table class="diag-table"><thead><tr><th>Model</th><th>Turns</th><th>Median Tok/Turn</th><th>Cache Hit</th><th>Billed / Equiv.</th></tr></thead><tbody>${modelCohorts.map((m) => `<tr><td>${escapeHtml(modelText(m.model || ""))}</td><td class="tabular">${fmtExact(m.turns ?? 0)}</td><td class="tabular">${fmtCompact(m.medianTokensPerTurn ?? 0)}</td><td class="tabular">${m.cacheHitPercent != null ? fmtShare(m.cacheHitPercent) : "—"}</td><td class="tabular">${fmtUsd((m.actualBilledUsd || 0) + (m.apiEstimatedUsd || 0) + (m.planEquivalentUsd || 0))}</td></tr>`).join("")}</tbody></table></div></div>`
+      : "";
+    const exclNote = cohorts.excludedTurns != null ? ` <span class="diag-kv-sub">(${fmtExact(cohorts.excludedTurns)} excluded turns without reasoning data)</span>` : "";
+    const rHtml = reasonCohorts.length
+      ? `<div class="diag-subblock"><h4>Reasoning Cohorts <span class="status-pill status-muted">Descriptive</span>${exclNote}</h4><div class="table-wrapper diag-table-wrap" tabindex="0" role="region" aria-label="Reasoning cohorts"><table class="diag-table"><thead><tr><th>Model</th><th>Effort</th><th>Turns</th><th>Median Tok/Turn</th><th>Reasoning Share</th></tr></thead><tbody>${reasonCohorts.map((r) => `<tr><td>${escapeHtml(modelText(r.model || ""))}</td><td>${escapeHtml(r.reasoningEffort || "—")}</td><td class="tabular">${fmtExact(r.turns ?? 0)}</td><td class="tabular">${fmtCompact(r.medianTokensPerTurn ?? 0)}</td><td class="tabular">${r.medianReasoningRatio != null ? fmtShare(r.medianReasoningRatio * 100) : "—"}</td></tr>`).join("")}</tbody></table></div></div>`
+      : "";
+    const subHtml = `<div class="diag-subblock"><h4>Subagent Profiler</h4><div class="diag-kv-grid">
+      ${diagKv("Primary Turns", fmtExact(subagent.primaryTurns ?? 0))}
+      ${diagKv("Sidechain Turns", fmtExact(subagent.sidechainTurns ?? 0), diagFmtPct(subagent.sidechainSharePct))}
+      ${diagKv("Duration p50 / p95", diagFmtLatency(latency.durationMs))}
+      ${diagKv("TTFT p50 / p95", diagFmtLatency(latency.ttftMs))}
+      ${diagKv("Thinking p50 / p95", diagFmtLatency(latency.thinkingDurationMs))}
+    </div></div>`;
+    swapHtml(descBody, `${mHtml}${rHtml}${subHtml}${diagEpistemic(cohorts.epistemicNote || subagent.epistemicNote)}`);
   }
 }
 
@@ -1535,7 +2088,7 @@ function dedupeQuotaRows(plans, nodes, nodeNameFn, now = Date.now()) {
   const singletons = [];
   for (let idx = 0; idx < plans.length; idx += 1) {
     const p = plans[idx];
-    const email = normalizeEmail(p.account?.email);
+    const email = normalizeAccountKey(p.account?.email);
     if (!email) {
       singletons.push({ order: idx, row: { ...p, _members: [p], _nodeLabel: nodeNameFn(p) } });
       continue;
@@ -3668,6 +4221,8 @@ function restoreDraft() {
   document.getElementById("cfg-monthly-usd").value = cfg.budget?.monthlyUsd ?? "";
   document.getElementById("cfg-daily-usd").value = cfg.budget?.dailyUsd ?? "";
   document.getElementById("cfg-warn-pct").value = cfg.budget?.warnAtPercent ?? 80;
+  const advEl = document.getElementById("set-advisor-enabled");
+  if (advEl) advEl.checked = cfg.advisor?.enabled !== false;
   state.draftNodes = asList(cfg.remoteNodes).map((n) => ({ ...n, token: "" }));
   state.savedNodeIds = state.draftNodes.map((n) => n.id);
   renderNodeList(knownNodes());
@@ -3778,6 +4333,9 @@ async function saveSettings() {
       dailyUsd: daily || null,
       warnAtPercent: Number(warn) || 80,
     },
+    advisor: {
+      enabled: Boolean(document.getElementById("set-advisor-enabled")?.checked ?? true),
+    },
     remoteNodes: state.draftNodes.map((n) => ({
       id: n.id,
       name: n.name,
@@ -3816,8 +4374,10 @@ async function saveSettings() {
     else await loadSettingsDraft();
     setSettingsStatus("Saved.");
   }
+  invalidateDiagnostics();
   await loadDashboard({ refresh: true });
   await loadQuotas({ refresh: false });
+  if (currentView() === "diagnostics") await loadDiagnostics({ refresh: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -3833,20 +4393,29 @@ function applyRoute({ navigated = false } = {}) {
   const view = currentView();
   const desktop = desktopMq.matches;
   const settings = view === "settings";
+  const diagnostics = view === "diagnostics";
   if (!settings) state.lastView = view;
-  document.body.dataset.view = settings ? "settings" : "dashboard";
+  document.body.dataset.view = settings ? "settings" : diagnostics ? "diagnostics" : "dashboard";
   document.querySelectorAll(".view").forEach((s) => {
     const isSettings = s.id === "view-settings";
-    s.hidden = desktop ? isSettings !== settings : s.id !== `view-${view}`;
+    const isDiag = s.id === "view-diagnostics";
+    if (desktop) {
+      if (settings) s.hidden = !isSettings;
+      else if (diagnostics) s.hidden = !isDiag;
+      else s.hidden = isSettings || isDiag;
+    } else {
+      s.hidden = s.id !== `view-${view}`;
+    }
   });
   setCurrentSection(view);
   document.getElementById("link-back").href = `#${state.lastView}`;
   const section = document.getElementById(`view-${view}`);
   document.title = `${section.dataset.title} — OpenBill`;
   document.getElementById("chart-tooltip").hidden = true;
-  if (settings || (!desktop && view !== "history")) clearPinnedBucket();
+  if (settings || diagnostics || (!desktop && view !== "history")) clearPinnedBucket();
   document.querySelectorAll("[popover]:popover-open").forEach((p) => p.hidePopover());
   if (settings && !(state.settingsDirty && state.settingsLoaded)) void loadSettingsDraft();
+  if (diagnostics) ensureDiagnosticsLoaded();
   if (navigated) {
     scrollToView(view);
     section.querySelector(".section-title").focus({ preventScroll: true });
@@ -3872,7 +4441,7 @@ function scrollToView(view) {
   holdScrollSpy();
   const smooth = desktopMq.matches && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const behavior = smooth ? "smooth" : "instant";
-  if (!desktopMq.matches || view === "quotas" || view === "settings") window.scrollTo({ top: 0, behavior });
+  if (!desktopMq.matches || view === "quotas" || view === "settings" || view === "diagnostics") window.scrollTo({ top: 0, behavior });
   else document.getElementById(`view-${view}`).scrollIntoView({ behavior, block: "start" });
 }
 
@@ -3888,12 +4457,12 @@ window.addEventListener("scroll", () => {
     holdScrollSpy();
     return;
   }
-  if (scrollSpyFrame || !desktopMq.matches || currentView() === "settings") return;
+  if (scrollSpyFrame || !desktopMq.matches || currentView() === "settings" || currentView() === "diagnostics") return;
   scrollSpyFrame = requestAnimationFrame(() => {
     scrollSpyFrame = 0;
-    if (!desktopMq.matches || currentView() === "settings") return;
+    if (!desktopMq.matches || currentView() === "settings" || currentView() === "diagnostics") return;
     let active = "quotas";
-    for (const view of VIEWS.slice(0, 4)) {
+    for (const view of ["quotas", "usage", "models", "history"]) {
       if (document.getElementById(`view-${view}`).getBoundingClientRect().top <= 140) active = view;
     }
     setCurrentSection(active);
@@ -3934,6 +4503,7 @@ function setNode(node) {
   state.dashboardNode = null;
   state.quotas = null;
   state.quotasNode = null;
+  invalidateDiagnostics();
   clearTimeout(quotaPollTimer);
   clearPinnedBucket();
   showError("", "dashboard");
@@ -3945,16 +4515,23 @@ function setNode(node) {
   renderScopePending();
   void loadDashboard();
   void loadQuotas();
+  if (currentView() === "diagnostics") void loadDiagnostics();
 }
 
 function setFilter(key, value) {
   state[key] = value;
   if (key === "model") state.selectedModel = value === "all" ? null : value;
+  if (key === "range" || key === "agent") {
+    invalidateDiagnostics();
+  }
   state.page = 1;
   clearPinnedBucket();
   renderActiveFilters();
   void loadDashboard();
   void loadQuotas();
+  if ((key === "range" || key === "agent") && currentView() === "diagnostics") {
+    void loadDiagnostics();
+  }
 }
 
 function redrawMetric() {
@@ -4060,7 +4637,7 @@ document.getElementById("nav-settings").addEventListener("click", (e) => {
 desktopMq.addEventListener("change", () => {
   const target = currentView();
   applyRoute();
-  if (desktopMq.matches && target !== "quotas" && target !== "settings") {
+  if (desktopMq.matches && !["quotas", "settings", "diagnostics"].includes(target)) {
     requestAnimationFrame(() => scrollToView(target));
   }
 });
@@ -4083,12 +4660,29 @@ document.querySelectorAll("select.js-range").forEach((sel) => {
 });
 
 function refreshAll() {
+  invalidateDiagnostics();
   // Dashboard first: quota cards older than it are ignored by the agent filter
   void loadDashboard({ refresh: true });
   void loadQuotas({ refresh: true });
+  if (currentView() === "diagnostics") void loadDiagnostics({ refresh: true });
 }
 document.getElementById("btn-refresh-quotas").addEventListener("click", refreshAll);
 document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+
+document.getElementById("diag-range-pills")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-diag-range]");
+  if (!btn) return;
+  const nextRange = btn.dataset.diagRange;
+  if (!nextRange || nextRange === state.range) return;
+  document.querySelectorAll("select.js-range").forEach((sel) => { sel.value = nextRange; });
+  state.interval = "auto";
+  document.getElementById("select-interval").value = "auto";
+  setFilter("range", nextRange);
+});
+
+document.getElementById("btn-diag-refresh")?.addEventListener("click", () => {
+  void loadDiagnostics({ refresh: true });
+});
 
 document.getElementById("select-quota-sort").addEventListener("change", (e) => {
   const val = e.target.value === "account" ? "account" : "urgency";
@@ -4389,6 +4983,7 @@ document.getElementById("btn-live").addEventListener("click", (e) => {
 for (const id of ["cfg-monthly-usd", "cfg-daily-usd", "cfg-warn-pct"]) {
   document.getElementById(id).addEventListener("input", markDirty);
 }
+document.getElementById("set-advisor-enabled")?.addEventListener("change", markDirty);
 
 document.getElementById("btn-show-add-node").addEventListener("click", () => {
   showAddNodeForm(true);
@@ -4499,8 +5094,10 @@ setInterval(() => {
 
 setInterval(() => {
   if (document.visibilityState === "hidden") return;
+  invalidateDiagnostics();
   void loadDashboard();
   void loadQuotas();
+  if (currentView() === "diagnostics") void loadDiagnostics();
 }, 60_000);
 
 // Initial parallel boot: fast usage first, live quotas asynchronously
@@ -4510,7 +5107,7 @@ document.getElementById("select-quota-sort").value = state.quotaSort;
 applyRoute();
 void Promise.all([loadDashboard(), loadQuotas()]).then(() => {
   // Sections grow as data arrives, so a deep link is honoured once both have rendered
-  if (desktopMq.matches && !["quotas", "settings"].includes(currentView()) && window.scrollY === 0) {
+  if (desktopMq.matches && !["quotas", "settings", "diagnostics"].includes(currentView()) && window.scrollY === 0) {
     holdScrollSpy();
     document.getElementById(`view-${currentView()}`).scrollIntoView({ block: "start" });
   }
