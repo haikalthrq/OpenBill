@@ -327,15 +327,11 @@ CREATE TABLE IF NOT EXISTS quota_history (
     observed_ms  INTEGER NOT NULL,
     used_percent REAL NOT NULL,
     resets_at_ms INTEGER,
-    source       TEXT NOT NULL
+    source       TEXT NOT NULL,
+    quota_group  TEXT NOT NULL DEFAULT ''
 );
 
-CREATE INDEX IF NOT EXISTS idx_quota_hist_node_win
-    ON quota_history(node_id, agent, window_kind, observed_ms);
-CREATE INDEX IF NOT EXISTS idx_quota_hist_acct_win
-    ON quota_history(account_key, window_kind, observed_ms);
-CREATE INDEX IF NOT EXISTS idx_quota_hist_obs
-    ON quota_history(observed_ms);
+CREATE INDEX IF NOT EXISTS idx_quota_hist_obs ON quota_history(observed_ms);
 """
 
 
@@ -434,6 +430,7 @@ def _clean_quota_sample(sample: Any) -> dict[str, Any] | None:
     if raw_resets is not None and resets is None:
         return None
     row.update(observed_ms=observed, used_percent=canonical_percent(used), resets_at_ms=resets)
+    row["quota_group"] = str(sample.get("quota_group") or "")
     return row
 
 
@@ -616,6 +613,9 @@ class UsageStore:
                     self._tx_depth -= 1
 
     def _migrate(self) -> None:
+        _add_missing_columns(self._conn, "quota_history", (("quota_group", "TEXT NOT NULL DEFAULT ''"),))
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_quota_history_node_group_time ON quota_history(node_id, agent, window_kind, quota_group, observed_ms)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_quota_history_acct_group_time ON quota_history(account_key, window_kind, quota_group, observed_ms)")
         _add_missing_columns(
             self._conn,
             "pushed_nodes",
@@ -2303,10 +2303,10 @@ class UsageStore:
                 latest = self._conn.execute(
                     """
                     SELECT id, account_key, observed_ms, used_percent, resets_at_ms FROM quota_history
-                    WHERE node_id = ? AND agent = ? AND window_kind = ?
+                    WHERE node_id = ? AND agent = ? AND window_kind = ? AND quota_group = ?
                     ORDER BY observed_ms DESC, id DESC LIMIT 1
                     """,
-                    (r["node_id"], r["agent"], r["window_kind"]),
+                    (r["node_id"], r["agent"], r["window_kind"], r["quota_group"]),
                 ).fetchone()
                 if latest is not None:
                     if r["observed_ms"] < latest["observed_ms"]:
@@ -2324,7 +2324,8 @@ class UsageStore:
                             SET account_key = :account_key,
                                 used_percent = :used_percent,
                                 resets_at_ms = :resets_at_ms,
-                                source = :source
+                                source = :source,
+                                quota_group = :quota_group
                             WHERE id = :id
                             """,
                             {**r, "id": latest["id"]},
@@ -2345,9 +2346,9 @@ class UsageStore:
                 self._conn.execute(
                     """
                     INSERT INTO quota_history (
-                        node_id, agent, account_key, window_kind, observed_ms, used_percent, resets_at_ms, source
+                        node_id, agent, account_key, window_kind, observed_ms, used_percent, resets_at_ms, source, quota_group
                     ) VALUES (
-                        :node_id, :agent, :account_key, :window_kind, :observed_ms, :used_percent, :resets_at_ms, :source
+                        :node_id, :agent, :account_key, :window_kind, :observed_ms, :used_percent, :resets_at_ms, :source, :quota_group
                     )
                     """,
                     r,
@@ -2365,6 +2366,7 @@ class UsageStore:
         window_kind: str,
         since_ms: int,
         until_ms: int | None = None,
+        quota_group: str = "",
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         """History for one node's agent, or for one account across nodes; oldest first."""
@@ -2374,8 +2376,8 @@ class UsageStore:
         until = None if until_ms is None else _valid_ts_ms(min(until_ms, MAX_VALID_TS_MS))
         if since is None or (until_ms is not None and until is None):
             return []
-        clauses = ["window_kind = ?", "observed_ms >= ?"]
-        params: list[object] = [window_kind, since]
+        clauses = ["window_kind = ?", "observed_ms >= ?", "quota_group = ?"]
+        params: list[object] = [window_kind, since, quota_group]
         for column, value in (("node_id", node_id), ("agent", agent), ("account_key", account_key)):
             if value is not None:
                 clauses.append(f"{column} = ?")
@@ -2384,7 +2386,7 @@ class UsageStore:
             clauses.append("observed_ms <= ?")
             params.append(until)
         sql = f"""
-            SELECT id, node_id, agent, account_key, window_kind, observed_ms, used_percent, resets_at_ms, source
+            SELECT id, node_id, agent, account_key, window_kind, observed_ms, used_percent, resets_at_ms, source, quota_group
             FROM quota_history
             WHERE {' AND '.join(clauses)}
             ORDER BY observed_ms DESC, id DESC
@@ -2417,7 +2419,7 @@ class UsageStore:
             params.append(node_id)
         clamped_limit = max(1, min(50_000, int(limit)))
         sql = f"""
-            SELECT id, node_id, agent, account_key, window_kind, observed_ms, used_percent, resets_at_ms, source
+            SELECT id, node_id, agent, account_key, window_kind, observed_ms, used_percent, resets_at_ms, source, quota_group
             FROM quota_history
             WHERE {' AND '.join(clauses)}
             ORDER BY observed_ms DESC, id DESC

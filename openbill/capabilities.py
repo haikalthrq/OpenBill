@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # Metric availability statuses
@@ -205,6 +206,28 @@ def resolve_quota_group(
         "billing_mode": bm,
         "quota_group": qg,
     }
+
+
+def normalize_antigravity_pool_key(group_name: str | None) -> str:
+    name = (group_name or "").strip()
+    if not name:
+        return ""
+    lowered = name.lower()
+    if "gemini" in lowered:
+        return "antigravity:gemini"
+    if "claude" in lowered or "gpt" in lowered:
+        return "antigravity:claude_gpt"
+    slug = re.sub(r"[^a-z0-9]+", "_", lowered).strip("_")
+    return f"antigravity:{slug}"
+
+
+def resolve_antigravity_event_pool(model: str | None, provider: str | None = None) -> str | None:
+    mod = (model or "").strip().lower()
+    if "gemini" in mod:
+        return "antigravity:gemini"
+    if any(token in mod for token in ("claude", "anthropic", "gpt", "openai")):
+        return "antigravity:claude_gpt"
+    return None
 
 
 def classify_cost_basis(billing_mode: str | None, cost_source: str | None) -> str:

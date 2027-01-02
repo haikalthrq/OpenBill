@@ -7,6 +7,8 @@ import math
 import re
 from typing import Any
 
+from openbill.capabilities import normalize_antigravity_pool_key, normalize_engine
+
 
 FIVE_HOUR_SEC = 5 * 3600
 WEEKLY_SEC = 7 * 86400
@@ -167,7 +169,34 @@ def extract_history_samples(
                 "used_percent": canonical_percent(used),
                 "resets_at_ms": resets_at_ms,
                 "source": source,
+                "quota_group": "",
             })
+        groups = p.get("groups")
+        if normalize_engine(agent) == "antigravity" and isinstance(groups, list):
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                quota_group = normalize_antigravity_pool_key(group.get("name"))
+                for field, window_kind in QUOTA_WINDOWS:
+                    win = group.get(field)
+                    if not isinstance(win, dict) or not win.get("available") or win.get("resetDue"):
+                        continue
+                    raw_resets = _parse_ms(win.get("resetsAt"))
+                    if raw_resets is not None and raw_resets <= observed_ms:
+                        continue
+                    resets_at_ms = _valid_ts_ms(raw_resets)
+                    used = _finite(win.get("usedPercent"))
+                    if used is None:
+                        remaining = _finite(win.get("remainingPercent"))
+                        if remaining is None:
+                            continue
+                        used = 100.0 - remaining
+                    samples.append({
+                        "node_id": node_id, "agent": agent, "account_key": account_key,
+                        "window_kind": window_kind, "observed_ms": observed_ms,
+                        "used_percent": canonical_percent(used), "resets_at_ms": resets_at_ms,
+                        "source": source, "quota_group": quota_group,
+                    })
     return samples
 
 

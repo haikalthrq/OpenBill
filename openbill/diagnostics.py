@@ -23,6 +23,7 @@ from openbill.capabilities import (
     classify_cost_basis,
     normalize_engine,
     resolve_quota_group,
+    resolve_antigravity_event_pool,
 )
 from openbill.pricing import lookup_rate
 
@@ -701,188 +702,84 @@ _EXPECTED_QUOTA_GROUP: dict[str, str] = {
 
 
 def analyze_quota_attribution(
-    events: list[dict[str, Any]],
-    quota_history: list[dict[str, Any]] | None,
-    *,
-    agent_filter: str = "all",
+    events: list[dict[str, Any]], quota_history: list[dict[str, Any]] | None, *, agent_filter: str = "all"
 ) -> dict[str, Any]:
-    """#6 Burn-rate quota attribution enforcing the strict 3-part epistemic rule."""
-    epistemic_note = (
-        "Atribusi kuota memisahkan delta pool terukur, estimasi pembagian berdasarkan aktivitas "
-        "lokal, dan porsi tak terjelaskan. Pada pool bersama atau lintas perangkat, atribusi tepat tidak mungkin."
-    )
+    """Estimate project attribution only within valid, measured quota intervals."""
+    note = ("Atribusi kuota memisahkan delta pool terukur, estimasi pembagian berdasarkan aktivitas "
+            "lokal, dan porsi tak terjelaskan. Pada pool bersama atau lintas perangkat, atribusi tepat tidak mungkin.")
     if not quota_history:
-        return {
-            "status": "no_data",
-            "windows": [],
-            "epistemicNote": epistemic_note,
-        }
-
-    grouped_history: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        return {"status": "no_data", "windows": [], "epistemicNote": note}
+    grouped: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in quota_history:
-        node_id = str(row.get("node_id") or "").strip()
-        raw_agent = str(row.get("agent") or "").strip().lower()
-        account_key = str(row.get("account_key") or "").strip()
-        window_kind = str(row.get("window_kind") or "").strip() or "unknown"
-        grouped_history[(node_id, raw_agent, account_key, window_kind)].append(row)
-
-    # Pre-resolve event raw agent and quota group once per event for matching
-    resolved_events: list[tuple[int, str, str, str, str, str, int]] = []
+        key = (str(row.get("node_id") or "").strip(), str(row.get("agent") or "").strip().lower(),
+               str(row.get("account_key") or "").strip(), str(row.get("window_kind") or "unknown").strip() or "unknown",
+               str(row.get("quota_group") or ""))
+        grouped[key].append(row)
+    pooled_antigravity = {key[:4] for key in grouped
+                          if key[4].startswith("antigravity:") and normalize_engine(key[1]) == "antigravity"}
+    grouped = {key: rows for key, rows in grouped.items()
+               if key[4] or not (normalize_engine(key[1]) == "antigravity" and key[:4] in pooled_antigravity)}
+    resolved = []
     for ev in events:
-        ts_ms = _safe_int(ev.get("ts_ms"))
-        ev_node = str(ev.get("node_id") or "").strip()
-        ev_raw_agent = str(ev.get("agent") or "").strip().lower()
-        qg = resolve_quota_group(
-            ev.get("agent"),
-            str(ev.get("provider") or ""),
-            str(ev.get("model") or ""),
-            str(ev.get("billing_mode") or "unknown"),
-        )["quota_group"]
-        _, _, _, output, prompt_total = _event_tokens(ev)
-        total_tokens = prompt_total + output
-        proj = _project_name(ev)
-        model = str(ev.get("model") or "").strip() or "unknown"
-        resolved_events.append((ts_ms, ev_node, ev_raw_agent, qg, proj, model, total_tokens))
-
-    af = (agent_filter or "all").strip().lower()
-    windows: list[dict[str, Any]] = []
-    for (node_id, raw_agent, account_key, window_kind), rows in sorted(grouped_history.items()):
-        pool_engine = normalize_engine(raw_agent)
-        expected_quota_group = _EXPECTED_QUOTA_GROUP.get(pool_engine, pool_engine)
+        _, _, _, output, prompt = _event_tokens(ev)
+        resolved.append((_safe_int(ev.get("ts_ms")), str(ev.get("node_id") or "").strip(),
+                         str(ev.get("agent") or "").strip().lower(),
+                         resolve_quota_group(ev.get("agent"), str(ev.get("provider") or ""), str(ev.get("model") or ""), str(ev.get("billing_mode") or "unknown"))["quota_group"],
+                         _project_name(ev), str(ev.get("model") or "").strip() or "unknown", prompt + output,
+                         str(ev.get("provider") or ""), classify_cost_basis(ev.get("billing_mode"), ev.get("cost_source"))))
+    af = (agent_filter or "all").strip().lower(); windows = []
+    for (node, agent, account, kind, quota_group), rows in sorted(grouped.items()):
+        engine = normalize_engine(agent); fallback_group = _EXPECTED_QUOTA_GROUP.get(engine, engine)
         rows.sort(key=lambda r: _safe_int(r.get("observed_ms")))
-        obs_times = [_safe_int(r.get("observed_ms")) for r in rows]
-        first_obs_ms = obs_times[0]
-        last_obs_ms = obs_times[-1]
-
-        measured_delta: float | None
-        if len(rows) < 2:
-            measured_delta = None
-        else:
-            delta_sum = 0.0
-            valid_pairs = 0
-            for prev, curr in zip(rows, rows[1:]):
-                prev_used = _safe_float(prev.get("used_percent"))
-                curr_used = _safe_float(curr.get("used_percent"))
-                if prev_used is None or curr_used is None:
-                    continue
-                prev_reset = prev.get("resets_at_ms")
-                curr_reset = curr.get("resets_at_ms")
-                if prev_reset is not None and curr_reset is not None:
-                    if abs(_safe_int(curr_reset) - _safe_int(prev_reset)) > _RESET_DRIFT_TOLERANCE_MS:
-                        continue
-                if curr_used < prev_used:
-                    continue
-                delta_sum += curr_used - prev_used
-                valid_pairs += 1
-            measured_delta = delta_sum if valid_pairs > 0 else None
-
-        matched: dict[tuple[str, str], dict[str, int]] = {}
-        total_matched_tokens = 0
-        total_matched_turns = 0
-        distinct_projects: set[str] = set()
-
-        for ts_ms, ev_node, ev_raw_agent, qg, proj, model, total_tokens in resolved_events:
-            if ts_ms < first_obs_ms or ts_ms > last_obs_ms:
-                continue
-            if node_id and ev_node and ev_node != node_id:
-                continue
-            if ev_raw_agent != raw_agent:
-                continue
-            if qg != expected_quota_group:
-                continue
-            key = (proj, model)
-            agg = matched.get(key)
-            if agg is None:
-                agg = {"turns": 0, "tokens": 0}
-                matched[key] = agg
-            agg["turns"] += 1
-            agg["tokens"] += total_tokens
-            total_matched_tokens += total_tokens
-            total_matched_turns += 1
-            distinct_projects.add(proj)
-
-        attribution_list: list[dict[str, Any]] = []
-        for (proj, model), agg in matched.items():
-            if total_matched_tokens > 0:
-                share = (agg["tokens"] / total_matched_tokens) * 100.0
-            elif total_matched_turns > 0:
-                share = (agg["turns"] / total_matched_turns) * 100.0
-            else:
-                share = 0.0
-            attribution_list.append(
-                {
-                    "projectName": proj,
-                    "model": model,
-                    "turns": agg["turns"],
-                    "tokens": agg["tokens"],
-                    "shareEstimatedPct": _finite_round(share, 2),
-                }
-            )
-        attribution_list.sort(key=lambda item: (item["tokens"], item["turns"]), reverse=True)
-        attribution_list = attribution_list[:_MAX_QUOTA_ATTRIBUTIONS]
-
-        if measured_delta is None:
-            confidence = "insufficient_samples"
-            unexplained = {
-                "status": "unmeasured",
-                "unexplainedPct": None,
-                "reason": "insufficient_quota_history_samples",
-            }
-        elif not matched:
-            confidence = "none"
-            if measured_delta > 0.0:
-                unexplained = {
-                    "status": "fully_unexplained",
-                    "unexplainedPct": _finite_round(measured_delta, 2),
-                    "reason": "no_matching_local_events",
-                }
-            else:
-                unexplained = {
-                    "status": "no_delta_no_events",
-                    "unexplainedPct": 0.0,
-                    "reason": "no_quota_delta_and_no_matching_events",
-                }
-        elif len(distinct_projects) == 1:
-            confidence = "single_local_project"
-            unexplained = {
-                "status": "single_local_project",
-                "unexplainedPct": None,
-                "reason": "single_local_project_observed_external_usage_unmeasured",
-            }
-        else:
-            confidence = "low_shared_pool_estimate"
-            unexplained = {
-                "status": "shared_pool_ambiguous",
-                "unexplainedPct": None,
-                "reason": "concurrent_shared_pool_cannot_be_exactly_attributed",
-            }
-
-        if af != "all" and raw_agent != af and pool_engine != af:
-            continue
-
-        windows.append(
-            {
-                "nodeId": node_id,
-                "agent": raw_agent,
-                "poolEngine": pool_engine,
-                "accountAlias": _hash_account_alias(account_key),
-                "windowKind": window_kind,
-                "sampleCount": len(rows),
-                "windowStartMs": first_obs_ms,
-                "windowEndMs": last_obs_ms,
-                "measuredPoolDeltaPct": _finite_round(measured_delta, 2) if measured_delta is not None else None,
-                "estimatedAttribution": attribution_list,
-                "attributionConfidence": confidence,
-                "unexplainedPortion": unexplained,
-            }
-        )
-
-    return {
-        "status": "ok" if windows else "no_data",
-        "windows": windows,
-        "epistemicNote": epistemic_note,
-    }
-
+        first, last = _safe_int(rows[0].get("observed_ms")), _safe_int(rows[-1].get("observed_ms"))
+        intervals = []
+        for prev, curr in zip(rows, rows[1:]):
+            pu, cu = _safe_float(prev.get("used_percent")), _safe_float(curr.get("used_percent"))
+            if pu is None or cu is None or cu < pu: continue
+            pr, cr = prev.get("resets_at_ms"), curr.get("resets_at_ms")
+            if pr is not None and cr is not None and abs(_safe_int(cr) - _safe_int(pr)) > _RESET_DRIFT_TOLERANCE_MS: continue
+            intervals.append((_safe_int(prev.get("observed_ms")), _safe_int(curr.get("observed_ms")), cu-pu))
+        measured = sum(x[2] for x in intervals) if intervals else None
+        projects: dict[tuple[str,str], dict[str,Any]] = {}; by_interval: dict[int,dict[tuple[str,str],int]] = defaultdict(dict); outside=0
+        for ts, enode, eagent, eg, project, model, tokens, provider, basis in resolved:
+            if not first <= ts <= last or enode != node or eagent != agent or basis == "api_billed": continue
+            if quota_group.startswith("antigravity:"):
+                if resolve_antigravity_event_pool(model, provider) != quota_group: continue
+            elif eg != fallback_group: continue
+            idx = next((i for i,(t0,t1,_) in enumerate(intervals) if (t0 <= ts <= t1 if i == 0 else t0 < ts <= t1)), None)
+            if idx is None: outside += tokens; continue
+            key=(project,model); agg=projects.setdefault(key,{"turns":0,"tokens":0,"delta":0.0}); agg["turns"]+=1; agg["tokens"]+=tokens
+            by_interval[idx][key]=by_interval[idx].get(key,0)+tokens
+        unexplained_delta=0.0; measured_tokens=0
+        for idx,(_,_,delta) in enumerate(intervals):
+            weights=by_interval.get(idx,{}); total=sum(weights.values())
+            measured_tokens += total
+            if delta <= 0: continue
+            if total <= 0: unexplained_delta += delta; continue
+            for key,tokens in weights.items(): projects[key]["delta"] += delta*tokens/total
+        attribution=[]
+        for (project,model),agg in projects.items():
+            if agg["delta"] <= 0: continue
+            attribution.append({"projectName":project,"model":model,"turns":agg["turns"],"tokens":agg["tokens"],
+                "shareEstimatedPct":_finite_round(agg["delta"]/measured*100 if measured and measured>0 else 0,2),"estimatedDeltaPct":_finite_round(agg["delta"],2)})
+        attribution.sort(key=lambda x:(x["tokens"],x["turns"]),reverse=True); attribution=attribution[:_MAX_QUOTA_ATTRIBUTIONS]
+        if measured is None: confidence,status,reason,unexp="insufficient_samples","unmeasured","insufficient_quota_history_samples",None
+        elif unexplained_delta>0: confidence,status,reason,unexp=("low_shared_pool_estimate" if attribution else "none"),("partially_unexplained" if attribution else "fully_unexplained"),"positive_pool_delta_without_interval_events",_finite_round(unexplained_delta,2)
+        elif attribution:
+            project_count = len({project for project, _model in projects})
+            confidence = "single_local_project" if project_count == 1 else "low_shared_pool_estimate"
+            status = "single_local_project" if project_count == 1 else "shared_pool_ambiguous"
+            reason, unexp = "activity_in_valid_snapshot_intervals", None
+        else: confidence,status,reason,unexp="none","no_delta_no_events","no_quota_delta_and_no_matching_events",0.0
+        if outside: reason += "; activity occurred in skipped/reset intervals outside measured pairs"
+        if af != "all" and agent != af and engine != af: continue
+        windows.append({"nodeId":node,"agent":agent,"poolEngine":engine,"accountAlias":_hash_account_alias(account),"windowKind":kind,
+            "quotaGroup":quota_group or fallback_group,"sampleCount":len(rows),"windowStartMs":first,"windowEndMs":last,
+            "measuredPoolDeltaPct":_finite_round(measured,2) if measured is not None else None,"estimatedAttribution":attribution,
+            "measuredIntervalTokens":measured_tokens,"outsideMeasuredIntervalTokens":outside,"unexplainedPoolDeltaPct":_finite_round(unexplained_delta,2),
+            "weightingBasis":"token_volume_within_valid_snapshot_intervals","attributionConfidence":confidence,
+            "unexplainedPortion":{"status":status,"unexplainedPct":unexp,"reason":reason}})
+    return {"status":"ok" if windows else "no_data","windows":windows,"epistemicNote":note}
 
 def analyze_descriptive_cohorts(
     events: list[dict[str, Any]],

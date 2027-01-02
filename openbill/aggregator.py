@@ -1012,7 +1012,7 @@ class HubAggregator:
 
     def _with_recent_burn(self, provider: dict[str, Any], *, merged: bool, now_ms: int) -> dict[str, Any]:
         out = dict(provider)
-        current = {s["window_kind"]: s for s in extract_history_samples([provider])}
+        current = {s["window_kind"]: s for s in extract_history_samples([provider]) if not s.get("quota_group")}
         for field, window_kind in QUOTA_WINDOWS:
             win = provider.get(field)
             if not isinstance(win, dict):
