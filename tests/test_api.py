@@ -241,5 +241,17 @@ class TestHubAndVpsCollector(unittest.TestCase):
                 vps_srv.store.close()
 
 
+    def test_web_app_js_has_no_undefined_jquery_dollar_calls(self) -> None:
+        import re
+
+        app_js = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(encoding="utf-8")
+        has_dollar_def = re.search(r"\b(?:function|const|let|var)\s+\$\s*[=(]", app_js) is not None
+        if not has_dollar_def:
+            self.assertIsNone(
+                re.search(r"(?<![\w$])\$\(", app_js),
+                "web/app.js must not call $(...) when $ is not defined",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

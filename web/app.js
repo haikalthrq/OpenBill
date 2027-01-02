@@ -855,7 +855,7 @@ function invalidateDiagnostics() {
   state.diagnosticsKey = null;
   state.latestDiagnosticsSeq = ++state.diagnosticsSeq;
   state.diagnosticsLoading = false;
-  const btn = $("#btn-diag-refresh");
+  const btn = document.getElementById("btn-diag-refresh");
   if (btn) btn.disabled = false;
 }
 
