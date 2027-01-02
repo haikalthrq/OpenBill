@@ -419,7 +419,7 @@ class TestCodexZstdRollouts(unittest.TestCase):
             os.chmod(cwd_zstd, 0o755)
             os.chmod(safe_zstd, 0o755)
 
-            with mock.patch.object(codex_parser.os, "name", "nt"), mock.patch.object(
+            with mock.patch.object(codex_parser, "_is_windows", return_value=True), mock.patch.object(
                 codex_parser.Path, "cwd", return_value=cwd
             ), mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", str(cwd), str(safe)])}):
                 with mock.patch("openbill.parsers.codex.shutil.which", return_value=str(safe_zstd)) as which_mock:

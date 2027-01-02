@@ -90,10 +90,14 @@ def _optional_zstandard_module() -> Any | None:
     return zstandard
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _resolve_zstd_cli() -> str | None:
     """Resolve `zstd` CLI to an absolute path, avoiding CWD hijack on Windows."""
     raw_path = os.environ.get("PATH", "")
-    if os.name == "nt":
+    if _is_windows():
         try:
             cwd_resolved = Path.cwd().resolve()
         except OSError:
@@ -117,7 +121,7 @@ def _resolve_zstd_cli() -> str | None:
     if not candidate:
         return None
     resolved = str(Path(candidate).resolve())
-    if os.name == "nt":
+    if _is_windows():
         try:
             cwd_resolved = Path.cwd().resolve()
             if Path(resolved).is_relative_to(cwd_resolved):
