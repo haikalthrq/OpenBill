@@ -57,7 +57,7 @@ const MODEL_WORDS = {
   openai: "OpenAI",
   oss: "OSS",
 };
-const EFFORT_LABELS = { xhigh: "xHigh", high: "High", medium: "Medium", low: "Low" };
+const EFFORT_LABELS = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" };
 
 function formatModelLabel(rawModel) {
   const raw = String(rawModel ?? "").trim();
@@ -2852,6 +2852,21 @@ function renderModelInsights(byModel, byProvider, availableModels) {
   renderModelDetail(ranked.find((m) => m.key === selectedKey), qualifiers);
 }
 
+const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+function effortRank(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  const idx = EFFORT_ORDER.indexOf(key);
+  return idx === -1 ? EFFORT_ORDER.length : idx;
+}
+
+function formatEffortLabel(raw) {
+  const text = String(raw || "").trim();
+  const key = text.toLowerCase();
+  if (own(EFFORT_LABELS, key)) return EFFORT_LABELS[key];
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : "Unknown";
+}
+
 function renderModelDetail(m, qualifiers) {
   const detail = document.getElementById("model-detail");
   detail.hidden = false;
@@ -2860,6 +2875,15 @@ function renderModelDetail(m, qualifiers) {
   const parts = COMPOSITION.map(([name, field, cls]) => ({ name, cls, tokens: nonNegative(own(m, field, 0)) }));
   const sum = parts.reduce((acc, p) => acc + p.tokens, 0);
   for (const p of parts) p.pct = sum > 0 ? (p.tokens / sum) * 100 : 0;
+  const efforts = asList(m.efforts)
+    .filter((effort) => effort && typeof effort === "object")
+    .slice()
+    .sort((a, b) => {
+      const ra = effortRank(a.effort);
+      const rb = effortRank(b.effort);
+      if (ra !== rb) return ra - rb;
+      return String(a.effort || "").toLowerCase().localeCompare(String(b.effort || "").toLowerCase());
+    });
   const unavailable = state.selectedModel && state.selectedModel !== m.key
     ? `<p class="quiet-note">${escapeHtml(modelText(state.selectedModel))} has no usage in this range.</p>`
     : "";
@@ -2886,15 +2910,66 @@ function renderModelDetail(m, qualifiers) {
     <p class="quiet-note">${escapeHtml(meta)}</p>
   `);
   swapHtml(document.getElementById("model-detail-body"), `
-    ${unavailable}
-    <table class="comp-table">
-      <caption class="sr-only">Token breakdown for ${escapeHtml(label.name)}</caption>
-      <thead><tr><th scope="col">Type</th><th scope="col">Tokens</th><th scope="col">Share</th></tr></thead>
-      <tbody>
-        ${parts.map((p) => `<tr><th scope="row"><span class="swatch comp-${p.cls}" aria-hidden="true"></span>${p.name}</th><td class="comp-tokens">${fmtExact(p.tokens)}</td><td class="comp-share">${fmtShare(p.pct)}</td></tr>`).join("")}
-      </tbody>
-      <tfoot><tr><th scope="row">Total</th><td class="comp-tokens">${fmtExact(sum)}</td><td class="comp-share">${sum > 0 ? "100%" : "0%"}</td></tr></tfoot>
-    </table>
+    <div class="model-detail-comp">
+      ${unavailable}
+      <table class="comp-table">
+        <caption class="sr-only">Token breakdown for ${escapeHtml(label.name)}</caption>
+        <thead><tr><th scope="col">Type</th><th scope="col">Tokens</th><th scope="col">Share</th></tr></thead>
+        <tbody>
+          ${parts.map((p) => `<tr><th scope="row"><span class="swatch comp-${p.cls}" aria-hidden="true"></span>${p.name}</th><td class="comp-tokens">${fmtExact(p.tokens)}</td><td class="comp-share">${fmtShare(p.pct)}</td></tr>`).join("")}
+        </tbody>
+        <tfoot><tr><th scope="row">Total</th><td class="comp-tokens">${fmtExact(sum)}</td><td class="comp-share">${sum > 0 ? "100%" : "0%"}</td></tr></tfoot>
+      </table>
+    </div>
+    ${efforts.length ? `
+      <section class="effort-breakdown" aria-labelledby="reasoning-effort-title">
+        <h4 id="reasoning-effort-title">Reasoning effort breakdown</h4>
+        <div class="effort-table-wrap">
+          <table class="effort-table">
+            <caption class="sr-only">Reasoning effort breakdown for ${escapeHtml(label.name)}</caption>
+            <thead>
+              <tr>
+                <th scope="col">Effort</th>
+                <th scope="col" class="num">Turns</th>
+                <th scope="col" class="num">Total</th>
+                <th scope="col" class="num">Input</th>
+                <th scope="col" class="num">Cache read</th>
+                <th scope="col" class="num">Cache write</th>
+                <th scope="col" class="num">Output</th>
+                <th scope="col" class="num">Reasoning</th>
+                <th scope="col" class="num">Est. value</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${efforts.map((effort) => {
+                const unpriced = nonNegative(effort.unpricedTurns);
+                const effortKey = String(effort.effort || "").trim().toLowerCase();
+                const pillClass = EFFORT_ORDER.includes(effortKey) ? effortKey : "custom";
+                return `
+                  <tr class="effort-row">
+                    <th scope="row" class="effort-cell-head">
+                      <span class="effort-pill effort-pill-${escapeHtml(pillClass)}">${escapeHtml(formatEffortLabel(effort.effort))}</span>
+                      <span class="effort-turns-mobile">${plural(effort.turns, "turn")}</span>
+                    </th>
+                    <td class="num effort-cell-turns" data-label="Turns">${fmtExact(nonNegative(effort.turns))}</td>
+                    <td class="num effort-cell-total" data-label="Total">${fmtExact(nonNegative(effort.totalTokens))}</td>
+                    <td class="num effort-stat effort-stat-in" data-label="Input">${fmtExact(nonNegative(effort.inputTokens))}</td>
+                    <td class="num effort-stat effort-stat-cread" data-label="Cache read">${fmtExact(nonNegative(effort.cacheReadTokens))}</td>
+                    <td class="num effort-stat effort-stat-cwrite" data-label="Cache write">${fmtExact(nonNegative(effort.cacheWriteTokens))}</td>
+                    <td class="num effort-stat effort-stat-out" data-label="Output">${fmtExact(nonNegative(effort.outputTokens))}</td>
+                    <td class="num effort-stat effort-stat-reason" data-label="Reasoning">${fmtExact(nonNegative(effort.reasoningTokens))}</td>
+                    <td class="num effort-cell-cost" data-label="Est. value">
+                      <span class="effort-cost-val">${fmtUsd(nonNegative(effort.costUsd))}</span>
+                      ${unpriced ? `<span class="effort-unpriced">${fmtExact(unpriced)} unpriced</span>` : ""}
+                    </td>
+                  </tr>
+                `;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    ` : ""}
   `);
 }
 

@@ -10,7 +10,7 @@ import stat
 from pathlib import Path
 from typing import Iterable
 
-from openbill.schema import SCHEMA_VERSION
+from openbill.schema import SCHEMA_VERSION, normalize_reasoning_effort
 
 
 _MAX_LOCAL_INT = 10**9              # 1B tokens/turn cap preventing 64-bit aggregate overflow
@@ -136,7 +136,7 @@ class UsageEvent:
     cost_source: str          # reported | estimated | free | unpriced
     billing_mode: str         # plan | api | local | unknown
     source_file: str
-    # v2 provenance & audit fields (defaults preserve full backward compatibility)
+    # Provenance and audit fields (defaults preserve backward compatibility)
     request_id: str = ""
     source_id: str = ""
     cache_write_5m_tokens: int = 0
@@ -145,6 +145,10 @@ class UsageEvent:
     schema_version: int = SCHEMA_VERSION
     data_quality_flags: str = ""
     rank_score: int = 0       # Internal observation completeness score for cross-file canonical selection
+    reasoning_effort: str = ""
+
+    def __post_init__(self) -> None:
+        self.reasoning_effort = normalize_reasoning_effort(self.reasoning_effort)
 
     @property
     def total_tokens(self) -> int:
@@ -154,6 +158,16 @@ class UsageEvent:
             + self.cache_write_tokens
             + self.output_tokens
         )
+
+
+def extract_reasoning_effort(obj: dict, *keys: str) -> str:
+    """Read the first nonblank native string field in precedence order."""
+    for key in keys:
+        if key in obj:
+            label = normalize_reasoning_effort(obj.get(key))
+            if label:
+                return label
+    return ""
 
 
 def join_quality_flags(flags: Iterable[str]) -> str:

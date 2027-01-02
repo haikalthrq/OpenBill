@@ -525,7 +525,7 @@ def _compute_deltas(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
 
 
 def _execute_reindex_on_db(db_path: Path, cfg: OpenBillConfig) -> dict[str, Any]:
-    """Open `db_path` with `UsageStore` (running idempotent v2 migration) and sync all local sources."""
+    """Open `db_path` with `UsageStore` (running idempotent schema migration) and sync all local sources."""
     pricing_tag = f"{PRICING_VERSION}:{custom_pricing_fingerprint(cfg.custom_pricing)}"
     store = UsageStore(db_path)
     try:

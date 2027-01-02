@@ -6,11 +6,16 @@ Only session rollouts are read from a profile; `auth.json` and other credential 
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import shutil
+import subprocess
+import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, TextIO
 
 from openbill.config import OpenBillConfig
 from openbill.parsers.antigravity import (
@@ -30,6 +35,7 @@ from openbill.parsers.base import (
     parse_timestamp_ms_info,
     safe_int,
     safe_path_status,
+    normalize_reasoning_effort,
     safe_walk_suffix,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
@@ -40,6 +46,214 @@ from openbill.storage import UsageStore
 _COUNTER_KEYS = ("input", "cached", "cache_write", "output", "reasoning", "total")
 _SESSION_SUBDIRS = ("sessions", "archived_sessions")
 _PROFILE_MARKERS = (*_SESSION_SUBDIRS, "log", "config.toml", "auth.json", "history.jsonl", "version.json")
+
+
+_MISSING_ZSTD_WARNED = False
+
+
+def _codex_reasoning_effort(payload: dict[str, Any]) -> str:
+    collaboration = payload.get("collaboration_mode")
+    settings = collaboration.get("settings") if isinstance(collaboration, dict) else None
+    candidates = (
+        payload.get("effort"),
+        payload.get("reasoning_effort"),
+        settings.get("reasoning_effort") if isinstance(settings, dict) else None,
+    )
+    for candidate in candidates:
+        effort = normalize_reasoning_effort(candidate)
+        if effort:
+            return effort
+    return ""
+
+
+def _rollout_stem(path: Path) -> str:
+    if path.name.endswith(".jsonl.zst"):
+        return path.name[:-len(".jsonl.zst")]
+    if path.name.endswith(".jsonl"):
+        return path.name[:-len(".jsonl")]
+    return path.stem
+
+
+def _stdlib_zstd_module() -> Any | None:
+    try:
+        from compression import zstd
+    except ImportError:
+        return None
+    return zstd
+
+
+def _optional_zstandard_module() -> Any | None:
+    try:
+        import zstandard
+    except ImportError:
+        return None
+    return zstandard
+
+
+def _resolve_zstd_cli() -> str | None:
+    """Resolve `zstd` CLI to an absolute path, avoiding CWD hijack on Windows."""
+    raw_path = os.environ.get("PATH", "")
+    if os.name == "nt":
+        try:
+            cwd_resolved = Path.cwd().resolve()
+        except OSError:
+            cwd_resolved = None
+        safe_entries: list[str] = []
+        for entry in raw_path.split(os.pathsep):
+            if not entry:
+                continue
+            try:
+                entry_resolved = Path(entry).resolve()
+            except OSError:
+                continue
+            if cwd_resolved is not None and (
+                entry_resolved == cwd_resolved or entry_resolved.is_relative_to(cwd_resolved)
+            ):
+                continue
+            safe_entries.append(entry)
+        candidate = shutil.which("zstd", path=os.pathsep.join(safe_entries))
+    else:
+        candidate = shutil.which("zstd")
+    if not candidate:
+        return None
+    resolved = str(Path(candidate).resolve())
+    if os.name == "nt":
+        try:
+            cwd_resolved = Path.cwd().resolve()
+            if Path(resolved).is_relative_to(cwd_resolved):
+                return None
+        except OSError:
+            pass
+    return resolved
+
+
+class _ValidatedZstdReader(io.RawIOBase):
+    """Stream optional zstandard output frame-by-frame and reject incomplete frames at compressed EOF."""
+
+    def __init__(self, source: Any, decompressor: Any, zstd_error: Any = ()) -> None:
+        self._source = source
+        self._decompressor = decompressor
+        self._zstd_error = zstd_error
+        self._decoder: Any | None = None
+        self._output = bytearray()
+        self._source_eof = False
+        self._bytes_read = 0
+        self._frame_open = False
+
+    def readable(self) -> bool:
+        return True
+
+    def _feed_bytes(self, data: bytes) -> None:
+        pending = data
+        while pending:
+            try:
+                if self._decoder is None:
+                    self._decoder = self._decompressor.decompressobj()
+                    self._frame_open = True
+                out = self._decoder.decompress(pending)
+            except Exception as exc:
+                if self._zstd_error and isinstance(exc, self._zstd_error):
+                    raise OSError(f"zstd_decompression_failed: {exc}") from exc
+                raise
+            if out:
+                self._output.extend(out)
+            if bool(getattr(self._decoder, "eof", False)):
+                unused = getattr(self._decoder, "unused_data", b"") or b""
+                self._decoder = None
+                self._frame_open = False
+                pending = unused
+            else:
+                break
+
+    def readinto(self, target: Any) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed zstd reader")
+        while not self._output:
+            if self._source_eof:
+                return 0
+            chunk = self._source.read(131075)
+            if not chunk:
+                self._source_eof = True
+                if self._bytes_read > 0 and self._frame_open:
+                    raise OSError("truncated_zstd_stream")
+                return 0
+            self._bytes_read += len(chunk)
+            self._feed_bytes(chunk)
+        view = memoryview(target)
+        size = min(len(view), len(self._output))
+        view[:size] = self._output[:size]
+        del self._output[:size]
+        return size
+
+
+@contextmanager
+def _open_codex_text(path: Path, profile_home: Path | None = None) -> Iterator[TextIO]:
+    """Open plain or Zstandard Codex JSONL while retaining profile file-handle guards."""
+    if not path.name.endswith(".jsonl.zst"):
+        opener = open_profile_file(path, profile_home) if profile_home else path.open("r", encoding="utf-8", errors="replace")
+        with opener as text_stream:
+            yield text_stream
+        return
+
+    source = open_profile_file(path, profile_home, binary=True) if profile_home else path.open("rb")
+    try:
+        std_zstd = _stdlib_zstd_module()
+        if std_zstd is not None:
+            try:
+                with std_zstd.open(source, "rt", encoding="utf-8", errors="replace") as text_stream:
+                    yield text_stream
+            except OSError:
+                raise
+            except Exception as exc:
+                raise OSError(f"zstd_decompression_failed: {path}") from exc
+            return
+
+        zstandard = _optional_zstandard_module()
+        if zstandard is not None:
+            try:
+                decompressor = zstandard.ZstdDecompressor()
+                zstd_error = getattr(zstandard, "ZstdError", ())
+                reader = io.BufferedReader(_ValidatedZstdReader(source, decompressor, zstd_error))
+                with io.TextIOWrapper(reader, encoding="utf-8", errors="replace") as text_stream:
+                    yield text_stream
+            except OSError:
+                raise
+            except Exception as exc:
+                raise OSError(f"zstd_decompression_failed: {path}") from exc
+            return
+
+        zstd_cli = _resolve_zstd_cli()
+        if zstd_cli is None:
+            global _MISSING_ZSTD_WARNED
+            if not _MISSING_ZSTD_WARNED:
+                _MISSING_ZSTD_WARNED = True
+                print(
+                    "openbill: warning: no zstd backend available (compression.zstd, zstandard, or zstd CLI); "
+                    "cannot read .jsonl.zst rollouts.",
+                    file=sys.stderr,
+                )
+            raise OSError(f"zstd_backend_unavailable: {path}")
+
+        proc = subprocess.Popen(
+            [zstd_cli, "-dc"], stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+        assert proc.stdout is not None
+        text_stream = io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace")
+        consumed = False
+        try:
+            yield text_stream
+            consumed = True
+        finally:
+            text_stream.close()
+            if consumed:
+                return_code = proc.wait()
+                if return_code != 0:
+                    raise OSError(f"zstd_decompression_failed: {path}")
+            else:
+                proc.terminate()
+                proc.wait()
+    finally:
+        source.close()
 
 
 def codex_home_dir() -> Path:
@@ -212,7 +426,7 @@ def parse_codex_file(
     - Consecutive identical `(raw_ts_ms, last_token_usage)` repeats -> skipped without suppressing
       distinct requests at different timestamps that happen to share identical token counts.
     """
-    canonical_session_id = path.stem
+    canonical_session_id = _rollout_stem(path)
     source_file = str(path)
     pricing_tag = f"{PRICING_VERSION}:{custom_pricing_fingerprint(custom_pricing)}"
     cwd = ""
@@ -220,6 +434,7 @@ def parse_codex_file(
     provider = "openai"
     current_service_tier: str | None = None
     current_speed: str | None = None
+    current_effort = ""
     turn_seq = 0
     billable_seq = 0
 
@@ -235,10 +450,7 @@ def parse_codex_file(
     has_seen_session_meta = False
 
     try:
-        opener = (
-            open_profile_file(path, profile_home) if profile_home else path.open("r", encoding="utf-8", errors="replace")
-        )
-        with opener as fh:
+        with _open_codex_text(path, profile_home) as fh:
             for idx, raw_line in enumerate(fh):
                 line = raw_line.strip()
                 if not line:
@@ -280,6 +492,7 @@ def parse_codex_file(
                     prev_last_sig = None
                     current_service_tier = None
                     current_speed = None
+                    current_effort = _codex_reasoning_effort(payload)
                     meta_id = str(payload.get("id") or "").strip()
                     if meta_id:
                         if has_seen_session_meta and meta_id != canonical_session_id:
@@ -300,6 +513,7 @@ def parse_codex_file(
                 elif rec_type == "turn_context":
                     turn_seq += 1
                     prev_last_sig = None  # New logical turn: never suppress identical counters across turns!
+                    current_effort = _codex_reasoning_effort(payload)
                     if isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
                         cwd = payload["cwd"].strip()
                     if isinstance(payload.get("model"), str) and payload["model"].strip():
@@ -475,7 +689,8 @@ def parse_codex_file(
                             billing_mode=billing_mode,
                             source_file=source_file,
                             request_id=f"{canonical_session_id}:t{billable_seq}",
-                            source_id=f"{path.stem}:t{billable_seq}",
+                            source_id=f"{_rollout_stem(path)}:t{billable_seq}",
+                            reasoning_effort=current_effort,
                             pricing_version=pricing_tag,
                             schema_version=SCHEMA_VERSION,
                             data_quality_flags=join_quality_flags(flags),
@@ -537,8 +752,10 @@ def _sync_session_dirs(
     now_ms = int(time.time() * 1000)
 
     for dir_tag, root in roots:
-        paths, ok = safe_walk_suffix(root, ".jsonl")
-        if not ok:
+        paths_jsonl, ok_jsonl = safe_walk_suffix(root, ".jsonl")
+        paths_zst, ok_zst = safe_walk_suffix(root, ".jsonl.zst")
+        paths = sorted(set(paths_jsonl) | set(paths_zst))
+        if not (ok_jsonl and ok_zst):
             scan_complete = False
         for path in paths:
             if profile_home:

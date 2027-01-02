@@ -7,7 +7,22 @@ import os
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+def normalize_reasoning_effort(value: object) -> str:
+    """Normalize a native effort label without guessing from token counts."""
+    if not isinstance(value, str):
+        return ""
+    label = value.strip().lower()
+    if not label:
+        return ""
+    label = "-".join(label.replace("_", "-").split())
+    if label == "extra-high":
+        return "xhigh"
+    if label.startswith("tiered-"):
+        label = label[len("tiered-"):]
+    return label
 
 
 def sqlite_ro_uri(path: str | Path, *, immutable: bool = False) -> str:

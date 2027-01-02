@@ -14,7 +14,7 @@ import stat
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
 from openbill.config import AGENT_LABELS, OpenBillConfig
 from openbill.parsers.base import (
@@ -26,6 +26,7 @@ from openbill.parsers.base import (
     safe_int,
     safe_list_antigravity_transcripts,
     safe_path_status,
+    normalize_reasoning_effort,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import infer_project_from_paths
@@ -114,7 +115,7 @@ def is_contained(path: Path, root: Path) -> bool:
     return is_contained_checked(path, root) == "inside"
 
 
-def open_profile_file(path: Path, profile_home: Path) -> TextIO:
+def open_profile_file(path: Path, profile_home: Path, *, binary: bool = False) -> TextIO | BinaryIO:
     """Open a profile file for reading; raise OSError if it is a symlink, hard link, or leaves the profile."""
     try:
         root = profile_home.parent.resolve()
@@ -151,7 +152,7 @@ def open_profile_file(path: Path, profile_home: Path) -> TextIO:
             now = path.resolve()
             if not now.is_relative_to(home) or not os.path.samestat(opened, now.stat()):
                 raise OSError(f"file changed while opening: {path}")
-        return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+        return os.fdopen(fd, "rb") if binary else os.fdopen(fd, "r", encoding="utf-8", errors="replace")
     except BaseException:
         os.close(fd)
         raise
@@ -567,6 +568,8 @@ def parse_antigravity_transcript(
     for idx, step_pos, step_prefix_hash, obj in raw_turns:
         flags: list[str] = []
         raw_model = str(obj.get("model") or "").strip()
+        effort_match = re.search(r"-(?:tiered-)?(low|medium|high|xhigh|max)$", raw_model, re.IGNORECASE)
+        reasoning_effort = normalize_reasoning_effort(effort_match.group(1)) if effort_match else ""
         if not raw_model:
             model = "antigravity"
         elif raw_model.startswith("MODEL_PLACEHOLDER"):
@@ -637,6 +640,7 @@ def parse_antigravity_transcript(
                 source_file=source_file,
                 request_id=f"{session_id}:{step_id}",
                 source_id=f"{session_id}:{step_id}:{idx}",
+                reasoning_effort=reasoning_effort,
                 pricing_version=pricing_tag,
                 schema_version=SCHEMA_VERSION,
                 data_quality_flags=join_quality_flags(flags),

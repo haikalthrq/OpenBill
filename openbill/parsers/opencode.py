@@ -20,6 +20,7 @@ from openbill.parsers.base import (
     safe_cost_usd,
     safe_int,
     safe_path_status,
+    extract_reasoning_effort,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import normalize_project
@@ -388,6 +389,7 @@ def parse_opencode_db(
                 source_file=source_file,
                 request_id=msg_id,
                 source_id=f"{sess_id}:{msg_id}",
+                reasoning_effort=extract_reasoning_effort(d, "variant", "reasoningEffort", "effort"),
                 pricing_version=pricing_tag,
                 schema_version=SCHEMA_VERSION,
                 data_quality_flags=join_quality_flags(flags),

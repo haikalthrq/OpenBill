@@ -22,7 +22,7 @@ from openbill.pacing import (
     canonical_percent,
     is_utf8_text,
 )
-from openbill.schema import SCHEMA_VERSION
+from openbill.schema import SCHEMA_VERSION, normalize_reasoning_effort
 
 if TYPE_CHECKING:
     from openbill.parsers.base import UsageEvent
@@ -37,6 +37,7 @@ _CANONICAL_EXPORT_COLS = (
     "agent",
     "provider",
     "model",
+    "reasoning_effort",
     "project_key",
     "project_name",
     "session_id",
@@ -97,6 +98,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     cache_write_tokens    INTEGER NOT NULL,
     output_tokens         INTEGER NOT NULL,
     reasoning_tokens      INTEGER NOT NULL,
+    reasoning_effort      TEXT NOT NULL DEFAULT '',
     cost_usd              REAL,
     cost_source           TEXT NOT NULL,
     billing_mode          TEXT NOT NULL,
@@ -132,6 +134,7 @@ CREATE TABLE IF NOT EXISTS usage_event_observations (
     cache_write_tokens    INTEGER NOT NULL,
     output_tokens         INTEGER NOT NULL,
     reasoning_tokens      INTEGER NOT NULL,
+    reasoning_effort      TEXT NOT NULL DEFAULT '',
     cost_usd              REAL,
     cost_source           TEXT NOT NULL,
     billing_mode          TEXT NOT NULL,
@@ -199,6 +202,7 @@ CREATE TABLE IF NOT EXISTS pushed_events (
     cache_write_tokens    INTEGER NOT NULL,
     output_tokens         INTEGER NOT NULL,
     reasoning_tokens      INTEGER NOT NULL,
+    reasoning_effort      TEXT NOT NULL DEFAULT '',
     cost_usd              REAL,
     cost_source           TEXT NOT NULL,
     billing_mode          TEXT NOT NULL,
@@ -232,6 +236,7 @@ CREATE TABLE IF NOT EXISTS pushed_events_stage (
     cache_write_tokens    INTEGER NOT NULL,
     output_tokens         INTEGER NOT NULL,
     reasoning_tokens      INTEGER NOT NULL,
+    reasoning_effort      TEXT NOT NULL DEFAULT '',
     cost_usd              REAL,
     cost_source           TEXT NOT NULL,
     billing_mode          TEXT NOT NULL,
@@ -265,6 +270,7 @@ CREATE TABLE IF NOT EXISTS pushed_event_observations (
     cache_write_tokens    INTEGER NOT NULL,
     output_tokens         INTEGER NOT NULL,
     reasoning_tokens      INTEGER NOT NULL,
+    reasoning_effort      TEXT NOT NULL DEFAULT '',
     cost_usd              REAL,
     cost_source           TEXT NOT NULL,
     billing_mode          TEXT NOT NULL,
@@ -435,6 +441,7 @@ def _event_to_obs_tuple(e: UsageEvent) -> tuple[Any, ...]:
         e.billing_mode,
         e.request_id or "",
         e.source_id or "",
+        normalize_reasoning_effort(e.reasoning_effort),
         max(0, int(e.cache_write_5m_tokens)),
         max(0, int(e.cache_write_1h_tokens)),
         e.pricing_version or "",
@@ -488,6 +495,7 @@ def _validate_pushed_event(node_id: str, e: Any) -> tuple[Any, ...] | None:
         str(e.get("billing_mode") or "plan"),
         str(e.get("request_id") or ""),
         str(e.get("source_id") or ""),
+        normalize_reasoning_effort(e.get("reasoning_effort")),
         cw5_tok,
         cw1h_tok,
         str(e.get("pricing_version") or ""),
@@ -597,6 +605,16 @@ class UsageStore:
         _add_missing_columns(self._conn, "usage_events", v2_event_cols)
         _add_missing_columns(self._conn, "pushed_events", v2_event_cols)
 
+        effort_col = (("reasoning_effort", "TEXT NOT NULL DEFAULT ''"),)
+        for table in (
+            "usage_events",
+            "usage_event_observations",
+            "pushed_events",
+            "pushed_events_stage",
+            "pushed_event_observations",
+        ):
+            _add_missing_columns(self._conn, table, effort_col)
+
         # Backfill observations table from legacy usage_events on first upgrade so file
         # pruning and cross-file deduplication immediately behave consistently.
         obs_count = self._conn.execute("SELECT COUNT(*) FROM usage_event_observations").fetchone()[0]
@@ -609,7 +627,7 @@ class UsageStore:
                         source_file, event_id, agent, provider, model, project_key, project_name,
                         project_path, session_id, ts_ms, input_tokens, cache_read_tokens,
                         cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_source,
-                        billing_mode, request_id, source_id, cache_write_5m_tokens,
+                        billing_mode, request_id, source_id, reasoning_effort, cache_write_5m_tokens,
                         cache_write_1h_tokens, pricing_version, schema_version,
                         data_quality_flags, rank_score
                     )
@@ -617,7 +635,7 @@ class UsageStore:
                         source_file, event_id, agent, provider, model, project_key, project_name,
                         project_path, session_id, ts_ms, input_tokens, cache_read_tokens,
                         cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_source,
-                        billing_mode, request_id, source_id, cache_write_5m_tokens,
+                        billing_mode, request_id, source_id, reasoning_effort, cache_write_5m_tokens,
                         cache_write_1h_tokens, pricing_version, schema_version,
                         data_quality_flags, output_tokens
                     FROM usage_events
@@ -808,7 +826,7 @@ class UsageStore:
                     source_file, event_id, agent, provider, model, project_key, project_name,
                     project_path, session_id, ts_ms, input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_source,
-                    billing_mode, request_id, source_id, cache_write_5m_tokens,
+                    billing_mode, request_id, source_id, reasoning_effort, cache_write_5m_tokens,
                     cache_write_1h_tokens, pricing_version, schema_version,
                     data_quality_flags, rank_score
                 FROM usage_event_observations
@@ -850,13 +868,13 @@ class UsageStore:
                 cur.executemany(
                     """
                     INSERT OR REPLACE INTO usage_events (
-                        event_id, agent, provider, model, project_key, project_name, project_path,
+                        event_id, agent, provider, model, reasoning_effort, project_key, project_name, project_path,
                         session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
                         output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode,
                         source_file, request_id, source_id, cache_write_5m_tokens,
                         cache_write_1h_tokens, pricing_version, schema_version,
                         data_quality_flags, observation_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -864,6 +882,7 @@ class UsageStore:
                             w["agent"],
                             w["provider"],
                             w["model"],
+                            w["reasoning_effort"],
                             w["project_key"],
                             w["project_name"],
                             w["project_path"],
@@ -938,10 +957,10 @@ class UsageStore:
                     source_file, event_id, agent, provider, model, project_key, project_name,
                     project_path, session_id, ts_ms, input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_source,
-                    billing_mode, request_id, source_id, cache_write_5m_tokens,
+                    billing_mode, request_id, source_id, reasoning_effort, cache_write_5m_tokens,
                     cache_write_1h_tokens, pricing_version, schema_version,
                     data_quality_flags, rank_score
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 obs_rows,
             )
@@ -1362,7 +1381,7 @@ class UsageStore:
                     source_file, event_id, agent, provider, model, project_key, project_name,
                     session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
                     output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode,
-                    request_id, source_id, cache_write_5m_tokens, cache_write_1h_tokens,
+                    request_id, source_id, reasoning_effort, cache_write_5m_tokens, cache_write_1h_tokens,
                     pricing_version, schema_version, data_quality_flags, rank_score
                 FROM pushed_event_observations
                 WHERE node_id = ? AND event_id IN ({placeholders})
@@ -1406,12 +1425,12 @@ class UsageStore:
                 cur.executemany(
                     """
                     INSERT OR REPLACE INTO pushed_events (
-                        node_id, event_id, agent, provider, model, project_key, project_name,
+                        node_id, event_id, agent, provider, model, reasoning_effort, project_key, project_name,
                         session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
                         output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode,
                         request_id, source_id, cache_write_5m_tokens, cache_write_1h_tokens,
                         pricing_version, schema_version, data_quality_flags, observation_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -1420,6 +1439,7 @@ class UsageStore:
                             w["agent"],
                             w["provider"],
                             w["model"],
+                            w["reasoning_effort"],
                             w["project_key"],
                             w["project_name"],
                             w["session_id"],
@@ -1493,10 +1513,10 @@ class UsageStore:
                             node_id, source_file, event_id, agent, provider, model, project_key,
                             project_name, session_id, ts_ms, input_tokens, cache_read_tokens,
                             cache_write_tokens, output_tokens, reasoning_tokens, cost_usd,
-                            cost_source, billing_mode, request_id, source_id,
+                            cost_source, billing_mode, request_id, source_id, reasoning_effort,
                             cache_write_5m_tokens, cache_write_1h_tokens, pricing_version,
                             schema_version, data_quality_flags, rank_score
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         [
                             (
@@ -1520,6 +1540,7 @@ class UsageStore:
                                 str(ev.get("billing_mode") or "plan"),
                                 str(ev.get("request_id") or ""),
                                 str(ev.get("source_id") or ""),
+                                normalize_reasoning_effort(ev.get("reasoning_effort")),
                                 max(0, int(ev.get("cache_write_5m_tokens") or 0)),
                                 max(0, int(ev.get("cache_write_1h_tokens") or 0)),
                                 str(ev.get("pricing_version") or ""),
@@ -1754,10 +1775,10 @@ class UsageStore:
                             node_id, batch_id, event_id, agent, provider, model, project_key,
                             project_name, session_id, ts_ms, input_tokens, cache_read_tokens,
                             cache_write_tokens, output_tokens, reasoning_tokens, cost_usd,
-                            cost_source, billing_mode, request_id, source_id,
+                            cost_source, billing_mode, request_id, source_id, reasoning_effort,
                             cache_write_5m_tokens, cache_write_1h_tokens, pricing_version,
                             schema_version, data_quality_flags, observation_count, staged_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         [(r[0], replace_batch_id, *r[1:], pushed_ms) for r in rows],
                     )
@@ -1778,14 +1799,14 @@ class UsageStore:
                     cur.execute(
                         """
                         INSERT OR REPLACE INTO pushed_events (
-                            node_id, event_id, agent, provider, model, project_key, project_name,
+                            node_id, event_id, agent, provider, model, reasoning_effort, project_key, project_name,
                             session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
                             output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode,
                             request_id, source_id, cache_write_5m_tokens, cache_write_1h_tokens,
                             pricing_version, schema_version, data_quality_flags, observation_count
                         )
                         SELECT
-                            node_id, event_id, agent, provider, model, project_key, project_name,
+                            node_id, event_id, agent, provider, model, reasoning_effort, project_key, project_name,
                             session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
                             output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode,
                             request_id, source_id, cache_write_5m_tokens, cache_write_1h_tokens,
@@ -1880,9 +1901,9 @@ class UsageStore:
                             node_id, event_id, agent, provider, model, project_key, project_name,
                             session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
                             output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode,
-                            request_id, source_id, cache_write_5m_tokens, cache_write_1h_tokens,
+                            request_id, source_id, reasoning_effort, cache_write_5m_tokens, cache_write_1h_tokens,
                             pricing_version, schema_version, data_quality_flags, observation_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         rows,
                     )
@@ -1992,7 +2013,7 @@ class UsageStore:
                    e.event_id, e.agent, e.provider, e.model, e.project_key, e.project_name,
                    '' AS project_path, e.session_id, e.ts_ms,
                    e.input_tokens, e.cache_read_tokens, e.cache_write_tokens,
-                   e.output_tokens, e.reasoning_tokens, e.cost_usd, e.cost_source, e.billing_mode,
+                   e.output_tokens, e.reasoning_tokens, e.reasoning_effort, e.cost_usd, e.cost_source, e.billing_mode,
                    e.request_id, e.source_id, e.cache_write_5m_tokens, e.cache_write_1h_tokens,
                    e.pricing_version, e.schema_version, e.data_quality_flags, e.observation_count
             FROM pushed_events e
@@ -2158,7 +2179,7 @@ class UsageStore:
         sql = f"""
             SELECT event_id, agent, provider, model, project_key, project_name, project_path,
                    session_id, ts_ms, input_tokens, cache_read_tokens, cache_write_tokens,
-                   output_tokens, reasoning_tokens, cost_usd, cost_source, billing_mode,
+                   output_tokens, reasoning_tokens, reasoning_effort, cost_usd, cost_source, billing_mode,
                    request_id, source_id, cache_write_5m_tokens, cache_write_1h_tokens,
                    pricing_version, schema_version, data_quality_flags, observation_count
             FROM usage_events

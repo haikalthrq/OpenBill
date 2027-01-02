@@ -1042,7 +1042,7 @@ class HubAggregator:
         tz_offset_min: int = 0,
         tz_name: str | None = None,
     ) -> str:
-        """Build CSV v2 using the exact same bounds and `select_events` pipeline as `build_dashboard`."""
+        """Build the usage CSV using the exact same bounds and `select_events` pipeline as `build_dashboard`."""
         now_ms = int(time.time() * 1000)
         since_ms, until_ms = range_bounds_ms(
             rng if rng in RANGE_DAYS else "30d",
@@ -1072,6 +1072,7 @@ class HubAggregator:
             "agent",
             "provider",
             "model",
+            "reasoning_effort",
             "project",
             "input_tokens",
             "cache_read_tokens",
@@ -1103,6 +1104,7 @@ class HubAggregator:
                 e["agent"],
                 e["provider"],
                 e["model"],
+                e.get("reasoning_effort", ""),
                 e["project_name"],
                 e["input_tokens"],
                 e["cache_read_tokens"],
@@ -1264,6 +1266,8 @@ def _aggregate_groups(events: list[dict[str, Any]], group_by: str, since_ms: int
                 "planEquivalentUsd": 0.0,
                 "lastSeenMs": 0,
             }
+            if group_by == "model":
+                row["efforts"] = {}
             buckets[key] = row
             if group_by != "model":
                 model_usage_by_bucket[key] = {}
@@ -1280,6 +1284,34 @@ def _aggregate_groups(events: list[dict[str, Any]], group_by: str, since_ms: int
         row["outputTokens"] += e["output_tokens"]
         row["reasoningTokens"] += e["reasoning_tokens"]
         row["totalTokens"] += tok
+        effort = str(e.get("reasoning_effort") or "").strip().lower()
+        if group_by == "model" and effort:
+            effort_row = row["efforts"].get(effort)
+            if effort_row is None:
+                effort_row = {
+                    "effort": effort,
+                    "turns": 0,
+                    "totalTokens": 0,
+                    "inputTokens": 0,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "outputTokens": 0,
+                    "reasoningTokens": 0,
+                    "costUsd": 0.0,
+                    "unpricedTurns": 0,
+                }
+                row["efforts"][effort] = effort_row
+            effort_row["turns"] += 1
+            effort_row["totalTokens"] += tok
+            effort_row["inputTokens"] += e["input_tokens"]
+            effort_row["cacheReadTokens"] += e["cache_read_tokens"]
+            effort_row["cacheWriteTokens"] += e["cache_write_tokens"]
+            effort_row["outputTokens"] += e["output_tokens"]
+            effort_row["reasoningTokens"] += e["reasoning_tokens"]
+            if e.get("cost_usd") is None:
+                effort_row["unpricedTurns"] += 1
+            else:
+                effort_row["costUsd"] += float(e["cost_usd"])
         if group_by != "model":
             m_name = str(e.get("model") or "").strip()
             if m_name and m_name != "unknown":
@@ -1321,6 +1353,19 @@ def _aggregate_groups(events: list[dict[str, Any]], group_by: str, since_ms: int
         row["costUsd"] = round(row["costUsd"], 4)
         row["billedCostUsd"] = round(row["billedCostUsd"], 4)
         row["planEquivalentUsd"] = round(row["planEquivalentUsd"], 4)
+        if group_by == "model":
+            effort_order = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+            effort_rank = {name: idx for idx, name in enumerate(effort_order)}
+            row["efforts"] = [
+                {**effort_row, "costUsd": round(effort_row["costUsd"], 4)}
+                for _, effort_row in sorted(
+                    row["efforts"].items(),
+                    key=lambda kv: (
+                        effort_rank.get(str(kv[0]).strip().lower(), len(effort_rank)),
+                        str(kv[0]).strip().lower(),
+                    ),
+                )
+            ]
         row["agents"] = sorted(row["agents"])
         row["nodes"] = sorted(row["nodes"])
         if group_by != "model":

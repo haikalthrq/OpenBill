@@ -20,6 +20,7 @@ from openbill.parsers.base import (
     safe_int,
     safe_path_status,
     safe_walk_suffix,
+    normalize_reasoning_effort,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import normalize_project
@@ -144,6 +145,13 @@ def parse_claude_file(
         msg = obj["message"]
         usage = msg["usage"]
         model = str(msg.get("model") or "unknown").strip()
+        output_config = msg.get("output_config") if isinstance(msg.get("output_config"), dict) else {}
+        reasoning_effort = ""
+        for candidate in (obj.get("perTurnEffort"), obj.get("effort"), output_config.get("effort")):
+            normalized = normalize_reasoning_effort(candidate)
+            if normalized:
+                reasoning_effort = normalized
+                break
         if model == "<synthetic>":
             continue
 
@@ -255,6 +263,7 @@ def parse_claude_file(
                 source_file=source_file,
                 request_id=raw_req_id or (msg_key if id_kind != "line" else ""),
                 source_id=f"{session_id}:{msg_key}",
+                reasoning_effort=reasoning_effort,
                 cache_write_5m_tokens=cw5m,
                 cache_write_1h_tokens=cw1h,
                 pricing_version=pricing_tag,

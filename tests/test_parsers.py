@@ -60,8 +60,10 @@ class TestParsersAndNormalization(unittest.TestCase):
                     "message": {
                         "id": "msg_1",
                         "model": "claude-sonnet-5-5",
+                        "output_config": {"effort": "medium"},
                         "usage": {"input_tokens": 1000, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 200, "output_tokens": 400, "output_tokens_details": {"thinking_tokens": 120}},
                     },
+                    "perTurnEffort": "XHIGH",
                 },
             ]
             p.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
@@ -73,6 +75,7 @@ class TestParsersAndNormalization(unittest.TestCase):
             self.assertEqual(e.cache_write_tokens, 200)
             self.assertEqual(e.output_tokens, 400)
             self.assertEqual(e.reasoning_tokens, 120)
+            self.assertEqual(e.reasoning_effort, "xhigh")
             self.assertEqual(e.project_key, "openbill")
             self.assertIsNotNone(e.cost_usd)
             self.assertGreater(e.cost_usd or 0, 0)
@@ -82,7 +85,7 @@ class TestParsersAndNormalization(unittest.TestCase):
             p = Path(td) / "rollout-1.jsonl"
             lines = [
                 {"timestamp": "2026-12-24T10:00:00Z", "type": "session_meta", "payload": {"cwd": "/home/user/OpenBill", "model_provider": "openai"}},
-                {"timestamp": "2026-12-24T10:00:01Z", "type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+                {"timestamp": "2026-12-24T10:00:01Z", "type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "HIGH"}},
                 {
                     "timestamp": "2026-12-24T10:00:05Z",
                     "type": "event_msg",
@@ -102,6 +105,7 @@ class TestParsersAndNormalization(unittest.TestCase):
                     },
                 },
                 # Next real turn (delta: +5000 input with +4000 cached = 1000 fresh, +100 output)
+                {"timestamp": "2026-12-24T10:00:14Z", "type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
                 {
                     "timestamp": "2026-12-24T10:00:15Z",
                     "type": "event_msg",
@@ -119,6 +123,8 @@ class TestParsersAndNormalization(unittest.TestCase):
             self.assertEqual(events[1].input_tokens, 1000)
             self.assertEqual(events[1].cache_read_tokens, 4000)
             self.assertEqual(events[1].output_tokens, 100)
+            self.assertEqual(events[0].reasoning_effort, "high")
+            self.assertEqual(events[1].reasoning_effort, "")
             self.assertIsNotNone(rl)
             self.assertEqual(rl[0]["primary"]["used_percent"], 39)
 
@@ -128,14 +134,19 @@ class TestParsersAndNormalization(unittest.TestCase):
             p.parent.mkdir(parents=True)
             lines = [
                 {"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T12:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 35000, "output_tokens": 1200, "tool_calls": [{"Path": r"D:\My Files\Personal Project\OpenBill\openbill.py"}]},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T12:01:00Z", "model": "gemini-4-neon-tiered-high", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 100},
             ]
             p.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
             events = parse_antigravity_transcript(p)
-            self.assertEqual(len(events), 1)
+            self.assertEqual(len(events), 2)
             self.assertEqual(events[0].project_key, "openbill")
             self.assertEqual(events[0].input_tokens, 5000)
             self.assertEqual(events[0].cache_read_tokens, 35000)
             self.assertEqual(events[0].output_tokens, 1200)
+            self.assertEqual(events[0].model, "gemini-4-neon-xhigh")
+            self.assertEqual(events[0].reasoning_effort, "xhigh")
+            self.assertEqual(events[1].model, "gemini-4-neon-tiered-high")
+            self.assertEqual(events[1].reasoning_effort, "high")
 
     def test_opencode_and_omp_parsers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -149,7 +160,7 @@ class TestParsersAndNormalization(unittest.TestCase):
             """)
             con.execute("INSERT INTO project VALUES ('p1', 'D:/My Files/Personal Project/RINGKAS', 'RINGKAS')")
             con.execute("INSERT INTO session VALUES ('s1', 'p1', 'D:/My Files/Personal Project/RINGKAS')")
-            msg = {"role": "assistant", "providerID": "openai", "modelID": "gpt-6.1-sol", "cost": 0, "tokens": {"input": 500, "output": 100, "reasoning": 0, "cache": {"read": 9000, "write": 0}}, "time": {"created": 1791828060868}}
+            msg = {"role": "assistant", "providerID": "openai", "modelID": "gpt-6.1-sol", "variant": "HIGH", "cost": 0, "tokens": {"input": 500, "output": 100, "reasoning": 0, "cache": {"read": 9000, "write": 0}}, "time": {"created": 1791828060868}}
             con.execute("INSERT INTO message VALUES ('m1', 's1', 1791828060868, ?)", (json.dumps(msg),))
             con.commit()
             con.close()
@@ -159,6 +170,7 @@ class TestParsersAndNormalization(unittest.TestCase):
             self.assertEqual(oc_events[0].project_key, "ringkas")
             self.assertEqual(oc_events[0].input_tokens, 500)
             self.assertEqual(oc_events[0].cache_read_tokens, 9000)
+            self.assertEqual(oc_events[0].reasoning_effort, "high")
 
             # OpenCode v2 SQLite schema (session_v2 + session_message)
             oc_v2_db = Path(td) / "opencode_v2.db"
@@ -177,6 +189,7 @@ class TestParsersAndNormalization(unittest.TestCase):
             self.assertEqual(len(oc_v2_events), 1)
             self.assertEqual(oc_v2_events[0].project_key, "openbill")
             self.assertEqual(oc_v2_events[0].cache_read_tokens, 9000)
+            self.assertEqual(oc_v2_events[0].reasoning_effort, "high")
 
             # Oh-My-Pi session + agent.db
             omp_dir = Path(td) / "omp_agent"
@@ -184,13 +197,17 @@ class TestParsersAndNormalization(unittest.TestCase):
             sess_f.parent.mkdir(parents=True)
             sess_f.write_text(
                 json.dumps({"type": "session", "cwd": r"D:\My Files\Personal Project\OpenBill"}) + "\n"
-                + json.dumps({"type": "message", "id": "u1", "timestamp": "2026-12-24T12:00:00Z", "message": {"model": "gpt-5.6-luna", "provider": "openai-codex", "usage": {"input": 2000, "output": 300, "cacheRead": 1000, "cacheWrite": 0, "reasoningTokens": 50, "cost": {"total": 0.012}}}}),
+                + json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}) + "\n"
+                + json.dumps({"type": "message", "id": "u1", "timestamp": "2026-12-24T12:00:00Z", "message": {"model": "gpt-5.6-luna", "provider": "openai-codex", "effort": "MAX", "usage": {"input": 2000, "output": 300, "cacheRead": 1000, "cacheWrite": 0, "reasoningTokens": 50, "cost": {"total": 0.012}}}}) + "\n"
+                + json.dumps({"type": "message", "id": "u2", "timestamp": "2026-12-24T12:00:01Z", "message": {"model": "gpt-5.6-luna", "provider": "openai-codex", "usage": {"input": 1000, "output": 100, "cacheRead": 0, "cacheWrite": 0, "reasoningTokens": 25, "cost": {"total": 0.006}}}}),
                 encoding="utf-8",
             )
             omp_events = parse_omp_session_file(sess_f)
-            self.assertEqual(len(omp_events), 1)
+            self.assertEqual(len(omp_events), 2)
             self.assertEqual(omp_events[0].cost_usd, 0.012)
             self.assertEqual(omp_events[0].cost_source, "reported")
+            self.assertEqual(omp_events[0].reasoning_effort, "max")
+            self.assertEqual(omp_events[1].reasoning_effort, "medium")
 
             agent_db = omp_dir / "agent.db"
             c2 = sqlite3.connect(str(agent_db))

@@ -21,6 +21,7 @@ from openbill.parsers.base import (
     safe_int,
     safe_path_status,
     safe_walk_suffix,
+    normalize_reasoning_effort,
 )
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint, estimate_cost_usd
 from openbill.project_norm import normalize_project
@@ -93,6 +94,7 @@ def parse_omp_session_file(
     cwd = ""
     current_model = "unknown"
     current_provider = "ohmypi"
+    current_effort = ""
     events: list[UsageEvent] = []
     parse_errors = 0
     valid_lines = 0
@@ -117,6 +119,7 @@ def parse_omp_session_file(
 
                 rec_type = obj.get("type")
                 if rec_type == "session":
+                    current_effort = ""
                     if isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
                         cwd = obj["cwd"].strip()
                     if isinstance(obj.get("id"), str) and obj["id"].strip():
@@ -126,6 +129,8 @@ def parse_omp_session_file(
                         current_model = obj["model"].strip()
                     if isinstance(obj.get("provider"), str) and obj["provider"].strip():
                         current_provider = obj["provider"].strip().lower()
+                elif rec_type == "thinking_level_change":
+                    current_effort = normalize_reasoning_effort(obj.get("thinkingLevel"))
                 elif rec_type == "message":
                     msg = obj.get("message")
                     if not isinstance(msg, dict):
@@ -153,6 +158,19 @@ def parse_omp_session_file(
                     model = str(msg.get("model") or obj.get("model") or current_model).strip()
                     provider = str(msg.get("provider") or obj.get("provider") or current_provider).strip().lower()
                     provider = provider or infer_provider_from_model(model, "ohmypi")
+                    reasoning_effort = ""
+                    for candidate in (
+                        msg.get("effort"),
+                        msg.get("thinkingLevel"),
+                        obj.get("effort"),
+                        obj.get("thinkingLevel"),
+                    ):
+                        normalized = normalize_reasoning_effort(candidate)
+                        if normalized:
+                            reasoning_effort = normalized
+                            break
+                    if not reasoning_effort:
+                        reasoning_effort = current_effort
 
                     ts_ms, naive_ts = parse_timestamp_ms_info(obj.get("timestamp"))
                     if ts_ms is None:
@@ -222,6 +240,7 @@ def parse_omp_session_file(
                             source_file=source_file,
                             request_id=raw_entry_id,
                             source_id=f"{path.stem}:{entry_id}",
+                            reasoning_effort=reasoning_effort,
                             pricing_version=pricing_tag,
                             schema_version=SCHEMA_VERSION,
                             data_quality_flags=join_quality_flags(flags),

@@ -181,6 +181,7 @@ class TestAuthAndPushIngest(unittest.TestCase):
                                 cost_source="estimated",
                                 billing_mode="plan",
                                 source_file="pc.jsonl",
+                                reasoning_effort="HIGH",
                             )
                         ],
                     )
@@ -196,6 +197,8 @@ class TestAuthAndPushIngest(unittest.TestCase):
                         # Idempotent second push must not duplicate events on Hub
                         res2 = push_once(pc_store, pc_cfg, pc_quotas, target_url=vps_url, token="ingest-secret-123", live_quotas=False)
                         self.assertTrue(res2["ok"])
+                        pushed = vps_srv.store.query_pushed_events(node_id="pc")
+                        self.assertEqual(pushed[0]["reasoning_effort"], "high")
                     finally:
                         pusher_mod.sync_all_agents = orig_sync
                 finally:
