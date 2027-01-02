@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import json
@@ -17,13 +18,103 @@ from openbill.parsers import sync_all_agents
 from openbill.parsers.base import SCHEMA_VERSION
 from openbill.parsers.codex import discover_all_profile_agents
 from openbill.pricing import PRICING_VERSION, custom_pricing_fingerprint
-from openbill.quotas import QuotaManager
+from openbill.quotas import QuotaManager, sanitize_model_display_name, sanitize_probe_error
 from openbill.storage import UsageStore
 from openbill.wsl import sync_wsl_nodes
 
 
 CHUNK_SIZE = 3500
 OVERLAP_MS = 10 * 60 * 1000  # 10-minute idempotent overlap for out-of-order writes
+_FORBIDDEN_HUB_QUOTA_KEYS = ("last_error", "stderr", "stdout", "project_path", "raw_error")
+_REDACT_ACCOUNT_FIELDS = ("email", "name", "org", "label", "sub")
+
+
+def _redact_identity_value(value: str) -> str:
+    digest = hashlib.sha256(value.strip().lower().encode("utf-8")).hexdigest()[:8]
+    return f"acct:{digest}"
+
+
+def _redact_account_dict(acct: dict[str, Any]) -> dict[str, Any]:
+    out = dict(acct)
+    for field in _REDACT_ACCOUNT_FIELDS:
+        val = out.get(field)
+        if isinstance(val, str) and val.strip():
+            out[field] = _redact_identity_value(val)
+    if isinstance(out.get("emails"), list):
+        out["emails"] = [
+            _redact_identity_value(item) if isinstance(item, str) and item.strip() else item
+            for item in out["emails"]
+        ]
+    return out
+
+
+def _sanitize_quota_entry(entry: dict[str, Any], *, redact_account_identity: bool) -> dict[str, Any]:
+    d = dict(entry)
+    for key in _FORBIDDEN_HUB_QUOTA_KEYS:
+        d.pop(key, None)
+    for field in ("staleError", "note", "error"):
+        if d.get(field) is not None:
+            d[field] = sanitize_probe_error(d[field])
+    ws = d.get("windowStats")
+    if isinstance(ws, dict):
+        clean_ws = dict(ws)
+        if "topModel" in clean_ws and clean_ws["topModel"] is not None:
+            clean_ws["topModel"] = sanitize_model_display_name(clean_ws["topModel"]) or "redacted"
+        if isinstance(clean_ws.get("topModels"), list):
+            clean_ws["topModels"] = [
+                {**item, "model": sanitize_model_display_name(item["model"]) or "redacted"}
+                if isinstance(item, dict) and "model" in item
+                else item
+                for item in clean_ws["topModels"]
+            ]
+        d["windowStats"] = clean_ws
+    if redact_account_identity:
+        acct = d.get("account")
+        if isinstance(acct, dict):
+            d["account"] = _redact_account_dict(acct)
+        elif isinstance(acct, str) and acct.strip():
+            d["account"] = _redact_identity_value(acct)
+        email = d.get("email")
+        if isinstance(email, str) and email.strip():
+            d["email"] = _redact_identity_value(email)
+    if isinstance(d.get("groups"), list):
+        d["groups"] = [
+            _sanitize_quota_entry(g, redact_account_identity=redact_account_identity)
+            if isinstance(g, dict)
+            else g
+            for g in d["groups"]
+        ]
+    if isinstance(d.get("extra"), list):
+        d["extra"] = [
+            _sanitize_quota_entry(x, redact_account_identity=redact_account_identity)
+            if isinstance(x, dict)
+            else x
+            for x in d["extra"]
+        ]
+    return d
+
+
+def sanitize_quota_payload_for_hub(
+    payload: dict[str, Any] | None,
+    *,
+    redact_account_identity: bool = False,
+) -> dict[str, Any] | None:
+    """Return a sanitized deep copy of a quota payload safe to push to a Hub."""
+    if not isinstance(payload, dict):
+        return None
+    clean = copy.deepcopy(payload)
+    for key in _FORBIDDEN_HUB_QUOTA_KEYS:
+        clean.pop(key, None)
+
+    providers = clean.get("providers")
+    if isinstance(providers, list):
+        clean["providers"] = [
+            _sanitize_quota_entry(item, redact_account_identity=redact_account_identity)
+            if isinstance(item, dict)
+            else item
+            for item in providers
+        ]
+    return clean
 
 
 def post_ingest_payload(url: str, token: str, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
@@ -163,7 +254,11 @@ def push_once(
     events = [{k: v for k, v in e.items() if k != "project_path"} for e in raw_events]
 
     # Read quotas (synchronous when live_quotas=True so fresh CLI readings are included; respects 5m TTL!)
-    quota_payload = quotas.get_quotas(force_refresh=False, live_override=live_quotas, async_mode=False)
+    redact_identity = bool(getattr(cfg, "redact_hub_account_identity", False))
+    quota_payload = sanitize_quota_payload_for_hub(
+        quotas.get_quotas(force_refresh=False, live_override=live_quotas, async_mode=False),
+        redact_account_identity=redact_identity,
+    )
 
     total_pushed = 0
     total_chunks = 0
@@ -272,7 +367,10 @@ def push_once(
             wsl_quotas = None
             if pn.get("quotas_json"):
                 try:
-                    wsl_quotas = json.loads(pn["quotas_json"])
+                    wsl_quotas = sanitize_quota_payload_for_hub(
+                        json.loads(pn["quotas_json"]),
+                        redact_account_identity=redact_identity,
+                    )
                 except Exception:
                     wsl_quotas = None
 

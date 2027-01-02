@@ -9,6 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from openbill.capabilities import (
+    FLAG_CACHE_READ_UNREPORTED,
+    FLAG_CACHE_WRITE_UNREPORTED,
+    FLAG_REASONING_UNREPORTED,
+)
 from openbill.config import OpenBillConfig
 from openbill.parsers.base import (
     SCHEMA_VERSION,
@@ -142,9 +147,15 @@ def parse_omp_session_file(
                     flags: list[str] = []
                     fresh_in = safe_int(usage.get("input"))
                     cache_read = safe_int(usage.get("cacheRead"))
+                    if usage.get("cacheRead") is None:
+                        flags.append(FLAG_CACHE_READ_UNREPORTED)
                     cache_write = safe_int(usage.get("cacheWrite"))
+                    if usage.get("cacheWrite") is None:
+                        flags.append(FLAG_CACHE_WRITE_UNREPORTED)
                     raw_out = safe_int(usage.get("output"))
                     reasoning = safe_int(usage.get("reasoningTokens"))
+                    if usage.get("reasoningTokens") is None:
+                        flags.append(FLAG_REASONING_UNREPORTED)
                     # Verified against live OMP JSONL: `usage.output` already includes `reasoningTokens`.
                     if reasoning > raw_out:
                         out_tok = reasoning

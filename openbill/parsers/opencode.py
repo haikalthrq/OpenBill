@@ -9,6 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from openbill.capabilities import (
+    FLAG_CACHE_READ_UNREPORTED,
+    FLAG_CACHE_WRITE_UNREPORTED,
+    FLAG_REASONING_UNREPORTED,
+)
 from openbill.config import OpenBillConfig
 from openbill.parsers.base import (
     _MAX_LOCAL_INT,
@@ -200,6 +205,12 @@ def parse_opencode_db(
         cache_write = safe_int(cache.get("write"))
 
         flags: list[str] = []
+        if not isinstance(tok.get("cache"), dict) or cache.get("read") is None:
+            flags.append(FLAG_CACHE_READ_UNREPORTED)
+        if not isinstance(tok.get("cache"), dict) or cache.get("write") is None:
+            flags.append(FLAG_CACHE_WRITE_UNREPORTED)
+        if tok.get("reasoning") is None:
+            flags.append(FLAG_REASONING_UNREPORTED)
         if reasoning > 0:
             out_tok = raw_out + reasoning
             flags.append("reasoning_disjoint_normalized")

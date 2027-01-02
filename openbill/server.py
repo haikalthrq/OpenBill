@@ -23,6 +23,7 @@ from openbill.config import OpenBillConfig, RemoteNodeConfig, save_runtime_setti
 from openbill.pacing import extract_history_samples
 from openbill.parsers.antigravity import format_agent_label
 from openbill.parsers.codex import discover_all_profile_agents
+from openbill.pusher import sanitize_quota_payload_for_hub
 from openbill.quotas import QuotaManager
 from openbill.storage import UsageStore
 
@@ -439,8 +440,12 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             quotas_json: str | None = None
             sanitized_quotas: dict[str, Any] | None = None
             if isinstance(quotas_obj, dict):
-                sanitized_quotas = _sanitize_nonfinite(quotas_obj)
-                quotas_json = json.dumps(sanitized_quotas, separators=(",", ":"), allow_nan=False)
+                sanitized_quotas = sanitize_quota_payload_for_hub(
+                    _sanitize_nonfinite(quotas_obj),
+                    redact_account_identity=False,
+                )
+                if sanitized_quotas is not None:
+                    quotas_json = json.dumps(sanitized_quotas, separators=(",", ":"), allow_nan=False)
             staged_kwargs: dict[str, Any] = {}
             if has_batch_key:
                 staged_kwargs["replace_batch_id"] = batch_id

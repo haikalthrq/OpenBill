@@ -8,6 +8,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from openbill.capabilities import (
+    FLAG_CACHE_READ_UNREPORTED,
+    FLAG_CACHE_WRITE_UNREPORTED,
+    FLAG_REASONING_UNREPORTED,
+)
 from openbill.config import OpenBillConfig
 from openbill.parsers.base import (
     _MAX_LOCAL_INT,
@@ -158,8 +163,18 @@ def parse_claude_file(
         flags: list[str] = []
         fresh_in = safe_int(usage.get("input_tokens"))
         cache_read = safe_int(usage.get("cache_read_input_tokens"))
+        if usage.get("cache_read_input_tokens") is None:
+            flags.append(FLAG_CACHE_READ_UNREPORTED)
         cache_write = safe_int(usage.get("cache_creation_input_tokens"))
         cc = usage.get("cache_creation")
+        if usage.get("cache_creation_input_tokens") is None and not (
+            isinstance(cc, dict)
+            and (
+                cc.get("ephemeral_5m_input_tokens") is not None
+                or cc.get("ephemeral_1h_input_tokens") is not None
+            )
+        ):
+            flags.append(FLAG_CACHE_WRITE_UNREPORTED)
         cw5m = safe_int(cc.get("ephemeral_5m_input_tokens")) if isinstance(cc, dict) else 0
         cw1h = safe_int(cc.get("ephemeral_1h_input_tokens")) if isinstance(cc, dict) else 0
         if cache_write == 0 and (cw5m + cw1h) > 0:
@@ -177,6 +192,8 @@ def parse_claude_file(
 
         raw_out = safe_int(usage.get("output_tokens"))
         out_details = usage.get("output_tokens_details")
+        if not (isinstance(out_details, dict) and out_details.get("thinking_tokens") is not None):
+            flags.append(FLAG_REASONING_UNREPORTED)
         reasoning = safe_int(out_details.get("thinking_tokens")) if isinstance(out_details, dict) else 0
         if reasoning > raw_out:
             out_tok = reasoning

@@ -35,6 +35,7 @@ from openbill.quotas import (
     closed_window,
     classify_agy_remote_control_status,
     parse_antigravity_usage_payload,
+    sanitize_probe_error,
     _read_antigravity_sourced_account,
 )
 from openbill.storage import UsageStore
@@ -493,7 +494,7 @@ def _build_wsl_quota_payload(
             "windowStats": window_stats,
             "windowStatsAt": now_iso,
             "note": None,
-            "error": last_error,
+            "error": sanitize_probe_error(last_error),
             "refreshing": False,
             "observedAt": obs_iso,
             "fetchedAt": obs_iso,
@@ -517,7 +518,7 @@ def _build_wsl_quota_payload(
             "windowStats": window_stats,
             "windowStatsAt": now_iso,
             "note": f"WSL {distro} transcript estimate (no live quota reading yet)",
-            "error": last_error,
+            "error": sanitize_probe_error(last_error),
             "refreshing": False,
             "observedAt": obs_iso,
             "fetchedAt": obs_iso,
@@ -797,7 +798,7 @@ def sync_wsl_nodes(
             except subprocess.TimeoutExpired:
                 last_error = "WSL agy probe timed out (showing last cached reading)" if live_data else "WSL agy probe timed out"
             except Exception as exc:
-                last_error = f"WSL probe failed: {str(exc)[:120]}"
+                last_error = sanitize_probe_error(exc) or "Probe failed (error)"
 
         # Relabel on every sync, so a cached reading follows label edits without waiting for the TTL
         if live_data:

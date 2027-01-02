@@ -22,6 +22,14 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from openbill.capabilities import (
+    FLAG_CACHE_WRITE_UNAVAILABLE,
+    FLAG_CACHE_WRITE_UNREPORTED,
+    FLAG_REASONING_UNAVAILABLE,
+    FLAG_REASONING_UNREPORTED,
+    classify_cost_basis,
+    export_capability_registry,
+)
 from openbill.config import SUPPORTED_AGENTS, OpenBillConfig, RemoteNodeConfig
 from openbill.pacing import (
     FIVE_HOUR_SEC,
@@ -941,6 +949,7 @@ class HubAggregator:
             "availableAgents": available_agents,
             "byNode": by_node,
             "quotas": filtered_quotas if include_quotas else None,
+            "capabilities": export_capability_registry(),
             "syncStats": self._last_sync_stats,
             "settings": self.cfg.to_public_dict(),
         }
@@ -1155,9 +1164,13 @@ def _prefer_display_name(current: str, candidate: str) -> str:
 def _aggregate_totals(events: list[dict[str, Any]]) -> dict[str, Any]:
     fresh_in = cache_read = cache_write = output = reasoning = 0
     total_cost = billed_cost = plan_cost = 0.0
+    actual_billed_usd = api_estimated_usd = 0.0
     unpriced = 0
     unpriced_tokens = 0
     billed_turns = billed_unpriced = 0
+    actual_billed_turns = api_estimated_turns = 0
+    reasoning_unavailable_turns = reasoning_unreported_turns = 0
+    cache_write_unavailable_turns = cache_write_unreported_turns = 0
     plan_turns = plan_unpriced = 0
     unknown_billing_turns = 0
     sessions: set[str] = set()
@@ -1176,6 +1189,26 @@ def _aggregate_totals(events: list[dict[str, Any]]) -> dict[str, Any]:
         sessions.add(f"{e.get('node_id', '')}:{e['agent']}:{e['session_id']}")
         projects.add(e["project_key"])
         bmode = e.get("billing_mode")
+        cost_basis = classify_cost_basis(bmode, e.get("cost_source"))
+        if cost_basis == "actual_billed":
+            actual_billed_turns += 1
+        elif cost_basis == "api_estimated":
+            api_estimated_turns += 1
+        raw_flags = e.get("data_quality_flags")
+        if isinstance(raw_flags, str):
+            flags = {tok.strip() for tok in raw_flags.split(",") if tok.strip()}
+        elif isinstance(raw_flags, (list, tuple, set, frozenset)):
+            flags = {str(tok).strip() for tok in raw_flags}
+        else:
+            flags = set()
+        if FLAG_REASONING_UNAVAILABLE in flags:
+            reasoning_unavailable_turns += 1
+        if FLAG_REASONING_UNREPORTED in flags:
+            reasoning_unreported_turns += 1
+        if FLAG_CACHE_WRITE_UNAVAILABLE in flags:
+            cache_write_unavailable_turns += 1
+        if FLAG_CACHE_WRITE_UNREPORTED in flags:
+            cache_write_unreported_turns += 1
         is_api = bmode == "api"
         is_unknown = bmode == "unknown"
         if is_api:
@@ -1195,6 +1228,10 @@ def _aggregate_totals(events: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             cf = float(c)
             total_cost += cf
+            if cost_basis == "actual_billed":
+                actual_billed_usd += cf
+            elif cost_basis == "api_estimated":
+                api_estimated_usd += cf
             if is_api:
                 billed_cost += cf
             elif not is_unknown:
@@ -1228,6 +1265,14 @@ def _aggregate_totals(events: list[dict[str, Any]]) -> dict[str, Any]:
         "totalCostUsd": round(total_cost, 4),
         "billedCostUsd": round(billed_cost, 4),
         "planEquivalentUsd": round(plan_cost, 4),
+        "actualBilledUsd": round(actual_billed_usd, 4),
+        "apiEstimatedUsd": round(api_estimated_usd, 4),
+        "actualBilledTurns": actual_billed_turns,
+        "apiEstimatedTurns": api_estimated_turns,
+        "reasoningUnavailableTurns": reasoning_unavailable_turns,
+        "reasoningUnreportedTurns": reasoning_unreported_turns,
+        "cacheWriteUnavailableTurns": cache_write_unavailable_turns,
+        "cacheWriteUnreportedTurns": cache_write_unreported_turns,
     }
 
 

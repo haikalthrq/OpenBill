@@ -16,6 +16,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
+from openbill.capabilities import (
+    FLAG_CACHE_READ_UNREPORTED,
+    FLAG_CACHE_WRITE_UNAVAILABLE,
+    FLAG_REASONING_UNAVAILABLE,
+)
 from openbill.config import AGENT_LABELS, OpenBillConfig
 from openbill.parsers.base import (
     SCHEMA_VERSION,
@@ -566,7 +571,7 @@ def parse_antigravity_transcript(
 
     events: list[UsageEvent] = []
     for idx, step_pos, step_prefix_hash, obj in raw_turns:
-        flags: list[str] = []
+        flags: list[str] = [FLAG_CACHE_WRITE_UNAVAILABLE, FLAG_REASONING_UNAVAILABLE]
         raw_model = str(obj.get("model") or "").strip()
         effort_match = re.search(r"-(?:tiered-)?(low|medium|high|xhigh|max)$", raw_model, re.IGNORECASE)
         reasoning_effort = normalize_reasoning_effort(effort_match.group(1)) if effort_match else ""
@@ -582,6 +587,8 @@ def parse_antigravity_transcript(
         # Verified empirically: Antigravity input_tokens is fresh non-cached input.
         fresh_in = safe_int(obj.get("input_tokens"))
         cache_read = safe_int(obj.get("cache_read_tokens"))
+        if obj.get("cache_read_tokens") is None:
+            flags.append(FLAG_CACHE_READ_UNREPORTED)
         out_tok = safe_int(obj.get("output_tokens"))
         ts_ms, naive_ts = parse_timestamp_ms_info(obj.get("created_at"))
         if naive_ts:

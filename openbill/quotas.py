@@ -146,6 +146,121 @@ def open_window(
     return window
 
 
+_SAFE_STATIC_NOTES = frozenset(
+    {
+        "Live quota probes disabled",
+        "CLI did not return quota data",
+        "CLI returned no active subscription quota",
+        "Isolated profile did not return quota data",
+        "Probe skipped: profile directories resolve outside the profile",
+        "Last observed from Codex session log",
+        "No local quota data yet",
+        "CLI not installed",
+        "Probe timed out",
+        "Authentication required",
+        "Network or upstream error",
+        "Invalid probe response",
+        "Probe failed (error)",
+        "API-based usage (not subscription quota)",
+        "API-based usage (no quota window)",
+        "Checking live CLI quota…",
+        "Local rolling 5h/7d window (Live Quotas OFF)",
+        "Waiting for first live CLI check",
+        "CODEX_HOME points to a profile; see that profile's card",
+    }
+)
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_VERTEX_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*@[A-Za-z0-9_-]{1,32}$")
+_STANDARD_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
+_SAFE_WSL_ESTIMATE_NOTE_RE = re.compile(
+    r"^WSL [A-Za-z0-9._-]{1,64} transcript estimate \(no live quota reading yet\)$"
+)
+_SENSITIVE_NOTE_MARKERS = ("/home/", "/users/", "/mnt/", "/tmp/", "/var/", "/etc/", "c:\\", "..", "://")
+_SENSITIVE_SECRET_RE = re.compile(r"(?:^|[\s=:'\"(])(?:sk-|ctx7sk-|ghp_|aiza|bearer\s+)", re.IGNORECASE)
+
+
+def sanitize_model_display_name(model: Any) -> str | None:
+    """Validate and return a safe model display name, or None if invalid/sensitive."""
+    if model is None:
+        return None
+    m = str(model).strip()
+    if not m or len(m) > 120:
+        return None
+    if any(ch.isspace() for ch in m):
+        return None
+    if m.startswith(("/", "\\")) or "\\" in m:
+        return None
+    if _WINDOWS_DRIVE_RE.match(m) or ".." in m or "://" in m:
+        return None
+    if _SENSITIVE_SECRET_RE.search(m):
+        return None
+    if "@" in m:
+        return m if _VERTEX_MODEL_RE.fullmatch(m) else None
+    return m if _STANDARD_MODEL_RE.fullmatch(m) else None
+
+
+def sanitize_probe_error(err: Any) -> str | None:
+    """Map exceptions and raw probe messages to safe static status strings."""
+    if err is None:
+        return None
+    if isinstance(err, subprocess.TimeoutExpired):
+        return "Probe timed out"
+    if isinstance(err, FileNotFoundError):
+        return "CLI not installed"
+    if isinstance(err, json.JSONDecodeError):
+        return "Invalid probe response"
+
+    text = str(err).strip()
+    if not text:
+        return None
+    if text in _SAFE_STATIC_NOTES:
+        return text
+    if text.startswith("CODEX_HOME points to a profile"):
+        return "CODEX_HOME points to a profile; see that profile's card"
+    if _SAFE_WSL_ESTIMATE_NOTE_RE.fullmatch(text):
+        return text
+
+    api_prefix = "API-based usage · top model:"
+    if text.startswith(api_prefix):
+        model = sanitize_model_display_name(text[len(api_prefix):])
+        if model:
+            return f"API-based usage · top model: {model}"
+        return "API-based usage (not subscription quota)"
+
+    low = text.lower()
+
+    if "timed out" in low or "timeout" in low:
+        return "Probe timed out"
+    if "not installed" in low or "not found" in low or "no such file" in low or "winerror 2" in low:
+        return "CLI not installed"
+    if any(
+        tok in low
+        for tok in ("401", "403", "unauthorized", "unauthenticated", "login", "sign in", "credential", "token expired", "oauth")
+    ):
+        return "Authentication required"
+    if any(
+        tok in low
+        for tok in (
+            "connection",
+            "dns",
+            "urlopen",
+            "http error",
+            "500",
+            "502",
+            "503",
+            "504",
+            "ssl",
+            "certificate",
+            "network",
+            "unreachable",
+        )
+    ):
+        return "Network or upstream error"
+    if any(tok in low for tok in ("json", "decode", "parse")):
+        return "Invalid probe response"
+    return "Probe failed (error)"
+
+
 def _apply_expired_reset(win: dict[str, Any], now_ms: int) -> dict[str, Any]:
     if not win.get("available") or not win.get("resetsAt"):
         return win
@@ -1492,13 +1607,12 @@ class QuotaManager:
                     if agent not in self._cached_live:
                         self._cached_live[agent] = {"status": "no_plan", "data": None, "fetched_ms": now_ms, "error": None}
                     self._agent_last_error[agent] = error
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             with self._lock:
-                self._agent_last_error[agent] = "CLI probe timed out (showing last cached reading)" if agent in self._cached_live else "CLI probe timed out"
+                self._agent_last_error[agent] = sanitize_probe_error(exc)
         except Exception as exc:
-            msg = str(exc)[:140]
             with self._lock:
-                self._agent_last_error[agent] = f"Probe failed: {msg}"
+                self._agent_last_error[agent] = sanitize_probe_error(exc)
         finally:
             with self._lock:
                 self._agent_refreshing.discard(agent)
@@ -1715,8 +1829,13 @@ class QuotaManager:
                 "last30dBilledCostUsd": round(float(w_all.get("billed_cost_usd") or 0.0), 4),
                 "last30dPlanEquivalentUsd": round(float(w_all.get("plan_equivalent_usd") or 0.0), 4),
                 "activeProviders": w_all.get("providers") or [],
-                "topModel": w_all.get("topModel"),
-                "topModels": w_all.get("topModels") or [],
+                "topModel": sanitize_model_display_name(w_all.get("topModel")),
+                "topModels": [
+                    {**entry, "model": sanitize_model_display_name(entry.get("model")) or "unknown"}
+                    if isinstance(entry, dict) and "model" in entry
+                    else entry
+                    for entry in (w_all.get("topModels") or [])
+                ],
                 "est5hResetAt": _iso_from_ms(int(w5["first_ts_ms"]) + FIVE_HOUR_MS) if w5.get("first_ts_ms") else None,
             }
 
@@ -1836,7 +1955,7 @@ class QuotaManager:
                 "account": acc,
                 "source": "live_cli" if live_enabled else "cached_cli",
                 "observedAt": _iso_from_ms(obs_ms),
-                "staleError": last_error,
+                "staleError": sanitize_probe_error(last_error),
                 "fiveHour": _apply_expired_reset(data.get("fiveHour") if isinstance(data.get("fiveHour"), dict) else closed_window(), now_ms),
                 "weekly": _apply_expired_reset(data.get("weekly") if isinstance(data.get("weekly"), dict) else closed_window(), now_ms),
                 "extra": data.get("extra", []),
@@ -1893,7 +2012,7 @@ class QuotaManager:
                     "plan": parsed.get("plan"),
                     "source": "local_log",
                     "observedAt": _iso_from_ms(int(codex_local["observed_ms"])),
-                    "staleError": last_error,
+                    "staleError": sanitize_probe_error(last_error),
                     "fiveHour": _apply_expired_reset(parsed["fiveHour"], now_ms),
                     "weekly": _apply_expired_reset(parsed["weekly"], now_ms),
                     "extra": parsed.get("extra", []),
@@ -1903,8 +2022,9 @@ class QuotaManager:
                 }
 
         # 4. Local-only rolling-window fallback
+        safe_error = sanitize_probe_error(last_error)
         note = "Checking live CLI quota…" if is_refreshing else (
-            last_error or ("Local rolling 5h/7d window (Live Quotas OFF)" if not live_enabled else "Waiting for first live CLI check")
+            safe_error or ("Local rolling 5h/7d window (Live Quotas OFF)" if not live_enabled else "Waiting for first live CLI check")
         )
         return {
             **base,

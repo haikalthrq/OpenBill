@@ -72,6 +72,7 @@ class OpenBillConfig:
     codex_profiles_enabled: bool = True
     codex_profiles_dir: str = ""  # empty -> ~/.codex-profiles
     codex_profile_labels: dict[str, str] = field(default_factory=dict)
+    redact_hub_account_identity: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize settings safe for UI display (never returns tokens)."""
@@ -82,6 +83,7 @@ class OpenBillConfig:
             "authEnabled": bool(self.dashboard_password),
             "liveProbesEnabled": self.live_probes_enabled,
             "liveProbeTtlSec": self.live_probe_ttl_sec,
+            "redactHubAccountIdentity": self.redact_hub_account_identity,
             "budget": {
                 "monthlyUsd": self.budget.monthly_usd,
                 "dailyUsd": self.budget.daily_usd,
@@ -241,6 +243,11 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
         else {}
     )
 
+    redact_hub_env = os.environ.get("OPENBILL_REDACT_HUB_ACCOUNT_IDENTITY")
+    redact_hub_identity = bool(raw.get("redact_hub_account_identity", False))
+    if redact_hub_env is not None:
+        redact_hub_identity = redact_hub_env.strip().lower() not in ("0", "false", "off", "no")
+
     return OpenBillConfig(
         node_id=node_id,
         node_name=node_name,
@@ -273,6 +280,7 @@ def load_config(config_path: str | Path | None = None) -> OpenBillConfig:
         codex_profiles_enabled=codex_enabled,
         codex_profiles_dir=codex_dir,
         codex_profile_labels=codex_labels,
+        redact_hub_account_identity=redact_hub_identity,
     )
 
 

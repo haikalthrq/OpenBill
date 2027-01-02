@@ -17,6 +17,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, TextIO
 
+from openbill.capabilities import (
+    FLAG_CACHE_READ_UNREPORTED,
+    FLAG_CACHE_WRITE_UNREPORTED,
+    FLAG_REASONING_UNREPORTED,
+)
 from openbill.config import OpenBillConfig
 from openbill.parsers.antigravity import (
     _CODEX_PROFILE_PREFIX,
@@ -554,10 +559,12 @@ def parse_codex_file(
 
                     tot = info.get("total_token_usage")
                     last = info.get("last_token_usage")
+                    raw_u: dict[str, Any] = {}
 
                     if isinstance(tot, dict):
                         cur = _extract_codex_usage(tot)
                         if prev_totals is None:
+                            raw_u = tot
                             d_in = max(0, cur["input"] - unreconciled_last["input"])
                             d_cached = max(0, cur["cached"] - unreconciled_last["cached"])
                             d_cwrite = max(0, cur["cache_write"] - unreconciled_last["cache_write"])
@@ -577,8 +584,10 @@ def parse_codex_file(
                                 last_u = _extract_codex_usage(last)
                                 use_last = last_u["total"] <= cur["total"] or cur["total"] == 0
                                 src_u = last_u if use_last else cur
+                                raw_u = last if use_last else tot
                             else:
                                 src_u = cur
+                                raw_u = tot
                             d_in = src_u["input"]
                             d_cached = src_u["cached"]
                             d_cwrite = src_u["cache_write"]
@@ -586,6 +595,7 @@ def parse_codex_file(
                             d_reason = src_u["reasoning"]
                             unreconciled_last = _zero_counters()
                         else:
+                            raw_u = tot
                             d_in = max(0, cur["input"] - (prev_totals["input"] + unreconciled_last["input"]))
                             d_cached = max(0, cur["cached"] - (prev_totals["cached"] + unreconciled_last["cached"]))
                             d_cwrite = max(0, cur["cache_write"] - (prev_totals["cache_write"] + unreconciled_last["cache_write"]))
@@ -595,6 +605,7 @@ def parse_codex_file(
                         prev_totals = cur
                         prev_last_sig = None
                     elif isinstance(last, dict):
+                        raw_u = last
                         cur_last = _extract_codex_usage(last)
                         last_tuple = tuple(cur_last[k] for k in _COUNTER_KEYS)
                         # Only suppress exact duplicate status heartbeats within the SAME logical turn
@@ -630,6 +641,13 @@ def parse_codex_file(
 
                     if (fresh_in + d_cached + d_cwrite + billable_out) == 0:
                         continue
+
+                    if "cached_input_tokens" not in raw_u or raw_u.get("cached_input_tokens") is None:
+                        flags.append(FLAG_CACHE_READ_UNREPORTED)
+                    if "cache_write_input_tokens" not in raw_u or raw_u.get("cache_write_input_tokens") is None:
+                        flags.append(FLAG_CACHE_WRITE_UNREPORTED)
+                    if "reasoning_output_tokens" not in raw_u or raw_u.get("reasoning_output_tokens") is None:
+                        flags.append(FLAG_REASONING_UNREPORTED)
 
                     ev_service_tier = (
                         (str(payload.get("service_tier")).strip() if isinstance(payload.get("service_tier"), str) and payload.get("service_tier").strip() else None)
