@@ -31,6 +31,7 @@ from openbill.capabilities import (
     export_capability_registry,
 )
 from openbill.config import SUPPORTED_AGENTS, OpenBillConfig, RemoteNodeConfig
+from openbill.diagnostics import run_phase1_diagnostics
 from openbill.pacing import (
     FIVE_HOUR_SEC,
     MAX_FUTURE_SKEW_MS,
@@ -1136,6 +1137,82 @@ class HubAggregator:
                 e.get("data_quality_flags", ""),
             ])
         return buf.getvalue()
+
+    def build_diagnostics(
+        self,
+        node_filter: str = "all",
+        rng: str = "7d",
+        agent_filter: str = "all",
+        model_filter: str = "all",
+        project_filter: str = "",
+        search: str = "",
+        tz_offset_min: int = 0,
+        tz_name: str | None = None,
+        min_samples: int = 5,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        since_ms, until_ms = range_bounds_ms(rng, now_ms, tz_offset_min, tz_name)
+        nodes, all_events, _ = self.collect_all_nodes(
+            since_ms=since_ms,
+            until_ms=until_ms,
+            force=force,
+            include_quotas=False,
+        )
+        node_events = self._filter_by_node(all_events, node_filter, nodes)
+        pool_scoped = select_events(node_events, since_ms=since_ms, until_ms=until_ms)
+        scoped = select_events(
+            node_events,
+            since_ms=since_ms,
+            until_ms=until_ms,
+            agent_filter=agent_filter,
+            model_filter=model_filter,
+            search=search,
+        )
+        pf = (project_filter or "").strip().lower()
+        if pf:
+            scoped = [
+                e for e in scoped
+                if str(e.get("project_name") or "").strip().lower() == pf
+                or str(e.get("project_key") or "").strip().lower() == pf
+            ]
+        qh_since = since_ms if since_ms is not None else (now_ms - 8 * DAY_MS)
+        raw_qh = self.store.query_all_quota_history(since_ms=qh_since, until_ms=until_ms)
+        if (node_filter or "all").strip().lower() == "all":
+            scoped_qh = raw_qh
+        else:
+            role_by_id = {str(n.get("id") or ""): str(n.get("role") or "") for n in nodes}
+            enriched_qh = [
+                {**r, "node_role": role_by_id.get(str(r.get("node_id") or ""), "")}
+                for r in raw_qh
+            ]
+            scoped_qh = self._filter_by_node(
+                enriched_qh, node_filter, nodes, id_key="node_id", role_key="node_role"
+            )
+        clamped_min_samples = max(3, min(50, int(min_samples)))
+        diag = run_phase1_diagnostics(
+            scoped,
+            scoped_qh,
+            pool_events=pool_scoped,
+            agent_filter=agent_filter,
+            custom_pricing=self.cfg.custom_pricing,
+            min_samples=clamped_min_samples,
+            now_ms=now_ms,
+        )
+        return {
+            "generatedAt": now_ms,
+            "filters": {
+                "node": node_filter,
+                "range": rng,
+                "agent": agent_filter,
+                "model": model_filter,
+                "project": project_filter,
+                "search": search,
+                "minSamples": clamped_min_samples,
+            },
+            "capabilities": export_capability_registry(),
+            **diag,
+        }
 
 
 def _group_identity(e: dict[str, Any], group_by: str) -> tuple[str, str, str | None]:

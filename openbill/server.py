@@ -321,6 +321,29 @@ class OpenBillHandler(BaseHTTPRequestHandler):
             self._send_json(data)
             return
 
+        if path == "/api/diagnostics":
+            if not self._require_browser_auth(is_api=True):
+                return
+            min_samples = _safe_int(q1("minSamples", "5"), 5)
+            if min_samples is None:
+                min_samples = 5
+            min_samples = max(3, min(50, min_samples))
+            tz_offset = _safe_int(q1("tz", "0"), 0) or 0
+            data = self.server.hub.build_diagnostics(
+                node_filter=q1("node", "all") or "all",
+                rng=q1("range", "7d") or "7d",
+                agent_filter=q1("agent", "all") or "all",
+                model_filter=q1("model", "all") or "all",
+                project_filter=q1("project", ""),
+                search=q1("q", ""),
+                tz_offset_min=tz_offset,
+                tz_name=q1("tzName", "") or None,
+                min_samples=min_samples,
+                force=_safe_bool(q1("refresh", "0"), False),
+            )
+            self._send_json(data)
+            return
+
         if path == "/api/export.csv":
             if not self._require_browser_auth(is_api=True):
                 return

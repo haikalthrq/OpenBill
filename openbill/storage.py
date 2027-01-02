@@ -2163,6 +2163,39 @@ class UsageStore:
             rows = self._conn.execute(sql, (*params, max(0, limit))).fetchall()
         return [dict(r) for r in reversed(rows)]
 
+    def query_all_quota_history(
+        self,
+        *,
+        since_ms: int,
+        until_ms: int | None = None,
+        node_id: str | None = None,
+        limit: int = 20_000,
+    ) -> list[dict[str, Any]]:
+        """Read-only chronological quota history across agents and windows; oldest first."""
+        since = _valid_ts_ms(max(since_ms, MIN_VALID_TS_MS))
+        until = None if until_ms is None else _valid_ts_ms(min(until_ms, MAX_VALID_TS_MS))
+        if since is None or (until_ms is not None and until is None):
+            return []
+        clauses = ["observed_ms >= ?"]
+        params: list[object] = [since]
+        if until is not None:
+            clauses.append("observed_ms <= ?")
+            params.append(until)
+        if node_id is not None:
+            clauses.append("node_id = ?")
+            params.append(node_id)
+        clamped_limit = max(1, min(50_000, int(limit)))
+        sql = f"""
+            SELECT id, node_id, agent, account_key, window_kind, observed_ms, used_percent, resets_at_ms, source
+            FROM quota_history
+            WHERE {' AND '.join(clauses)}
+            ORDER BY observed_ms DESC, id DESC
+            LIMIT ?
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, (*params, clamped_limit)).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
     def query_events(self, since_ms: int | None = None, until_ms: int | None = None, agent: str | None = None) -> list[dict]:
         clauses: list[str] = []
         params: list[object] = []
